@@ -1,0 +1,1778 @@
+use crate::{
+    AppState, instructions,
+    state::trunc,
+    translation_workflow::{self, WorkflowKind},
+};
+
+struct McpCallGuard {
+    state: Arc<AppState>,
+    session_id: String,
+}
+
+impl Drop for McpCallGuard {
+    fn drop(&mut self) {
+        self.state.mcp_sessions.end_call(&self.session_id);
+    }
+}
+use anyhow::{Result, bail};
+use axum::{
+    Json,
+    body::{Body, Bytes},
+    extract::State,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::Serialize;
+use serde_json::{Value, json, value::RawValue};
+use std::{convert::Infallible, fmt::Write as _, sync::Arc, time::Instant};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+
+const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    LATEST_PROTOCOL_VERSION,
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+    "2024-10-07",
+];
+
+fn json_error(status: StatusCode, code: i64, message: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {"code": code, "message": message}
+        })),
+    )
+        .into_response()
+}
+
+fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    let oauth = state.oauth.as_ref()?;
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !oauth.allowed_host(host) {
+        return Some(StatusCode::MISDIRECTED_REQUEST.into_response());
+    }
+    let access = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if access.is_some_and(|value| oauth.valid_access(value)) {
+        return None;
+    }
+    let mut response = StatusCode::UNAUTHORIZED.into_response();
+    let metadata = format!("{}/.well-known/oauth-protected-resource/wjk", oauth.issuer);
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        format!("Bearer resource_metadata=\"{metadata}\"")
+            .parse()
+            .unwrap(),
+    );
+    Some(response)
+}
+
+fn header_contains(headers: &HeaderMap, name: header::HeaderName, expected: &str) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .any(|part| part.eq_ignore_ascii_case(expected))
+        })
+}
+
+fn validate_post_headers(headers: &HeaderMap) -> Option<Response> {
+    if !header_contains(headers, header::ACCEPT, "application/json")
+        || !header_contains(headers, header::ACCEPT, "text/event-stream")
+    {
+        return Some(json_error(
+            StatusCode::NOT_ACCEPTABLE,
+            -32000,
+            "Not Acceptable: client must accept application/json and text/event-stream",
+        ));
+    }
+    None
+}
+
+fn validate_protocol_header(headers: &HeaderMap) -> Option<Response> {
+    let protocol = headers
+        .get("mcp-protocol-version")
+        .and_then(|value| value.to_str().ok())?;
+    if SUPPORTED_PROTOCOL_VERSIONS.contains(&protocol) {
+        return None;
+    }
+    Some(json_error(
+        StatusCode::BAD_REQUEST,
+        -32000,
+        &format!("Bad Request: unsupported MCP protocol version: {protocol}"),
+    ))
+}
+
+fn requested_protocol(params: &Value) -> &'static str {
+    let requested = params.get("protocolVersion").and_then(Value::as_str);
+    SUPPORTED_PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|version| Some(*version) == requested)
+        .unwrap_or(LATEST_PROTOCOL_VERSION)
+}
+
+fn sse_response(
+    receiver: mpsc::Receiver<Result<Bytes, Infallible>>,
+    session_id: Option<&str>,
+) -> Response {
+    let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    if let Some(session_id) = session_id {
+        headers.insert("mcp-session-id", session_id.parse().unwrap());
+    }
+    response
+}
+
+fn sse_event(value: &impl Serialize) -> Bytes {
+    let mut event = b"event: message\ndata: ".to_vec();
+    serde_json::to_writer(&mut event, value).expect("serializing MCP response into memory");
+    event.extend_from_slice(b"\n\n");
+    Bytes::from(event)
+}
+
+#[derive(Serialize)]
+struct ToolListResponse<'a> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    result: &'a RawValue,
+}
+
+pub(crate) struct ToolCatalog {
+    descriptors: Vec<Value>,
+    list_result: Box<RawValue>,
+}
+
+impl ToolCatalog {
+    pub fn new(mode: &str, profile: crate::config::WorkProfile) -> Result<Self> {
+        let descriptors = tool_descriptors(mode, profile);
+        #[derive(Serialize)]
+        struct List<'a> {
+            tools: &'a [Value],
+        }
+        let list_result = serde_json::value::to_raw_value(&List {
+            tools: &descriptors,
+        })?;
+        Ok(Self {
+            descriptors,
+            list_result,
+        })
+    }
+
+    pub fn descriptors(&self) -> &[Value] {
+        &self.descriptors
+    }
+
+    fn list_event(&self, id: &Value) -> Bytes {
+        sse_event(&ToolListResponse {
+            jsonrpc: "2.0",
+            id,
+            result: &self.list_result,
+        })
+    }
+}
+
+pub async fn get_endpoint(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = authenticate(&state, &headers) {
+        return response;
+    }
+    if !header_contains(&headers, header::ACCEPT, "text/event-stream") {
+        return json_error(
+            StatusCode::NOT_ACCEPTABLE,
+            -32000,
+            "Not Acceptable: client must accept text/event-stream",
+        );
+    }
+    if let Some(response) = validate_protocol_header(&headers) {
+        return response;
+    }
+    let Some(session_id) = headers
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            -32000,
+            "Bad Request: Mcp-Session-Id header is required",
+        );
+    };
+    let (sender, receiver) = mpsc::channel(8);
+    match state.mcp_sessions.attach_sse(session_id, sender) {
+        crate::state::AttachSseResult::Attached(protocol) => {
+            if !SUPPORTED_PROTOCOL_VERSIONS.contains(&protocol.as_str()) {
+                state.mcp_sessions.close(session_id);
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    -32000,
+                    "Unsupported session protocol",
+                );
+            }
+            sse_response(receiver, Some(session_id))
+        }
+        crate::state::AttachSseResult::Conflict => json_error(
+            StatusCode::CONFLICT,
+            -32000,
+            "Conflict: session already has an active SSE stream",
+        ),
+        crate::state::AttachSseResult::Missing => {
+            json_error(StatusCode::NOT_FOUND, -32001, "Session not found")
+        }
+    }
+}
+
+pub async fn endpoint(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(response) = authenticate(&state, &headers) {
+        return response;
+    }
+    if let Some(response) = validate_post_headers(&headers) {
+        return response;
+    }
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    state.connections.record("127.0.0.1", agent);
+    let Some(object) = body.as_object() else {
+        return json_error(StatusCode::BAD_REQUEST, -32600, "Invalid Request");
+    };
+    let id = body.get("id").cloned().unwrap_or(Value::Null);
+    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+    if method.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, -32600, "Invalid Request");
+    }
+    let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+    let is_initialize = method == "initialize";
+    let mut response_session = None;
+    let negotiated_protocol;
+    if is_initialize {
+        if headers.contains_key("mcp-session-id") {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                -32000,
+                "Bad Request: initialize must not include Mcp-Session-Id",
+            );
+        }
+        negotiated_protocol = requested_protocol(&params);
+    } else {
+        if let Some(response) = validate_protocol_header(&headers) {
+            return response;
+        }
+        let Some(session_id) = headers
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+        else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                -32000,
+                "Bad Request: Mcp-Session-Id header is required",
+            );
+        };
+        let Some(protocol) = state.mcp_sessions.touch(session_id) else {
+            return json_error(StatusCode::NOT_FOUND, -32001, "Session not found");
+        };
+        negotiated_protocol = SUPPORTED_PROTOCOL_VERSIONS
+            .iter()
+            .copied()
+            .find(|version| *version == protocol)
+            .unwrap_or(LATEST_PROTOCOL_VERSION);
+        response_session = Some(session_id.to_string());
+    }
+    if method.starts_with("notifications/") {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    if !object.contains_key("id") {
+        return json_error(StatusCode::BAD_REQUEST, -32600, "Invalid Request");
+    }
+    let response_session = if is_initialize {
+        let Some(session_id) = state.mcp_sessions.create(negotiated_protocol) else {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                -32002,
+                "MCP session capacity is full; retry after an existing call or stream closes",
+            );
+        };
+        Some(session_id)
+    } else {
+        response_session
+    };
+    let call_session = response_session.clone().unwrap();
+    if state.mcp_sessions.begin_call(&call_session).is_none() {
+        return json_error(StatusCode::NOT_FOUND, -32001, "Session not found");
+    }
+    let (sender, receiver) = mpsc::channel(1);
+    let protocol = negotiated_protocol.to_string();
+    let method = method.to_string();
+    tokio::spawn(async move {
+        let _call_guard = McpCallGuard {
+            state: state.clone(),
+            session_id: call_session,
+        };
+        let response_event = if method == "tools/list" {
+            state.tool_catalog.list_event(&id)
+        } else {
+            let response = match dispatch(&state, &method, params, &protocol).await {
+                Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                Err(error) => {
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":error.to_string()}})
+                }
+            };
+            sse_event(&response)
+        };
+        let _ = sender.send(Ok(response_event)).await;
+    });
+    sse_response(receiver, response_session.as_deref())
+}
+
+pub async fn delete_endpoint(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = authenticate(&state, &headers) {
+        return response;
+    }
+    if let Some(response) = validate_protocol_header(&headers) {
+        return response;
+    }
+    let Some(session_id) = headers
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            -32000,
+            "Bad Request: Mcp-Session-Id header is required",
+        );
+    };
+    if !state.mcp_sessions.close(session_id) {
+        return json_error(StatusCode::NOT_FOUND, -32001, "Session not found");
+    }
+    StatusCode::OK.into_response()
+}
+
+async fn dispatch(
+    state: &Arc<AppState>,
+    method: &str,
+    params: Value,
+    protocol_version: &str,
+) -> Result<Value> {
+    match method {
+        "initialize" => {
+            let base = instructions::context(std::slice::from_ref(&state.paths.base))?;
+            let mut text = instructions::authority(&state.tool_mode)?;
+            if base["found"].as_bool() == Some(true) {
+                let rendered = base["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| {
+                        format!(
+                            "--- {} ---\n{}",
+                            f["path"].as_str().unwrap_or(""),
+                            f["content"].as_str().unwrap_or("")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let _ = write!(
+                    text,
+                    "\n\nAGENTS.md for the default path (digest {}):\n{}",
+                    base["digest"].as_str().unwrap_or(""),
+                    rendered
+                );
+            }
+            Ok(
+                json!({"protocolVersion":protocol_version,"capabilities":{"tools":{}},"serverInfo":{"name":"wejksv","title":"wejksv","version":crate::VERSION},"instructions":text}),
+            )
+        }
+        "ping" => Ok(json!({})),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let meta = params.get("_meta");
+            call_tool(state, name, args, meta).await
+        }
+        _ => bail!("Method not found: {method}"),
+    }
+}
+
+fn annotation(read: bool, destructive: bool, open: bool) -> Value {
+    json!({"readOnlyHint":read,"destructiveHint":destructive,"openWorldHint":open})
+}
+fn obj(properties: Value, required: &[&str]) -> Value {
+    json!({"type":"object","properties":properties,"required":required})
+}
+
+fn output_obj(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": true
+    })
+}
+
+fn output_nullable(ty: &str) -> Value {
+    json!({"anyOf":[{"type":ty},{"type":"null"}]})
+}
+
+fn process_output(include_output: bool) -> Value {
+    let mut properties = json!({
+        "process_id":{"type":"string"},
+        "command":{"type":"string"},
+        "cwd":{"type":"string"},
+        "pid":{"type":"integer"},
+        "status":{"type":"string","enum":["running","completed","failed","stopped"]},
+        "return_code":output_nullable("integer"),
+        "started_at":{"type":"integer"},
+        "ended_at":output_nullable("integer")
+    });
+    let mut required = vec![
+        "process_id",
+        "command",
+        "cwd",
+        "pid",
+        "status",
+        "return_code",
+        "started_at",
+        "ended_at",
+    ];
+    if include_output {
+        let object = properties.as_object_mut().unwrap();
+        object.insert("output".into(), json!({"type":"string"}));
+        object.insert("output_cursor".into(), output_nullable("integer"));
+        object.insert("next_output_cursor".into(), json!({"type":"integer"}));
+        object.insert("output_dropped_chars".into(), json!({"type":"integer"}));
+        object.insert("output_truncated".into(), json!({"type":"boolean"}));
+        object.insert("output_artifact_path".into(), output_nullable("string"));
+        required.extend([
+            "output",
+            "output_cursor",
+            "next_output_cursor",
+            "output_dropped_chars",
+            "output_truncated",
+            "output_artifact_path",
+        ]);
+    }
+    output_obj(properties, &required)
+}
+
+fn command_output() -> Value {
+    output_obj(
+        json!({
+            "cwd":{"type":"string"},
+            "command":{"type":"string"},
+            "return_code":output_nullable("integer"),
+            "timed_out":{"type":"boolean"},
+            "duration_ms":{"type":"integer"},
+            "stdout":{"type":"string"},
+            "stderr":{"type":"string"},
+            "stdout_chars":{"type":"integer"},
+            "stderr_chars":{"type":"integer"},
+            "returned_output_chars":{"type":"integer"},
+            "stdout_truncated":{"type":"boolean"},
+            "stderr_truncated":{"type":"boolean"},
+            "stdout_omitted_chars":{"type":"integer"},
+            "stderr_omitted_chars":{"type":"integer"},
+            "output_truncated":{"type":"boolean"},
+            "output_compressed":{"type":"boolean"},
+            "stdout_artifact_path":output_nullable("string"),
+            "stderr_artifact_path":output_nullable("string")
+        }),
+        &[
+            "cwd",
+            "command",
+            "return_code",
+            "timed_out",
+            "duration_ms",
+            "stdout",
+            "stderr",
+            "stdout_chars",
+            "stderr_chars",
+            "returned_output_chars",
+            "stdout_truncated",
+            "stderr_truncated",
+            "stdout_omitted_chars",
+            "stderr_omitted_chars",
+            "output_truncated",
+            "output_compressed",
+            "stdout_artifact_path",
+            "stderr_artifact_path",
+        ],
+    )
+}
+
+fn workflow_output() -> Value {
+    output_obj(
+        json!({
+            "workflow":{"type":"string","enum":["translation","translation_review"]},
+            "ledger_path":{"type":"string"},
+            "source_path":{"type":"string"},
+            "target_path":{"type":"string"},
+            "completed_through":{"type":"integer"},
+            "next_line":{"type":"integer"},
+            "total_lines":{"type":"integer"},
+            "batches_completed":{"type":"integer"},
+            "changed_lines":{"type":"integer"},
+            "done":{"type":"boolean"},
+            "pending":{"anyOf":[{"type":"object"},{"type":"null"}]},
+            "committed":{"type":"object"},
+            "last_commit":{"anyOf":[{"type":"object"},{"type":"null"}]},
+            "recovered_transaction":{"type":"boolean"}
+        }),
+        &[
+            "workflow",
+            "ledger_path",
+            "completed_through",
+            "next_line",
+            "total_lines",
+            "batches_completed",
+            "changed_lines",
+            "done",
+            "pending",
+            "recovered_transaction",
+        ],
+    )
+}
+
+fn tool_title(name: &str) -> &'static str {
+    match name {
+        "server_status" => "Server status",
+        "list_roots" => "List filesystem roots",
+        "open_workspace" => "Open workspace",
+        "project_instructions" => "Project instructions",
+        "list_directory" => "List directory",
+        "read_text_file" => "Read text file",
+        "read_text_files" => "Read text files",
+        "workflow_inspect" => "Inspect guarded workflow",
+        "workflow_apply" => "Apply guarded workflow",
+        "apply_patch" => "Apply patch",
+        "undo_edit" => "Undo edit",
+        "search_files" => "Search files",
+        "search_files_batch" => "Search files batch",
+        "show_changes" => "Show changes",
+        "translation_batch" => "Translate line batch",
+        "translation_review_batch" => "Review translation batch",
+        "path_operation" => "Manage path",
+        "exec_command" => "Execute command",
+        "process_control" => "Control process",
+        "write_text_file" => "Write text file",
+        "replace_text" => "Replace text",
+        "make_directory" => "Create directory",
+        "move_path" => "Move path",
+        "copy_path" => "Copy path",
+        "delete_path" => "Delete path",
+        "run_command" => "Run command",
+        "start_process" => "Start process",
+        "process_status" => "Process status",
+        "list_processes" => "List processes",
+        "stop_process" => "Stop process",
+        _ => "WebJK tool",
+    }
+}
+
+fn tool_output_schema(name: &str) -> Value {
+    let directory_entry = json!({
+        "type":"object",
+        "properties":{
+            "name":{"type":"string"},
+            "path":{"type":"string"},
+            "type":{"type":"string"},
+            "size":output_nullable("integer"),
+            "modified_at":output_nullable("integer")
+        },
+        "required":["name","path","type","size","modified_at"],
+        "additionalProperties":false
+    });
+    let read_result = output_obj(
+        json!({
+            "path":{"type":"string"},
+            "content":{"type":"string"},
+            "start_line":{"type":"integer"},
+            "start_char":{"type":"integer"},
+            "returned_lines":{"type":"integer"},
+            "returned_chars":{"type":"integer"},
+            "total_lines":{"type":"integer"},
+            "truncated":{"type":"boolean"},
+            "next_start_line":output_nullable("integer"),
+            "next_start_char":output_nullable("integer"),
+            "content_sha256":{"type":"string"},
+            "size":{"type":"integer"}
+        }),
+        &[
+            "path",
+            "content",
+            "start_line",
+            "start_char",
+            "returned_lines",
+            "returned_chars",
+            "total_lines",
+            "truncated",
+            "next_start_line",
+            "next_start_char",
+            "content_sha256",
+            "size",
+        ],
+    );
+    let search_result = output_obj(
+        json!({
+            "path":{"type":"string"},
+            "query":{"type":"string"},
+            "engine":{"type":"string","const":"rg"},
+            "count":{"type":"integer"},
+            "matches":{"type":"array","items":{"type":"string"}},
+            "returned_chars":{"type":"integer"},
+            "truncated":{"type":"boolean"},
+            "skipped_windows_reserved":{"type":"boolean"},
+            "skipped_inaccessible":{"type":"boolean"},
+            "warning":{"type":"string"}
+        }),
+        &[
+            "path",
+            "query",
+            "engine",
+            "count",
+            "matches",
+            "returned_chars",
+            "truncated",
+        ],
+    );
+    match name {
+        "server_status" => output_obj(
+            json!({
+                "ok":{"type":"boolean"},"name":{"type":"string"},"version":{"type":"string"},
+                "tool_mode":{"type":"string"},"tool_count":{"type":"integer"},"limits":{"type":"object"},
+                "child_environment":{"type":"string"},"running_processes":{"type":"integer"},
+                "mcp_sessions":{"type":"integer"},"oauth_enabled":{"type":"boolean"},
+                "diagnostic_errors":{"type":"integer"},"diagnostic_warnings":{"type":"integer"}
+            }),
+            &[
+                "ok",
+                "name",
+                "version",
+                "tool_mode",
+                "tool_count",
+                "limits",
+                "child_environment",
+                "running_processes",
+                "mcp_sessions",
+                "oauth_enabled",
+                "diagnostic_errors",
+                "diagnostic_warnings",
+            ],
+        ),
+        "list_roots" => output_obj(
+            json!({"roots":{"type":"array","items":{"type":"string"}}}),
+            &["roots"],
+        ),
+        "open_workspace" => output_obj(
+            json!({
+                "workspace_id":{"type":"string"},"root":{"type":"string"},
+                "path_prefix":{"type":"string"},"reused":{"type":"boolean"},
+                "expires_after_seconds":{"type":"integer"},"instructions":{"type":"object"},
+                "first_page":{
+                    "type":"object",
+                    "properties":{
+                        "path":{"type":"string"},
+                        "entries":{"type":"array","items":{"type":"string"}},
+                        "entry_format":{"type":"string","const":"names"},
+                        "returned":{"type":"integer"},
+                        "total":{"type":"integer"},
+                        "truncated":{"type":"boolean"},
+                        "next_cursor":output_nullable("string")
+                    },
+                    "required":["path","entries","entry_format","returned","total","truncated","next_cursor"]
+                }
+            }),
+            &[
+                "workspace_id",
+                "root",
+                "path_prefix",
+                "reused",
+                "expires_after_seconds",
+                "instructions",
+            ],
+        ),
+        "project_instructions" => output_obj(
+            json!({
+                "found":{"type":"boolean"},"applies_to":{"type":"array","items":{"type":"string"}},
+                "files":{"type":"array","items":{"oneOf":[{"type":"string"},{"type":"object"}]}},
+                "digest":{"type":"string"},"truncated":{"type":"boolean"},
+                "content_included":{"type":"boolean"},"precedence":{"type":"string"},
+                "unchanged":{"type":"boolean"}
+            }),
+            &[
+                "found",
+                "files",
+                "digest",
+                "truncated",
+                "content_included",
+                "unchanged",
+            ],
+        ),
+        "list_directory" => output_obj(
+            json!({
+                "path":{"type":"string"},
+                "entries":{"type":"array","items":{"oneOf":[{"type":"string"},directory_entry]}},
+                "entry_format":{"type":"string","enum":["names","full"]},
+                "returned":{"type":"integer"},
+                "total":{"type":"integer"},
+                "truncated":{"type":"boolean"},
+                "next_cursor":output_nullable("string")
+            }),
+            &[
+                "path",
+                "entries",
+                "entry_format",
+                "returned",
+                "total",
+                "truncated",
+                "next_cursor",
+            ],
+        ),
+        "read_text_file" => read_result,
+        "workflow_inspect" => output_obj(
+            json!({
+                "status":{"type":"string","const":"READY"},
+                "workflow_id":{"type":"string"},"root":{"type":"string"},
+                "instruction_digest":{"type":"string"},"target_hashes":{"type":"object"},
+                "verification_commands":{"type":"array","items":{"type":"string"}},
+                "evidence":{"type":"array","items":{"type":"object"}},
+                "expires_in_seconds":{"type":"integer"}
+            }),
+            &[
+                "status",
+                "workflow_id",
+                "root",
+                "instruction_digest",
+                "target_hashes",
+                "verification_commands",
+                "evidence",
+                "expires_in_seconds",
+            ],
+        ),
+        "workflow_apply" => output_obj(
+            json!({
+                "status":{"type":"string"},"workflow_id":{"type":"string"},
+                "request_id":{"type":"string"},"file_count":{"type":"integer"},
+                "additions":{"type":"integer"},"removals":{"type":"integer"},
+                "files":{"type":"array","items":{"type":"object"}},
+                "undo_id":output_nullable("string"),"undo_available":{"type":"boolean"},
+                "verification":{"type":"array","items":{"type":"object"}},
+                "verification_skipped":{"type":"boolean"},"replayed":{"type":"boolean"}
+            }),
+            &[
+                "status",
+                "workflow_id",
+                "request_id",
+                "file_count",
+                "additions",
+                "removals",
+                "files",
+                "undo_id",
+                "undo_available",
+                "verification",
+                "verification_skipped",
+                "replayed",
+            ],
+        ),
+        "read_text_files" | "search_files_batch" => output_obj(
+            json!({
+                "requested":{"type":"integer"},"completed":{"type":"integer"},
+                "succeeded":{"type":"integer"},"errors":{"type":"integer"},
+                "returned_chars":{"type":"integer"},"truncated":{"type":"boolean"},
+                "next_request_index":output_nullable("integer"),
+                "results":{"type":"array","items":{"type":"object"}}
+            }),
+            &[
+                "requested",
+                "completed",
+                "succeeded",
+                "errors",
+                "returned_chars",
+                "truncated",
+                "next_request_index",
+                "results",
+            ],
+        ),
+        "apply_patch" => output_obj(
+            json!({
+                "status":{"type":"string","const":"applied"},"file_count":{"type":"integer"},
+                "additions":{"type":"integer"},"removals":{"type":"integer"},
+                "files":{"type":"array","items":{"type":"object","properties":{
+                    "path":{"type":"string"},"previous_path":output_nullable("string"),
+                    "operation":{"type":"string"},"additions":{"type":"integer"},"removals":{"type":"integer"}
+                },"required":["path","previous_path","operation","additions","removals"],"additionalProperties":false}},
+                "undo_id":output_nullable("string"),"undo_available":{"type":"boolean"}
+            }),
+            &[
+                "status",
+                "file_count",
+                "additions",
+                "removals",
+                "files",
+                "undo_id",
+                "undo_available",
+            ],
+        ),
+        "undo_edit" => output_obj(
+            json!({
+                "undone":{"type":"string"},"created_at":{"type":"integer"},
+                "file_count":{"type":"integer"},"files":{"type":"array","items":{"type":"string"}}
+            }),
+            &["undone", "created_at", "file_count", "files"],
+        ),
+        "search_files" => search_result,
+        "show_changes" => output_obj(
+            json!({
+                "repo_root":{"type":"string"},"status":{"type":"string"},"stat":{"type":"string"},
+                "unstaged_diff":{"type":"string"},"staged_diff":{"type":"string"},"truncated":{"type":"boolean"}
+            }),
+            &[
+                "repo_root",
+                "status",
+                "stat",
+                "unstaged_diff",
+                "staged_diff",
+                "truncated",
+            ],
+        ),
+        "translation_batch" | "translation_review_batch" => workflow_output(),
+        "write_text_file" => output_obj(
+            json!({"path":{"type":"string"},"bytes_written":{"type":"integer"},"undo_id":output_nullable("string"),"undo_available":{"type":"boolean"}}),
+            &["path", "bytes_written", "undo_id", "undo_available"],
+        ),
+        "replace_text" => output_obj(
+            json!({"path":{"type":"string"},"replacements":{"type":"integer"},"undo_id":output_nullable("string"),"undo_available":{"type":"boolean"}}),
+            &["path", "replacements", "undo_id", "undo_available"],
+        ),
+        "make_directory" => output_obj(
+            json!({"path":{"type":"string"},"created":{"type":"boolean"}}),
+            &["path", "created"],
+        ),
+        "copy_path" => output_obj(
+            json!({"source":{"type":"string"},"destination":{"type":"string"},"copied":{"type":"boolean"}}),
+            &["source", "destination", "copied"],
+        ),
+        "move_path" => output_obj(
+            json!({"source":{"type":"string"},"destination":{"type":"string"},"moved":{"type":"boolean"}}),
+            &["source", "destination", "moved"],
+        ),
+        "delete_path" => output_obj(json!({"deleted":{"type":"string"}}), &["deleted"]),
+        "path_operation" => json!({
+            "type":"object",
+            "oneOf":[
+                output_obj(json!({"path":{"type":"string"},"created":{"type":"boolean"}}), &["path","created"]),
+                output_obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"copied":{"type":"boolean"}}), &["source","destination","copied"]),
+                output_obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"moved":{"type":"boolean"}}), &["source","destination","moved"]),
+                output_obj(json!({"deleted":{"type":"string"}}), &["deleted"])
+            ]
+        }),
+        "run_command" => command_output(),
+        "exec_command" => json!({"type":"object","oneOf":[command_output(),process_output(false)]}),
+        "start_process" | "stop_process" => process_output(false),
+        "process_status" => process_output(true),
+        "list_processes" => output_obj(
+            json!({"processes":{"type":"array","items":process_output(true)}}),
+            &["processes"],
+        ),
+        "process_control" => json!({
+            "type":"object",
+            "anyOf":[
+                output_obj(json!({"processes":{"type":"array","items":process_output(true)}}), &["processes"]),
+                process_output(true),
+                process_output(false)
+            ]
+        }),
+        _ => output_obj(json!({}), &[]),
+    }
+}
+
+fn descriptor(name: &str, description: &str, input: Value, annotations: Value) -> Value {
+    json!({
+        "name":name,
+        "title":tool_title(name),
+        "description":description,
+        "inputSchema":input,
+        "outputSchema":tool_output_schema(name),
+        "annotations":annotations
+    })
+}
+fn nullable(ty: &str, default: Value) -> Value {
+    json!({"anyOf":[{"type":ty},{"type":"null"}],"default":default})
+}
+
+pub fn tool_count(mode: &str) -> usize {
+    if mode == "compact" { 16 } else { 27 }
+}
+
+pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) -> Vec<Value> {
+    let full = mode != "compact";
+    let work_limits = work_profile.limits();
+    let ro = annotation(true, false, false);
+    let write = annotation(false, false, false);
+    let destructive = annotation(false, true, false);
+    let execute = annotation(false, true, true);
+    let mut all = Vec::with_capacity(tool_count(mode));
+    if full {
+        all.push(descriptor(
+            "server_status",
+            "Return server status and configured limits.",
+            obj(json!({}), &[]),
+            ro.clone(),
+        ));
+        all.push(descriptor(
+            "list_roots",
+            "List available filesystem roots.",
+            obj(json!({}), &[]),
+            ro.clone(),
+        ));
+    }
+    all.push(descriptor(
+        "open_workspace",
+        "Register one project root for 24 hours and read its instructions. If you also need the top-level directory listing, set first_page_entries in this same call. Reuse the returned @workspace_id/ prefix with relative paths.",
+        obj(json!({
+            "path":{"type":"string","minLength":1},
+            "first_page_entries":{"anyOf":[{"type":"integer","minimum":1,"maximum":50},{"type":"null"}],"default":null}
+        }), &["path"]),
+        ro.clone(),
+    ));
+    if full {
+        all.push(descriptor("project_instructions","Compatibility fallback for reading applicable AGENTS.md without registering a reusable workspace.",obj(json!({"paths":nullable("array",Value::Null),"known_digest":nullable("string",Value::Null)}),&[]),ro.clone()));
+    }
+    all.push(descriptor("list_directory","List one directory in stable pages. Returns names only by default; set details=true only when file metadata is needed. Prefer search_files when the target name or text is already known.",obj(json!({"path":nullable("string",Value::Null),"max_entries":{"type":"integer","default":100,"minimum":1,"maximum":1000},"cursor":nullable("string",Value::Null),"details":{"type":"boolean","default":false}}),&[]),ro.clone()));
+    all.push(descriptor("read_text_file","Read a bounded UTF-8 range. Continue with next_start_line and next_start_char when truncated.",obj(json!({"path":{"type":"string"},"start_line":{"type":"integer","default":1},"max_lines":{"type":"integer","default":2000},"max_chars":{"type":"integer","default":20000},"start_char":{"type":"integer","default":0}}),&["path"]),ro.clone()));
+    all.push(descriptor("read_text_files",&format!("Read up to {} independent text ranges in one call with one shared output budget.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(json!({"path":{"type":"string","minLength":1},"start_line":{"type":"integer","default":1,"minimum":1},"max_lines":{"type":"integer","default":500,"minimum":1,"maximum":10000},"max_chars":{"type":"integer","default":10000,"minimum":1000,"maximum":50000},"start_char":{"type":"integer","default":0,"minimum":0}}),&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
+    all.push(descriptor(
+        "workflow_inspect",
+        "First pulse: snapshot declared target hashes and applicable instructions, gather bounded evidence, and choose language-aware verification commands. No project files are changed.",
+        obj(json!({
+            "path":nullable("string",Value::Null),
+            "changed_paths":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"string","minLength":1}},
+            "read_paths":{"type":"array","maxItems":20,"items":{"type":"string","minLength":1}},
+            "max_total_chars":{"type":"integer","default":40000,"minimum":1000,"maximum":100000}
+        }),&["changed_paths"]),
+        ro.clone(),
+    ));
+    all.push(descriptor(
+        "workflow_apply",
+        "Second pulse: reject instruction or file drift, apply only the inspected targets once, run detected verification, and roll back automatically on verification failure.",
+        obj(json!({
+            "workflow_id":{"type":"string","minLength":8,"maxLength":80},
+            "request_id":{"type":"string","minLength":8,"maxLength":80},
+            "patch":{"type":"string"},
+            "verify":{"type":"boolean","default":true}
+        }),&["workflow_id","request_id","patch"]),
+        destructive.clone(),
+    ));
+    all.push(descriptor(
+        "apply_patch",
+        "Apply one validated multi-file patch for add, update, delete, and move operations.",
+        obj(
+            json!({"patch":{"type":"string"},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),
+            &["patch"],
+        ),
+        destructive.clone(),
+    ));
+    all.push(descriptor("undo_edit","Safely undo a recent write, replacement, or patch only if every affected file is unchanged since that edit.",obj(json!({"edit_id":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&[]),destructive.clone()));
+    all.push(descriptor("search_files","Search text files on demand without maintaining an index. Uses ripgrep when available.",obj(json!({"query":{"type":"string"},"path":nullable("string",Value::Null),"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":200},"max_chars":{"type":"integer","default":20000}}),&["query"]),ro.clone()));
+    all.push(descriptor("search_files_batch",&format!("Run up to {} independent ripgrep searches with one shared output budget.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(json!({"query":{"type":"string","minLength":1},"path":nullable("string",Value::Null),"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":100},"max_chars":{"type":"integer","default":10000}}),&["query"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
+    all.push(descriptor("show_changes","Show bounded staged and unstaged Git changes on demand.",obj(json!({"path":nullable("string",Value::Null),"max_output_chars":{"type":"integer","default":100000}}),&[]),ro.clone()));
+    all.push(descriptor(
+        "translation_batch",
+        "Use only for creating or continuing a line-aligned translation. start resumes or returns compact [line, source, target] rows; commit_next atomically saves every translated line in the pending batch, advances the checkpoint, and returns the next batch in the same call. Never use this for review-only work.",
+        obj(
+            json!({
+                "action":{"type":"string","enum":["start","commit_next","status"]},
+                "source_path":{"type":"string","minLength":1},
+                "target_path":{"type":"string","minLength":1},
+                "ledger_path":nullable("string",Value::Null),
+                "start_line":{"type":"integer","default":1,"minimum":1},
+                "batch_lines":{"type":"integer","default":250,"minimum":1,"maximum":1000},
+                "max_chars":{"type":"integer","default":40000,"minimum":2000,"maximum":80000},
+                "batch_id":nullable("string",Value::Null),
+                "translations":{"type":"array","maxItems":1000,"items":obj(json!({"line":{"type":"integer","minimum":1},"text":{"type":"string"}}),&["line","text"])},
+                "note":nullable("string",Value::Null),
+                "request_id":nullable("string",Value::Null),
+                "instructions_digest":nullable("string",Value::Null)
+            }),
+            &["action","source_path","target_path"],
+        ),
+        write.clone(),
+    ));
+    all.push(descriptor(
+        "translation_review_batch",
+        "Use only for checking an existing line-aligned translation against its source. start resumes or returns compact [line, source, target] rows; commit_next records pass or applies listed corrections, advances the verified checkpoint, and returns the next batch in the same call. Never use this to create an untranslated target.",
+        obj(
+            json!({
+                "action":{"type":"string","enum":["start","commit_next","status"]},
+                "source_path":{"type":"string","minLength":1},
+                "target_path":{"type":"string","minLength":1},
+                "ledger_path":nullable("string",Value::Null),
+                "start_line":{"type":"integer","default":1,"minimum":1},
+                "batch_lines":{"type":"integer","default":250,"minimum":1,"maximum":1000},
+                "max_chars":{"type":"integer","default":40000,"minimum":2000,"maximum":80000},
+                "batch_id":nullable("string",Value::Null),
+                "verdict":{"anyOf":[{"type":"string","enum":["pass","corrected"]},{"type":"null"}],"default":null},
+                "corrections":{"type":"array","maxItems":1000,"items":obj(json!({"line":{"type":"integer","minimum":1},"text":{"type":"string"}}),&["line","text"])},
+                "note":nullable("string",Value::Null),
+                "request_id":nullable("string",Value::Null),
+                "instructions_digest":nullable("string",Value::Null)
+            }),
+            &["action","source_path","target_path"],
+        ),
+        write.clone(),
+    ));
+    if !full {
+        all.push(descriptor("path_operation","Create a directory, copy, move, or delete a local path.",obj(json!({"operation":{"type":"string","enum":["mkdir","copy","move","delete"]},"path":{"type":"string"},"destination":nullable("string",Value::Null),"overwrite":{"type":"boolean","default":false},"recursive":{"type":"boolean","default":false},"parents":{"type":"boolean","default":true},"confirm_path":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["operation","path"]),destructive));
+        all.push(descriptor("exec_command","Run PowerShell and either wait for completion or return a background process ID.",obj(json!({"command":{"type":"string"},"cwd":nullable("string",Value::Null),"background":{"type":"boolean","default":false},"timeout_seconds":{"type":"integer","default":120},"max_output_chars":{"type":"integer","default":100000},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute));
+        all.push(descriptor("process_control","List, inspect, or stop background jobs created by exec_command. For status, pass the previous next_output_cursor to receive only new output.",obj(json!({"action":{"type":"string","enum":["list","status","stop"]},"process_id":nullable("string",Value::Null),"tail_chars":{"type":"integer","default":20000},"output_cursor":nullable("integer",Value::Null)}),&["action"]),annotation(false,true,false)));
+    } else {
+        all.push(descriptor("write_text_file","Write one UTF-8 text file atomically.",obj(json!({"path":{"type":"string"},"content":{"type":"string"},"create_parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","content"]),write.clone()));
+        all.push(descriptor("replace_text","Replace exact text atomically.",obj(json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"count":{"type":"integer","default":0},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","old","new"]),write.clone()));
+        all.push(descriptor("make_directory","Create a directory.",obj(json!({"path":{"type":"string"},"parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path"]),write.clone()));
+        all.push(descriptor("move_path","Move a file or directory.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["source","destination"]),destructive.clone()));
+        all.push(descriptor("copy_path","Copy a file or directory.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["source","destination"]),write.clone()));
+        all.push(descriptor("delete_path","Delete a confirmed path.",obj(json!({"path":{"type":"string"},"recursive":{"type":"boolean","default":false},"confirm_path":{"type":"string"},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","confirm_path"]),destructive.clone()));
+        all.push(descriptor("run_command","Run a bounded PowerShell command.",obj(json!({"command":{"type":"string"},"cwd":nullable("string",Value::Null),"timeout_seconds":{"type":"integer","default":120},"max_output_chars":{"type":"integer","default":100000},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute.clone()));
+        all.push(descriptor("start_process","Start a background PowerShell process.",obj(json!({"command":{"type":"string"},"cwd":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute));
+        all.push(descriptor("process_status","Inspect a background process. Pass the previous next_output_cursor to receive only new output.",obj(json!({"process_id":{"type":"string"},"tail_chars":{"type":"integer","default":20000},"output_cursor":nullable("integer",Value::Null)}),&["process_id"]),ro.clone()));
+        all.push(descriptor(
+            "list_processes",
+            "List background processes.",
+            obj(json!({}), &[]),
+            ro,
+        ));
+        all.push(descriptor(
+            "stop_process",
+            "Stop a background process.",
+            obj(json!({"process_id":{"type":"string"}}), &["process_id"]),
+            destructive,
+        ));
+    }
+    all
+}
+
+fn s<'a>(a: &'a Value, k: &str) -> Result<&'a str> {
+    a.get(k).and_then(Value::as_str).ok_or_else(|| {
+        crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            format!("{k} is required"),
+        )
+    })
+}
+fn opt<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
+    a.get(k).and_then(Value::as_str)
+}
+fn u(a: &Value, k: &str, d: u64) -> u64 {
+    a.get(k).and_then(Value::as_u64).unwrap_or(d)
+}
+fn b(a: &Value, k: &str, d: bool) -> bool {
+    a.get(k).and_then(Value::as_bool).unwrap_or(d)
+}
+
+async fn persist_wave_diagnostics(
+    state: &Arc<AppState>,
+    source: &'static str,
+    events: Vec<(&'static str, String, String)>,
+) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        state
+            .diagnostics
+            .record_many(events.iter().map(|(level, operation, message)| {
+                (*level, source, operation.as_str(), message.as_str())
+            }));
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("diagnostic worker failed: {error}"))?;
+    Ok(())
+}
+
+async fn read_text_files_batch(state: &Arc<AppState>, a: &Value) -> Result<Value> {
+    let limits = state.config.work_profile.limits();
+    let requests = a
+        .get("requests")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            crate::tool_error::user(
+                crate::tool_error::ToolErrorKind::InvalidInput,
+                "requests is required",
+            )
+        })?
+        .clone();
+    if requests.is_empty() || requests.len() > limits.batch_max_items {
+        return Err(crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            format!(
+                "requests must contain 1 to {} items for the active work profile",
+                limits.batch_max_items
+            ),
+        ));
+    }
+    let total_budget = u(a, "max_total_chars", limits.batch_default_chars as u64)
+        .clamp(1000, limits.batch_max_chars as u64) as usize;
+    let mut remaining = total_budget;
+    let mut results = Vec::new();
+    let mut errors = 0usize;
+    let mut next = 0usize;
+    while next < requests.len() && remaining >= 1000 {
+        let active = limits
+            .batch_concurrency
+            .min(requests.len() - next)
+            .min((remaining / 1000).max(1));
+        let fair_budget = (remaining / active).max(1000);
+        let mut workers = tokio::task::JoinSet::new();
+        for (index, item) in requests.iter().enumerate().skip(next).take(active) {
+            let item = item.clone();
+            let paths = state.paths.clone();
+            let cap = u(&item, "max_chars", 10000)
+                .clamp(1000, crate::tools::MAX_READ_CHARS as u64)
+                .min(fair_budget as u64) as usize;
+            workers.spawn_blocking(move || {
+                let label = opt(&item, "path").unwrap_or("").to_string();
+                let result = (|| {
+                    paths.read_text(
+                        s(&item, "path")?,
+                        u(&item, "start_line", 1) as usize,
+                        u(&item, "max_lines", 500) as usize,
+                        cap,
+                        u(&item, "start_char", 0) as usize,
+                    )
+                })();
+                (index, label, result)
+            });
+        }
+        let mut completed = Vec::with_capacity(active);
+        while let Some(joined) = workers.join_next().await {
+            completed.push(joined.map_err(|error| {
+                anyhow::anyhow!("read batch worker failed unexpectedly: {error}")
+            })?);
+        }
+        completed.sort_by_key(|(index, _, _)| *index);
+        let mut wave_diagnostics = Vec::new();
+        for (index, label, result) in completed {
+            match result {
+                Ok(mut value) => {
+                    remaining = remaining
+                        .saturating_sub(value["returned_chars"].as_u64().unwrap_or(0) as usize);
+                    value
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("request_index".into(), json!(index));
+                    results.push(value);
+                }
+                Err(error) => {
+                    errors += 1;
+                    let message = error.to_string();
+                    let level = diagnostic_level(&error, &message);
+                    wave_diagnostics.push((level, label.clone(), message.clone()));
+                    results.push(json!({"path":label,"error":message,"returned_chars":0,"truncated":false,"request_index":index}));
+                }
+            }
+        }
+        persist_wave_diagnostics(state, "일괄 읽기", wave_diagnostics).await?;
+        next += active;
+    }
+    Ok(json!({
+        "requested":requests.len(),
+        "completed":results.len(),
+        "succeeded":results.len()-errors,
+        "errors":errors,
+        "parallelism":limits.batch_concurrency,
+        "returned_chars":total_budget-remaining,
+        "truncated":next<requests.len()||results.iter().any(|r|r["truncated"]==true),
+        "next_request_index":if next<requests.len(){Some(next)}else{None},
+        "results":results
+    }))
+}
+
+async fn search_files_batch(state: &Arc<AppState>, a: &Value) -> Result<Value> {
+    let limits = state.config.work_profile.limits();
+    let requests = a
+        .get("requests")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            crate::tool_error::user(
+                crate::tool_error::ToolErrorKind::InvalidInput,
+                "requests is required",
+            )
+        })?
+        .clone();
+    if requests.is_empty() || requests.len() > limits.batch_max_items {
+        return Err(crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            format!(
+                "requests must contain 1 to {} items for the active work profile",
+                limits.batch_max_items
+            ),
+        ));
+    }
+    let total_budget = u(a, "max_total_chars", limits.batch_default_chars as u64)
+        .clamp(1000, limits.batch_max_chars as u64) as usize;
+    let mut remaining = total_budget;
+    let mut results = Vec::new();
+    let mut errors = 0usize;
+    let mut next = 0usize;
+    while next < requests.len() && remaining >= 1000 {
+        let active = limits
+            .batch_concurrency
+            .min(requests.len() - next)
+            .min((remaining / 1000).max(1));
+        let fair_budget = (remaining / active).max(1000);
+        let mut workers = tokio::task::JoinSet::new();
+        for (index, item) in requests.iter().enumerate().skip(next).take(active) {
+            let item = item.clone();
+            let paths = state.paths.clone();
+            let cap = u(&item, "max_chars", 10000)
+                .clamp(1000, crate::tools::MAX_TOOL_OUTPUT as u64)
+                .min(fair_budget as u64) as usize;
+            workers.spawn(async move {
+                let label = opt(&item, "query").unwrap_or("").to_string();
+                let result = async {
+                    paths
+                        .search(
+                            s(&item, "query")?,
+                            opt(&item, "path"),
+                            opt(&item, "glob"),
+                            b(&item, "regex", false),
+                            u(&item, "max_results", 100) as usize,
+                            cap,
+                        )
+                        .await
+                }
+                .await;
+                (index, label, result)
+            });
+        }
+        let mut completed = Vec::with_capacity(active);
+        while let Some(joined) = workers.join_next().await {
+            completed.push(joined.map_err(|error| {
+                anyhow::anyhow!("search batch worker failed unexpectedly: {error}")
+            })?);
+        }
+        completed.sort_by_key(|(index, _, _)| *index);
+        let mut wave_diagnostics = Vec::new();
+        for (index, label, result) in completed {
+            match result {
+                Ok(mut value) => {
+                    remaining = remaining
+                        .saturating_sub(value["returned_chars"].as_u64().unwrap_or(0) as usize);
+                    value
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("request_index".into(), json!(index));
+                    results.push(value);
+                }
+                Err(error) => {
+                    errors += 1;
+                    let message = error.to_string();
+                    let level = diagnostic_level(&error, &message);
+                    wave_diagnostics.push((level, label.clone(), message.clone()));
+                    results.push(json!({"query":label,"error":message,"returned_chars":0,"truncated":false,"request_index":index}));
+                }
+            }
+        }
+        persist_wave_diagnostics(state, "일괄 검색", wave_diagnostics).await?;
+        next += active;
+    }
+    Ok(json!({
+        "requested":requests.len(),
+        "completed":results.len(),
+        "succeeded":results.len()-errors,
+        "errors":errors,
+        "parallelism":limits.batch_concurrency,
+        "returned_chars":total_budget-remaining,
+        "truncated":next<requests.len()||results.iter().any(|r|r["truncated"]==true),
+        "next_request_index":if next<requests.len(){Some(next)}else{None},
+        "results":results
+    }))
+}
+
+// Keep blocking filesystem and mutation operations off Tokio's network workers.
+static SYNC_TOOL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
+async fn execute(state: &Arc<AppState>, name: &str, a: &Value) -> Result<Value> {
+    let p = &state.paths;
+    match name {
+        "server_status" => Ok(state.status()),
+        "read_text_files" => read_text_files_batch(state, a).await,
+        "workflow_inspect" => state.workflows.inspect(p, a).await,
+        "workflow_apply" => state.workflows.apply(p, &state.processes, a).await,
+        "search_files" => {
+            p.search(
+                s(a, "query")?,
+                opt(a, "path"),
+                opt(a, "glob"),
+                b(a, "regex", false),
+                u(a, "max_results", 200) as usize,
+                u(a, "max_chars", 20000) as usize,
+            )
+            .await
+        }
+        "search_files_batch" => search_files_batch(state, a).await,
+        "show_changes" => {
+            p.git_changes(opt(a, "path"), u(a, "max_output_chars", 100000) as usize)
+                .await
+        }
+        "exec_command" | "run_command" => {
+            let cwd = p.resolve(opt(a, "cwd"));
+            p.require_read(&cwd)?;
+            p.require_write(&cwd)?;
+            let references = opt(a, "cwd").into_iter().collect::<Vec<_>>();
+            p.require_context(
+                &references,
+                std::slice::from_ref(&cwd),
+                opt(a, "instructions_digest"),
+            )?;
+            if name == "exec_command" && b(a, "background", false) {
+                state.processes.start(s(a, "command")?, &cwd)
+            } else {
+                state
+                    .processes
+                    .run(
+                        s(a, "command")?,
+                        &cwd,
+                        u(a, "timeout_seconds", 120),
+                        u(a, "max_output_chars", 100000) as usize,
+                    )
+                    .await
+            }
+        }
+        "start_process" => {
+            let cwd = p.resolve(opt(a, "cwd"));
+            p.require_read(&cwd)?;
+            p.require_write(&cwd)?;
+            let references = opt(a, "cwd").into_iter().collect::<Vec<_>>();
+            p.require_context(
+                &references,
+                std::slice::from_ref(&cwd),
+                opt(a, "instructions_digest"),
+            )?;
+            state.processes.start(s(a, "command")?, &cwd)
+        }
+        "process_status" => {
+            state
+                .processes
+                .status(
+                    s(a, "process_id")?,
+                    u(a, "tail_chars", 20000) as usize,
+                    a.get("output_cursor")
+                        .and_then(Value::as_u64)
+                        .map(|value| value as usize),
+                )
+                .await
+        }
+        "list_processes" => Ok(state.processes.list().await),
+        "stop_process" => state.processes.stop(s(a, "process_id")?).await,
+        "process_control" => match s(a, "action")? {
+            "list" => Ok(state.processes.list().await),
+            "status" => {
+                state
+                    .processes
+                    .status(
+                        s(a, "process_id")?,
+                        u(a, "tail_chars", 20000) as usize,
+                        a.get("output_cursor")
+                            .and_then(Value::as_u64)
+                            .map(|value| value as usize),
+                    )
+                    .await
+            }
+            "stop" => state.processes.stop(s(a, "process_id")?).await,
+            x => bail!("unknown process action: {x}"),
+        },
+        _ => {
+            let permit = SYNC_TOOL_SLOTS
+                .acquire()
+                .await
+                .map_err(|_| anyhow::anyhow!("tool worker unavailable"))?;
+            let state = state.clone();
+            let name = name.to_owned();
+            let args = a.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                execute_sync(&state, &name, &args)
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("tool worker failed: {error}"))?
+        }
+    }
+}
+
+fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value) -> Result<Value> {
+    let p = &state.paths;
+    match name {
+        "list_roots" => Ok(json!({"roots":p.roots()})),
+        "open_workspace" => {
+            let entries = match a.get("first_page_entries") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .filter(|limit| (1..=50).contains(limit))
+                        .ok_or_else(|| {
+                            crate::tool_error::user(
+                                crate::tool_error::ToolErrorKind::InvalidInput,
+                                "first_page_entries must be an integer between 1 and 50",
+                            )
+                        })? as usize,
+                ),
+            };
+            p.open_workspace(s(a, "path")?, entries)
+        }
+        "project_instructions" => {
+            let paths: Vec<String> = a
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|v| {
+                    v.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            p.project_instructions(&paths, opt(a, "known_digest"))
+        }
+        "list_directory" => p.list_directory(
+            opt(a, "path"),
+            u(a, "max_entries", 100) as usize,
+            opt(a, "cursor"),
+            b(a, "details", false),
+        ),
+        "read_text_file" => p.read_text(
+            s(a, "path")?,
+            u(a, "start_line", 1) as usize,
+            u(a, "max_lines", 2000) as usize,
+            u(a, "max_chars", 20000) as usize,
+            u(a, "start_char", 0) as usize,
+        ),
+        "apply_patch" => state.receipts.execute(opt(a, "request_id"), name, a, || {
+            p.apply_patch(s(a, "patch")?, opt(a, "instructions_digest"))
+        }),
+        "undo_edit" => state.receipts.execute(opt(a, "request_id"), name, a, || {
+            p.undo_edit(opt(a, "edit_id"), opt(a, "instructions_digest"))
+        }),
+        "write_text_file" => state.receipts.execute(opt(a, "request_id"), name, a, || {
+            p.write_text(
+                s(a, "path")?,
+                s(a, "content")?,
+                b(a, "create_parents", true),
+                opt(a, "instructions_digest"),
+            )
+        }),
+        "replace_text" => state.receipts.execute(opt(a, "request_id"), name, a, || {
+            p.replace_text(
+                s(a, "path")?,
+                s(a, "old")?,
+                s(a, "new")?,
+                u(a, "count", 0) as usize,
+                opt(a, "instructions_digest"),
+            )
+        }),
+        "make_directory" => state.receipts.execute(opt(a, "request_id"), name, a, || {
+            p.mkdir(
+                s(a, "path")?,
+                b(a, "parents", true),
+                opt(a, "instructions_digest"),
+            )
+        }),
+        "move_path" => state.receipts.execute(opt(a, "request_id"), name, a, || {
+            p.move_path(
+                s(a, "source")?,
+                s(a, "destination")?,
+                b(a, "overwrite", false),
+                opt(a, "instructions_digest"),
+            )
+        }),
+        "copy_path" => state.receipts.execute(opt(a, "request_id"), name, a, || {
+            p.copy(
+                s(a, "source")?,
+                s(a, "destination")?,
+                b(a, "overwrite", false),
+                opt(a, "instructions_digest"),
+            )
+        }),
+        "delete_path" => state.receipts.execute(opt(a, "request_id"), name, a, || {
+            p.delete(
+                s(a, "path")?,
+                b(a, "recursive", false),
+                s(a, "confirm_path")?,
+                opt(a, "instructions_digest"),
+            )
+        }),
+        "translation_batch" => {
+            if opt(a, "action") == Some("status") {
+                translation_workflow::execute(p, WorkflowKind::Translation, a)
+            } else {
+                state.receipts.execute(opt(a, "request_id"), name, a, || {
+                    translation_workflow::execute(p, WorkflowKind::Translation, a)
+                })
+            }
+        }
+        "translation_review_batch" => {
+            if opt(a, "action") == Some("status") {
+                translation_workflow::execute(p, WorkflowKind::Review, a)
+            } else {
+                state.receipts.execute(opt(a, "request_id"), name, a, || {
+                    translation_workflow::execute(p, WorkflowKind::Review, a)
+                })
+            }
+        }
+        "path_operation" => {
+            state
+                .receipts
+                .execute(opt(a, "request_id"), name, a, || match s(a, "operation")? {
+                    "mkdir" => p.mkdir(
+                        s(a, "path")?,
+                        b(a, "parents", true),
+                        opt(a, "instructions_digest"),
+                    ),
+                    "copy" => p.copy(
+                        s(a, "path")?,
+                        s(a, "destination")?,
+                        b(a, "overwrite", false),
+                        opt(a, "instructions_digest"),
+                    ),
+                    "move" => p.move_path(
+                        s(a, "path")?,
+                        s(a, "destination")?,
+                        b(a, "overwrite", false),
+                        opt(a, "instructions_digest"),
+                    ),
+                    "delete" => p.delete(
+                        s(a, "path")?,
+                        b(a, "recursive", false),
+                        s(a, "confirm_path")?,
+                        opt(a, "instructions_digest"),
+                    ),
+                    x => bail!("unknown path operation: {x}"),
+                })
+        }
+        _ => bail!("Unknown tool: {name}"),
+    }
+}
+
+fn warning(message: &str) -> bool {
+    crate::tool_error::expected_user_message(message)
+}
+
+fn diagnostic_level(error: &anyhow::Error, message: &str) -> &'static str {
+    crate::tool_error::diagnostic_level(error)
+        .unwrap_or_else(|| if warning(message) { "warning" } else { "error" })
+}
+
+async fn call_tool(
+    state: &Arc<AppState>,
+    name: &str,
+    args: Value,
+    meta: Option<&Value>,
+) -> Result<Value> {
+    let browser = state.browser.snapshot();
+    let session = state.chats.begin(meta, name, Some(&browser));
+    let started = Instant::now();
+    let result = execute(state, name, &args).await;
+    match result {
+        Ok(value) => {
+            let truncated = value
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            state.chats.end(
+                session.as_deref(),
+                "ok",
+                0,
+                started.elapsed().as_millis(),
+                truncated,
+            );
+            Ok(json!({"content":[],"structuredContent":value}))
+        }
+        Err(error) => {
+            let message = trunc(&format!("Error executing tool {name}: {error}"), 500);
+            state.chats.end(
+                session.as_deref(),
+                "error",
+                message.chars().count(),
+                started.elapsed().as_millis(),
+                false,
+            );
+            let level = diagnostic_level(&error, &message);
+            let diagnostic_state = state.clone();
+            let diagnostic_name = name.to_owned();
+            let diagnostic_message = message.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                diagnostic_state.diagnostics.record(
+                    level,
+                    "MCP 도구",
+                    &diagnostic_name,
+                    &diagnostic_message,
+                );
+            })
+            .await
+            {
+                eprintln!("warning: diagnostic worker failed: {error}");
+            }
+            Ok(json!({"content":[{"type":"text","text":message}],"isError":true}))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ToolCatalog, tool_count, tool_descriptors, warning};
+    use crate::config::WorkProfile;
+    use serde_json::Value;
+
+    #[test]
+    fn expected_tool_rejections_are_warnings() {
+        assert!(warning(
+            "Error executing tool show_changes: Path is not inside a Git repository: D:\\work"
+        ));
+        assert!(warning(
+            "fatal: not a git repository (or any of the parent directories): .git"
+        ));
+        assert!(warning(
+            "Error executing tool read_text_file: File is larger than 8388608 bytes"
+        ));
+        assert!(warning(
+            "Error executing tool read_text_file: File not found: D:\\work\\missing.png"
+        ));
+        assert!(warning(
+            "Error executing tool read_text_file: Path is not a file: D:\\work\\images"
+        ));
+        assert!(warning(
+            "Error executing tool apply_patch: Patch contains no file operations"
+        ));
+        assert!(warning(
+            "Error executing tool apply_patch: C:\\work\\existing.txt"
+        ));
+        assert!(!warning(
+            "Error executing tool apply_patch: rollback failed after an I/O fault"
+        ));
+    }
+
+    #[test]
+    fn translation_tools_are_distinct_and_available_in_both_modes() {
+        for (mode, count) in [("compact", 16), ("full", 27)] {
+            let tools = tool_descriptors(mode, WorkProfile::Balanced);
+            assert_eq!(tools.len(), count);
+            assert_eq!(tools.len(), tool_count(mode));
+            assert_eq!(
+                tools
+                    .iter()
+                    .any(|tool| tool["name"] == "project_instructions"),
+                mode == "full"
+            );
+            let translation = tools
+                .iter()
+                .find(|tool| tool["name"] == "translation_batch")
+                .unwrap();
+            let review = tools
+                .iter()
+                .find(|tool| tool["name"] == "translation_review_batch")
+                .unwrap();
+            assert!(tools.iter().any(|tool| tool["name"] == "workflow_inspect"));
+            assert!(tools.iter().any(|tool| tool["name"] == "workflow_apply"));
+            assert!(
+                translation["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Never use this for review-only work")
+            );
+            assert!(
+                review["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Never use this to create")
+            );
+            for tool in tools {
+                assert!(tool.get("execution").is_none());
+                assert!(tool.get("_meta").is_none());
+                assert!(
+                    tool["title"]
+                        .as_str()
+                        .is_some_and(|value| !value.is_empty())
+                );
+                assert_eq!(tool["outputSchema"]["type"], "object");
+                assert_ne!(
+                    tool["outputSchema"],
+                    serde_json::json!({"type":"object","additionalProperties":true})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_reuses_the_public_schema_and_preserves_request_ids() {
+        for (mode, profile) in [("compact", WorkProfile::Safe), ("full", WorkProfile::Fast)] {
+            let catalog = ToolCatalog::new(mode, profile).unwrap();
+            for id in [
+                serde_json::json!(17),
+                serde_json::json!("x\n\"y"),
+                Value::Null,
+            ] {
+                let event = catalog.list_event(&id);
+                let json = std::str::from_utf8(&event)
+                    .unwrap()
+                    .strip_prefix("event: message\ndata: ")
+                    .unwrap()
+                    .strip_suffix("\n\n")
+                    .unwrap();
+                let result = serde_json::from_str::<Value>(json).unwrap();
+                assert_eq!(result["jsonrpc"], "2.0");
+                assert_eq!(result["id"], id);
+                assert_eq!(
+                    result["result"]["tools"],
+                    serde_json::json!(tool_descriptors(mode, profile))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn work_profile_changes_batch_schema_without_adding_tools() {
+        let fast = tool_descriptors("compact", WorkProfile::Fast);
+        let balanced = tool_descriptors("compact", WorkProfile::Balanced);
+        let safe = tool_descriptors("compact", WorkProfile::Safe);
+        assert_eq!(fast.len(), balanced.len());
+        assert_eq!(balanced.len(), safe.len());
+        let batch_max = |tools: &[Value]| {
+            tools
+                .iter()
+                .find(|tool| tool["name"] == "read_text_files")
+                .unwrap()["inputSchema"]["properties"]["requests"]["maxItems"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(batch_max(&fast), 64);
+        assert_eq!(batch_max(&balanced), 32);
+        assert_eq!(batch_max(&safe), 10);
+    }
+}

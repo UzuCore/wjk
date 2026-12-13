@@ -1,0 +1,77 @@
+name: Windows build and release
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'wejksv-rust/**'
+      - 'webjku-winforms/**'
+      - 'webjku-winforms-tests/**'
+      - 'assets/**'
+      - 'third_party/**'
+      - 'tools/**'
+      - 'build.ps1'
+      - 'setup.ps1'
+      - 'requirements.txt'
+      - '.github/workflows/windows-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup default 1.96.0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            wejksv-rust/target
+            ~/.nuget/packages
+          key: wjk-windows-x64-rust196-net8-${{ hashFiles('wejksv-rust/Cargo.lock', '**/*.csproj') }}
+          restore-keys: |
+            wjk-windows-x64-rust196-net8-
+      - name: Build, test and verify Windows ZIP
+        shell: powershell
+        run: |
+          .\build.ps1 -Fast -OutputRoot "$env:RUNNER_TEMP\wjk-build"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish new version (immutable)
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = [regex]::Match((Get-Content wejksv-rust/Cargo.toml -Raw), '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$').Groups[1].Value
+          if (-not $version) { throw 'Invalid release version' }
+          $tag = "v$version"
+          $zip = Join-Path $env:RUNNER_TEMP "wjk-build/release/webjku-$version-windows-x64.zip"
+          if (-not (Test-Path -LiteralPath $zip)) { throw 'Release ZIP missing' }
+          $existing = gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Host "$tag already exists; never overwrite published releases"; exit 0 }
+          $checksum = "$zip.sha256"
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText($checksum, "$hash  $([IO.Path]::GetFileName($zip))" + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+          gh release create $tag $zip $checksum --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "WebJK $version" --generate-notes --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,0 +1,261 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using WebJku;
+
+namespace WebJku.Tests
+{
+    internal static class Program
+    {
+        [STAThread]
+        private static int Main()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "webjku-tests-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(root);
+                var store = new JsonStore(root);
+                Assert(store.Port == 32147, "default port");
+                Assert(store.OwnerToken.Length >= 20, "default owner token");
+                Assert(store.WorkProfile == "balanced", "default work profile");
+
+                var oauthState = Path.Combine(root, "webjk.oauth.json");
+                File.WriteAllText(oauthState, "{\"marker\":\"keep\"}\n", new UTF8Encoding(false));
+                var oldToken = store.OwnerToken;
+                var newToken = store.RotateOwnerToken();
+                Assert(oldToken != newToken, "owner token rotation");
+                Assert(File.ReadAllText(oauthState, Encoding.UTF8).Contains("keep"), "OAuth state preservation");
+
+                store.SetPort(43210);
+                store.SetAutostart(true);
+                store.SetWorkProfile("fast");
+                var reloaded = new JsonStore(root);
+                Assert(reloaded.Port == 43210, "persisted port");
+                Assert(reloaded.Autostart, "persisted autostart");
+                Assert(reloaded.WorkProfile == "fast", "persisted work profile");
+                Assert(reloaded.OwnerToken == newToken, "persisted owner token");
+                var allowedPath = Path.Combine(root, "allowed");
+                Directory.CreateDirectory(allowedPath);
+                store.SetPathRules(new[]
+                {
+                    new PathAccessRule { Path = allowedPath, Read = true, Write = false },
+                    new PathAccessRule { Path = root, Read = false, Write = false }
+                });
+                var pathRules = new JsonStore(root).GetPathRules();
+                Assert(pathRules.Length == 2 && pathRules[0].Read && !pathRules[0].Write &&
+                    !pathRules[1].Read && !pathRules[1].Write, "path rules preserve independent read/write and explicit deny");
+                Assert(!Directory.GetFiles(root, "*.tmp").Any(), "atomic-save temporary cleanup");
+
+                var serializer = new JavaScriptSerializer();
+                Assert(serializer.DeserializeObject(File.ReadAllText(reloaded.ConfigPath, Encoding.UTF8)) != null,
+                    "valid config JSON");
+                var compactAuthority = AuthorityResources.Load("compact");
+                var fullAuthority = AuthorityResources.Load("full");
+                Assert(compactAuthority.Contains("open_workspace") &&
+                    !compactAuthority.Contains("project_instructions"), "compact authority resource");
+                Assert(fullAuthority.Contains("start_process"), "full authority resource");
+                Assert(compactAuthority.Contains("external or hosted AI models") &&
+                    fullAuthority.Contains("external or hosted AI models"), "local OCR and translation policy");
+                Assert(compactAuthority.Contains("save them to explicit local file paths") &&
+                    fullAuthority.Contains("save them to explicit local file paths"), "local binary artifact policy");
+                Assert(compactAuthority.Contains("Use translation_batch only") &&
+                    compactAuthority.Contains("Use translation_review_batch only") &&
+                    fullAuthority.Contains("commit_next repeatedly"), "translation workflow routing policy");
+                Assert(compactAuthority.Contains("open_workspace") &&
+                    compactAuthority.Contains("next_output_cursor") &&
+                    compactAuthority.Contains("undo_edit"), "lightweight long-work policy");
+                Assert(MainForm.MainTabTitles().SequenceEqual(new[]
+                {
+                    "채팅 세션", "접속 기록", "오류 진단", "접근 제한", "권위 문서"
+                }), "legacy pages are absent, path policy follows diagnostics, and authority is last");
+                Assert(Enumerable.Range(0, 4).All(MainForm.PageShowsServerMenu) &&
+                    !MainForm.PageShowsServerMenu(4), "only the authority page replaces the shared server menu");
+                var sessionRow = new System.Collections.Generic.Dictionary<string, object>
+                {
+                    ["label"] = "채팅 1",
+                    ["browser_title"] = "실제 ChatGPT 제목"
+                };
+                Assert(MainForm.SessionDisplayName(sessionRow) == "실제 ChatGPT 제목",
+                    "browser title overrides generated chat label");
+                sessionRow["browser_title"] = "";
+                Assert(MainForm.SessionDisplayName(sessionRow) == "채팅 1",
+                    "generated chat label remains fallback");
+                var summaryState = new System.Collections.Generic.Dictionary<string, object>
+                {
+                    ["active_mcp_sse_connections"] = 1,
+                    ["mcp_session_records"] = 3,
+                    ["active_chat_sessions"] = 0,
+                    ["diagnostic_errors"] = 0,
+                    ["diagnostic_warnings"] = 2,
+                    ["work_profile"] = "balanced"
+                };
+                var stateSummary = MainForm.StateSummary(summaryState);
+                Assert(!stateSummary.Contains("MCP") && stateSummary.Contains("채팅 0") &&
+                    stateSummary.Contains("균형"), "status summary hides MCP session pressure");
+                Assert(MainForm.DefaultWindowHeight == 800 && MainForm.MinimumWindowHeight == 800,
+                    "default and minimum window heights stay at 800 pixels");
+                Assert(MainForm.NewAccessRuleAllowsRead && MainForm.NewAccessRuleAllowsWrite,
+                    "new access rules start with read and write allowed");
+                Assert(MainForm.ButtonWidthFor("저장 및 서버 재시작") > MainForm.ButtonWidthFor("복사") &&
+                    MainForm.ButtonWidthFor("저장 및 서버 재시작") >= 140,
+                    "long path button labels receive enough width");
+                Assert(MainForm.WorkProfileIndex("fast") == 0 && MainForm.WorkProfileIndex("balanced") == 1 &&
+                    MainForm.WorkProfileIndex("safe") == 2, "work profile UI mapping");
+                var profileHelp = MainForm.WorkProfileHelpText();
+                Assert(profileHelp.Contains("속도 우선") && profileHelp.Contains("균형") &&
+                    profileHelp.Contains("안정성 우선") && profileHelp.Contains("원자적 저장"),
+                    "work profile tooltip explains every mode and retained safety");
+                var oauthRefreshHelp = MainForm.OAuthRefreshHelpText();
+                Assert(oauthRefreshHelp.Contains("서버 재시작") && oauthRefreshHelp.Contains("다음 연결 승인") &&
+                    oauthRefreshHelp.Contains("접속 토큰은 유지"),
+                    "OAuth refresh tooltip explains required follow-up and existing-token behavior");
+                Assert(MainForm.MeasureOAuthRefreshToolTipHeight(540) > 316,
+                    "OAuth refresh tooltip grows to fit wrapped text");
+                Assert(profileHelp.Contains("균형 · 권장") && profileHelp.Contains("기본 48,000자") &&
+                    profileHelp.Contains("동시 4개") && profileHelp.Contains("AGENTS.md"),
+                    "work profile tooltip keeps detailed structured guidance");
+
+                var csvRows = new[]
+                {
+                    new[] { "2026-08-23 17:00:00", "오류", "MCP 도구", "search_files", "쉼표, \"따옴표\"\r\n다음 줄" }
+                };
+                var csv = DiagnosticCsv.Render(csvRows);
+                Assert(csv.StartsWith("시각,수준,출처,작업,내용\r\n"), "CSV header");
+                Assert(csv.Contains("\"쉼표, \"\"따옴표\"\"\r\n다음 줄\""), "CSV escaping");
+                var reportPath = Path.Combine(root, "diagnostics.csv");
+                DiagnosticCsv.Save(reportPath, csvRows);
+                DiagnosticCsv.Save(reportPath, csvRows);
+                var reportBytes = File.ReadAllBytes(reportPath);
+                Assert(reportBytes.Length >= 3 && reportBytes[0] == 0xef && reportBytes[1] == 0xbb && reportBytes[2] == 0xbf,
+                    "CSV UTF-8 BOM");
+                Assert(!Directory.GetFiles(root, "diagnostics.csv.*.tmp").Any(), "CSV temporary cleanup");
+                Assert(TrayWindowPolicy.ShouldHide(CloseReason.UserClosing, false), "user close hides to tray");
+                Assert(!TrayWindowPolicy.ShouldHide(CloseReason.UserClosing, true), "tray exit closes UI");
+                Assert(!TrayWindowPolicy.ShouldHide(CloseReason.WindowsShutDown, false), "Windows shutdown closes UI");
+
+                VerifyStableRows();
+                VerifyUpdater(root);
+                Console.WriteLine("WebJku WinForms tests passed");
+                return 0;
+            }
+            catch (Exception exc)
+            {
+                Console.Error.WriteLine(exc);
+                return 1;
+            }
+            finally
+            {
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+            }
+        }
+
+        private static void VerifyStableRows()
+        {
+            using (var grid = new DataGridView { AllowUserToAddRows = false, SelectionMode = DataGridViewSelectionMode.FullRowSelect, ReadOnly = true })
+            {
+                grid.Columns.Add("id", "id");
+                grid.Columns.Add("value", "value");
+                Func<int, string, System.Collections.Generic.KeyValuePair<string, object[]>[]> rows = (count, value) =>
+                    Enumerable.Range(0, count).Select(i => new System.Collections.Generic.KeyValuePair<string, object[]>("key-" + i, new object[] { i, value })).ToArray();
+                MainForm.ReplaceStableRows(grid, rows(20, "old"));
+                grid.ClearSelection();
+                var row = grid.Rows[5];
+                row.Selected = true;
+                MainForm.ReplaceStableRows(grid, rows(20, "changed"));
+                Assert(object.ReferenceEquals(row, grid.Rows[5]) && row.Selected && (string)row.Cells[1].Value == "changed", "stable row identity and selection");
+                MainForm.ReplaceStableRows(grid, rows(22, "new"));
+                Assert(grid.Rows.Count == 22 && object.ReferenceEquals(row, grid.Rows[5]), "tail append");
+                MainForm.ReplaceStableRows(grid, rows(19, "new"));
+                Assert(grid.Rows.Count == 19 && object.ReferenceEquals(row, grid.Rows[5]), "tail removal");
+                MainForm.ReplaceStableRows(grid, rows(19, "new").Reverse());
+                Assert((int)grid.Rows[0].Cells[0].Value == 18, "reorder falls back without stale cells");
+                MainForm.ReplaceStableRows(grid, Enumerable.Empty<System.Collections.Generic.KeyValuePair<string, object[]>>());
+                Assert(grid.Rows.Count == 0, "disconnect clears all rows");
+            }
+        }
+
+        private static void VerifyUpdater(string root)
+        {
+            var version = new Version(0, 9, 16);
+            var assets = new[] { new {
+                name = "webjku-0.9.16-windows-x64.zip",
+                digest = "sha256:" + new string('a', 64),
+                browser_download_url = "https://github.com/UzuCore/wjk/releases/download/v0.9.16/webjku-0.9.16-windows-x64.zip",
+                size = 123
+            } };
+            var json = new JavaScriptSerializer().Serialize(new { draft = false, prerelease = false, tag_name = "v0.9.16", assets });
+            Assert(ReleaseUpdater.ParseRelease(json, new Version(0, 9, 15)).Version == version, "update newer stable version");
+            Assert(ReleaseUpdater.ParseRelease(json, version) == null, "update no downgrade or duplicate");
+            ExpectUpdateFailure(() => ReleaseUpdater.ParseRelease(json.Replace("github.com", "example.invalid"), new Version(0, 9, 15)));
+            ExpectUpdateFailure(() => ReleaseUpdater.ParseRelease(json.Replace("sha256:", "sha1:"), new Version(0, 9, 15)));
+            var files = new System.Collections.Generic.Dictionary<string, byte[]> {
+                ["webjku.exe"] = new byte[] {1, 2, 3}, ["wejksv.exe"] = new byte[] {4, 5},
+                ["tools/rg.exe"] = new byte[] {6}, ["tools/safe_update.ps1"] = new byte[] {7},
+                ["third_party/ripgrep/LICENSE-MIT"] = new byte[] {8}, ["third_party/ripgrep/UNLICENSE"] = new byte[] {9},
+                ["README.md"] = new byte[] {10}, ["AI_INSTALL_GUIDE.md"] = new byte[] {11},
+                ["VERSION.txt"] = Encoding.UTF8.GetBytes("0.9.16\n")
+            };
+            files["SHA256SUMS.txt"] = Encoding.UTF8.GetBytes(
+                ReleaseUpdater.Hash(files["webjku.exe"]) + "  webjku.exe\n" +
+                ReleaseUpdater.Hash(files["wejksv.exe"]) + "  wejksv.exe\n");
+            Func<byte[]> zip = () => {
+                using (var output = new MemoryStream())
+                {
+                    using (var archive = new System.IO.Compression.ZipArchive(output, System.IO.Compression.ZipArchiveMode.Create, true))
+                        foreach (var pair in files)
+                            using (var stream = archive.CreateEntry(pair.Key).Open()) stream.Write(pair.Value, 0, pair.Value.Length);
+                    return output.ToArray();
+                }
+            };
+            var bytes = zip();
+            var release = new ReleaseUpdater.Release { Version = version, Size = bytes.Length, Hash = ReleaseUpdater.Hash(bytes) };
+            Assert(ReleaseUpdater.VerifyPackage(bytes, release).Count == 10, "update archive and inner manifests verified");
+            bytes[0] ^= 1;
+            ExpectUpdateFailure(() => ReleaseUpdater.VerifyPackage(bytes, release));
+            files["../escape.exe"] = new byte[] {1};
+            bytes = zip(); release.Size = bytes.Length; release.Hash = ReleaseUpdater.Hash(bytes);
+            ExpectUpdateFailure(() => ReleaseUpdater.VerifyPackage(bytes, release));
+            files.Remove("../escape.exe");
+            files["wejksv.exe"] = new byte[] {0};
+            bytes = zip(); release.Size = bytes.Length; release.Hash = ReleaseUpdater.Hash(bytes);
+            ExpectUpdateFailure(() => ReleaseUpdater.VerifyPackage(bytes, release));
+            // Actual disk rollback: the second item conflicts after the first was installed.
+            string dir = Path.Combine(root, "updater"); Directory.CreateDirectory(dir);
+            var first = Path.Combine(dir, "first");
+            var second = Path.Combine(dir, "second");
+            var next = Path.Combine(dir, "new");
+            File.WriteAllBytes(first, new byte[] {1}); File.WriteAllBytes(second, new byte[] {2}); File.WriteAllBytes(next, new byte[] {3});
+            var items = new[] {
+                new ReleaseUpdater.Item { Destination = first, Staged = next, Backup = Path.Combine(dir, "old"),
+                    BeforeHash = ReleaseUpdater.Hash(new byte[] {1}), AfterHash = ReleaseUpdater.Hash(new byte[] {3}) },
+                new ReleaseUpdater.Item { Destination = second, Staged = next, Backup = Path.Combine(dir, "old2"),
+                    BeforeHash = ReleaseUpdater.Hash(new byte[] {9}), AfterHash = ReleaseUpdater.Hash(new byte[] {3}) }
+            };
+            ExpectUpdateFailure(() => ReleaseUpdater.Swap(items));
+            Assert(File.ReadAllBytes(first).SequenceEqual(new byte[] {1}) &&
+                File.ReadAllBytes(second).SequenceEqual(new byte[] {2}), "update rollback preserves both existing files");
+            ReleaseUpdater.Swap(new[] { new ReleaseUpdater.Item { Destination = first, Staged = next, Backup = Path.Combine(dir, "old"),
+                BeforeHash = ReleaseUpdater.Hash(new byte[] {1}), AfterHash = ReleaseUpdater.Hash(new byte[] {3}) } });
+            Assert(File.ReadAllBytes(first).SequenceEqual(new byte[] {3}) &&
+                File.ReadAllBytes(Path.Combine(dir, "old")).SequenceEqual(new byte[] {1}), "update verified swap and prior image retained");
+            Console.WriteLine("Release updater tests passed");
+        }
+
+        private static void ExpectUpdateFailure(Action action)
+        {
+            bool rejected = false;
+            try { action(); }
+            catch (IOException) { rejected = true; }
+            catch (InvalidDataException) { rejected = true; }
+            Assert(rejected, "invalid update rejected");
+        }
+
+        private static void Assert(bool condition, string name)
+        {
+            if (!condition) throw new InvalidOperationException("Failed: " + name);
+        }
+    }
+}

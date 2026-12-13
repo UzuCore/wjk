@@ -1,0 +1,968 @@
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import anyio
+import httpx2
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class Server:
+    def __init__(self, executable: Path, root: Path, mode: str = "compact", oauth: bool = False) -> None:
+        self.executable = executable
+        self.root = root
+        self.mode = mode
+        self.oauth = oauth
+        self.port = free_port()
+        self.data = root / "data"
+        self.process: subprocess.Popen[bytes] | None = None
+        self.owner = "rust-compat-owner-token-123456789"
+
+    def __enter__(self) -> "Server":
+        self.data.mkdir(parents=True)
+        (self.data / "state").mkdir()
+        (self.data / "state" / "auto-prompts.json").write_text('{"legacy":"keep"}', encoding="utf-8")
+        (self.data / "webjk.config.json").write_text(
+            json.dumps({"emucap_path": str(self.root / "missing-emucap-mcp.exe")}), encoding="utf-8"
+        )
+        if self.oauth:
+            (self.data / "webjk.config.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "server": {"host": "127.0.0.1", "port": self.port},
+                        "oauth": {
+                            "enabled": True,
+                            "public_endpoint": "https://example.com/wjk",
+                            "issuer_url": "https://auth.example.com",
+                            "owner_token": self.owner,
+                        },
+                        "autostart": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+        environment = dict(os.environ)
+        environment["WEBJK_ROOT"] = str(self.root)
+        environment["WEBJK_TOOL_MODE"] = self.mode
+        environment["OPENAI_API_KEY"] = "must-not-reach-tools"
+        environment["WEBJK_COMPAT_SAFE"] = "safe-value"
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        self.process = subprocess.Popen(
+            [str(self.executable), "--headless", "--data-dir", str(self.data), "--port", str(self.port)],
+            cwd=self.executable.parent,
+            env=environment,
+            startupinfo=startup,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise RuntimeError(f"Rust server exited with {self.process.returncode}")
+            try:
+                response = httpx2.get(f"http://127.0.0.1:{self.port}/healthz", timeout=0.5)
+                if response.status_code == 200:
+                    return self
+            except Exception:
+                pass
+            time.sleep(0.1)
+        raise RuntimeError("Rust server did not start")
+
+    def __exit__(self, *_: object) -> None:
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+
+def parse_sse_json(response: httpx2.Response) -> dict:
+    assert response.headers["content-type"].startswith("text/event-stream")
+    for line in response.text.splitlines():
+        if line.startswith("data: "):
+            return json.loads(line[6:])
+    raise AssertionError(f"SSE response did not contain a data event: {response.text!r}")
+
+
+async def exercise_transport_sessions(server: Server) -> None:
+    headers = {"Accept": "application/json, text/event-stream"}
+    async with httpx2.AsyncClient(timeout=10) as client:
+        initialized = await client.post(
+            f"{server.base}/wjk",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "webjk-transport-test", "version": "1"},
+                },
+            },
+        )
+        assert initialized.status_code == 200, initialized.text
+        session_id = initialized.headers.get("mcp-session-id")
+        assert session_id
+        payload = parse_sse_json(initialized)
+        assert payload["result"]["protocolVersion"] == "2025-06-18"
+        assert "listChanged" not in payload["result"]["capabilities"]["tools"]
+        assert "content-length" not in initialized.headers
+
+        call_headers = {
+            **headers,
+            "Mcp-Session-Id": session_id,
+            "Mcp-Protocol-Version": "2025-06-18",
+        }
+        started = time.monotonic()
+        async with client.stream(
+            "POST",
+            f"{server.base}/wjk",
+            headers=call_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "exec_command",
+                    "arguments": {
+                        "command": "Start-Sleep -Milliseconds 1200; Write-Output streamed",
+                        "timeout_seconds": 5,
+                    },
+                },
+            },
+        ) as streamed:
+            headers_elapsed = time.monotonic() - started
+            assert streamed.status_code == 200
+            assert streamed.headers["content-type"].startswith("text/event-stream")
+            assert "content-length" not in streamed.headers
+            assert headers_elapsed < 0.8, headers_elapsed
+            streamed_body = (await streamed.aread()).decode("utf-8")
+        total_elapsed = time.monotonic() - started
+        assert total_elapsed >= 1.0, total_elapsed
+        assert "streamed" in streamed_body
+
+        missing = await client.post(
+            f"{server.base}/wjk",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert missing.status_code == 400, missing.text
+
+        unknown = await client.post(
+            f"{server.base}/wjk",
+            headers={**headers, "Mcp-Session-Id": "not-a-real-session"},
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+        )
+        assert unknown.status_code == 404, unknown.text
+
+        unsupported = await client.post(
+            f"{server.base}/wjk",
+            headers={
+                **headers,
+                "Mcp-Session-Id": session_id,
+                "Mcp-Protocol-Version": "1900-01-01",
+            },
+            json={"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
+        )
+        assert unsupported.status_code == 400, unsupported.text
+
+        notification = await client.post(
+            f"{server.base}/wjk",
+            headers={**headers, "Mcp-Session-Id": session_id},
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        assert notification.status_code == 202, notification.text
+
+        listed = await client.post(
+            f"{server.base}/wjk",
+            headers={
+                **headers,
+                "Mcp-Session-Id": session_id,
+                "Mcp-Protocol-Version": "2025-06-18",
+            },
+            json={"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}},
+        )
+        assert listed.status_code == 200, listed.text
+        listed_tools = parse_sse_json(listed)["result"]["tools"]
+        assert listed_tools
+        assert all("_meta" not in tool for tool in listed_tools)
+        assert all("execution" not in tool for tool in listed_tools)
+        assert all(tool.get("title") for tool in listed_tools)
+        assert all(tool.get("outputSchema", {}).get("type") == "object" for tool in listed_tools)
+        assert all(
+            tool["outputSchema"] != {"type": "object", "additionalProperties": True}
+            for tool in listed_tools
+        )
+
+        succeeded = await client.post(
+            f"{server.base}/wjk",
+            headers={
+                **headers,
+                "Mcp-Session-Id": session_id,
+                "Mcp-Protocol-Version": "2025-06-18",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 55,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_directory",
+                    "arguments": {"path": str(server.root)},
+                },
+            },
+        )
+        assert succeeded.status_code == 200, succeeded.text
+        succeeded_result = parse_sse_json(succeeded)["result"]
+        assert "isError" not in succeeded_result
+        assert succeeded_result["structuredContent"]["path"] == str(server.root)
+        assert succeeded_result["structuredContent"]["entry_format"] == "names"
+        assert succeeded_result["content"] == []
+
+        get_headers = {
+            "Accept": "text/event-stream",
+            "Mcp-Session-Id": session_id,
+            "Mcp-Protocol-Version": "2025-06-18",
+        }
+        async with client.stream("GET", f"{server.base}/wjk", headers=get_headers) as events:
+            assert events.status_code == 200
+            assert events.headers["content-type"].startswith("text/event-stream")
+            assert "content-length" not in events.headers
+            conflict = await client.get(f"{server.base}/wjk", headers=get_headers)
+            assert conflict.status_code == 409, conflict.text
+
+        async with client.stream("GET", f"{server.base}/wjk", headers=get_headers) as reconnected:
+            assert reconnected.status_code == 200
+
+        closed = await client.delete(
+            f"{server.base}/wjk",
+            headers={"Mcp-Session-Id": session_id, "Mcp-Protocol-Version": "2025-06-18"},
+        )
+        assert closed.status_code == 200, closed.text
+
+        reused = await client.post(
+            f"{server.base}/wjk",
+            headers={**headers, "Mcp-Session-Id": session_id},
+            json={"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {}},
+        )
+        assert reused.status_code == 404, reused.text
+
+
+async def exercise_browser_api(server: Server) -> None:
+    payload = {
+        "instance_id": "compat-extension-instance",
+        "extension_version": "0.4.2",
+        "conversation_id": "browser-conversation-id",
+        "title": "브라우저 연동 테스트",
+        "url": "https://chatgpt.com/c/browser-conversation-id",
+        "tab_id": 42,
+        "tabs": [{
+            "tab_id": 42,
+            "conversation_id": "browser-conversation-id",
+            "title": "브라우저 연동 테스트",
+            "url": "https://chatgpt.com/c/browser-conversation-id",
+            "active": True,
+            "status": "idle",
+        }],
+    }
+    async with httpx2.AsyncClient(timeout=10) as client:
+        heartbeat = await client.post(f"{server.base}/browser/heartbeat", json=payload)
+        assert heartbeat.status_code == 200, heartbeat.text
+        assert heartbeat.json()["browser"]["title"] == payload["title"]
+        state = (await client.get(f"{server.base}/browser/state")).json()
+        assert state["connected"] is True
+        assert state["browser"]["conversation_id"] == payload["conversation_id"]
+        health = (await client.get(f"{server.base}/healthz")).json()
+        assert health["browser_connected"] is True
+        assert health["limits"]["browser_heartbeat_ttl_seconds"] == 15
+        assert health["limits"]["mcp_idle_session_ttl_seconds"] == 900
+        assert health["mcp_sessions"] == health["active_mcp_sse_connections"]
+        assert health["mcp_session_records"] >= health["active_mcp_sse_connections"]
+        assert health["mcp_session_records"] == health["session_pressure"]["records"]
+        assert health["active_mcp_sse_connections"] == health["session_pressure"]["live_sse"]
+        admin = (await client.get(f"{server.base}/admin/state")).json()
+        assert admin["browser_state"]["extension_version"] == "0.4.2"
+        assert admin["browser_state"]["tabs"][0]["tab_id"] == 42
+        assert "command" not in heartbeat.json()
+        assert "auto_prompt_jobs" not in admin
+        assert "auto_prompts" not in health["durable_state"]
+        assert "emucap" not in health
+        for method, path in (
+            ("GET", "/automation/state"),
+            ("POST", "/automation/jobs"),
+            ("POST", "/automation/jobs/legacy-job/action"),
+            ("POST", "/automation/report"),
+        ):
+            response = await client.request(method, server.base + path, json={})
+            assert response.status_code == 404, (path, response.status_code)
+        assert (server.data / "state" / "auto-prompts.json").read_text(encoding="utf-8") == '{"legacy":"keep"}'
+        disconnected = await client.post(
+            f"{server.base}/browser/disconnect",
+            json={"instance_id": payload["instance_id"]},
+        )
+        assert disconnected.status_code == 200, disconnected.text
+        assert disconnected.json()["removed"] is True
+        assert (await client.get(f"{server.base}/browser/state")).json()["connected"] is False
+
+
+async def exercise_compact(server: Server, expected_version: str) -> None:
+    project = server.root / "project"
+    project.mkdir()
+    (project / "AGENTS.md").write_text("Use the Rust compatibility rules.\n", encoding="utf-8")
+    source = project / "source.txt"
+    source.write_text("alpha\nbeta\n--scatter-compact\n", encoding="utf-8")
+    translation_source = project / "translation-source.txt"
+    translation_target = project / "translation-target.txt"
+    translation_source.write_text("one\ntwo\nthree\n", encoding="utf-8")
+    listing = server.root / "listing"
+    listing.mkdir()
+    for index in range(105):
+        (listing / f"item-{index:03}.txt").write_text("", encoding="utf-8")
+    git = shutil.which("git")
+    if git:
+        subprocess.run([git, "init", "--quiet", str(project)], check=True)
+        subprocess.run([git, "-C", str(project), "config", "user.email", "compat@example.invalid"], check=True)
+        subprocess.run([git, "-C", str(project), "config", "user.name", "webjk compatibility"], check=True)
+        subprocess.run([git, "-C", str(project), "add", "."], check=True)
+        subprocess.run([git, "-C", str(project), "commit", "--quiet", "-m", "baseline"], check=True)
+    async with httpx2.AsyncClient(timeout=15) as http:
+        async with streamable_http_client(
+            f"{server.base}/wjk", http_client=http, terminate_on_close=False
+        ) as (read, write):
+            async with ClientSession(read, write) as session:
+                initialized = await session.initialize()
+                assert initialized.server_info.name == "wejksv"
+                assert initialized.server_info.version == expected_version
+                tools = (await session.list_tools()).tools
+                assert len(tools) == 16
+                assert all(tool.meta is None for tool in tools)
+                assert all(tool.execution is None for tool in tools)
+                assert all(tool.title for tool in tools)
+                assert all(tool.output_schema and tool.output_schema.get("type") == "object" for tool in tools)
+                tool_names = {tool.name for tool in tools}
+                assert "open_workspace" in tool_names
+                assert "project_instructions" not in tool_names
+                assert "undo_edit" in tool_names
+                assert "translation_batch" in tool_names
+                assert "translation_review_batch" in tool_names
+                assert "workflow_inspect" in tool_names
+                assert "workflow_apply" in tool_names
+                read_batch = next(tool for tool in tools if tool.name == "read_text_files")
+                assert read_batch.input_schema["properties"]["requests"]["maxItems"] == 32
+                health = (await http.get(f"{server.base}/healthz")).json()
+                assert health["work_profile"] == "balanced"
+                assert health["limits"]["batch_max_items"] == 32
+                assert health["limits"]["batch_default_chars"] == 48000
+                assert health["limits"]["batch_max_chars"] == 64000
+                assert health["limits"]["batch_concurrency"] == 4
+                assert health["durable_state"]["workspaces"] is True
+                assert health["durable_state"]["undo"] is True
+                assert health["durable_state"]["diagnostics"] is True
+                assert health["session_pressure"]["hard_limit"] == 512
+                assert health["path_policy"]["restricted"] is False
+                assert health["mutation_receipts"]["max_records"] == 512
+                assert health["limits"]["diagnostic_max_records"] == 10000
+                assert health["process_isolation"].startswith("job_object")
+
+                opened = await session.call_tool("open_workspace", {"path": str(project)})
+                assert not opened.is_error, opened
+                assert opened.content == []
+                workspace = opened.structured_content
+                assert workspace["reused"] is False
+                assert workspace["path_prefix"].startswith("@")
+                assert "first_page" not in workspace
+                combined = await session.call_tool(
+                    "open_workspace", {"path": str(listing), "first_page_entries": 25}
+                )
+                assert not combined.is_error, combined
+                page = combined.structured_content["first_page"]
+                assert page["entries"] == [f"item-{i:03}.txt" for i in range(25)]
+                assert page["returned"] == 25 and page["total"] == 105
+                continued = await session.call_tool(
+                    "list_directory", {
+                        "path": combined.structured_content["path_prefix"], "cursor": page["next_cursor"]
+                    }
+                )
+                assert not continued.is_error, continued
+                assert continued.structured_content["entries"][0] == "item-025.txt"
+                assert continued.structured_content["returned"] == 80
+                bad_limit = await session.call_tool(
+                    "open_workspace", {"path": str(listing), "first_page_entries": 51}
+                )
+                assert bad_limit.is_error
+                digest = workspace["instructions"]["digest"]
+                assert "Rust compatibility" in workspace["instructions"]["files"][0]["content"]
+                reopened = await session.call_tool("open_workspace", {"path": str(project)})
+                assert reopened.structured_content["reused"] is True
+                aliased_read = await session.call_tool(
+                    "read_text_file", {"path": workspace["path_prefix"] + "source.txt"}
+                )
+                assert not aliased_read.is_error, aliased_read
+                assert aliased_read.content == []
+                assert "alpha" in aliased_read.structured_content["content"]
+
+                first_page = await session.call_tool("list_directory", {"path": str(listing)})
+                assert not first_page.is_error, first_page
+                assert first_page.structured_content["entry_format"] == "names"
+                assert first_page.structured_content["returned"] == 100
+                assert first_page.structured_content["total"] == 105
+                assert first_page.structured_content["next_cursor"] == "100"
+                assert all(isinstance(item, str) for item in first_page.structured_content["entries"])
+                second_page = await session.call_tool(
+                    "list_directory", {"path": str(listing), "cursor": "100", "details": True}
+                )
+                assert not second_page.is_error, second_page
+                assert second_page.structured_content["entry_format"] == "full"
+                assert second_page.structured_content["returned"] == 5
+                assert second_page.structured_content["next_cursor"] is None
+                assert all(isinstance(item, dict) for item in second_page.structured_content["entries"])
+
+                for cursor in ("invalid", "-1", "999"):
+                    rejected = await session.call_tool(
+                        "list_directory", {"path": str(listing), "cursor": cursor}
+                    )
+                    assert rejected.is_error, rejected
+                missing_workflow = await session.call_tool(
+                    "workflow_apply",
+                    {
+                        "workflow_id": "missing-workflow",
+                        "request_id": "missing-request",
+                        "patch": "*** Begin Patch\n*** End Patch",
+                    },
+                )
+                assert missing_workflow.is_error, missing_workflow
+                malformed_patch = await session.call_tool(
+                    "apply_patch",
+                    {
+                        "patch": f"*** Begin Patch\n*** Update File: {source}\n@@\nunprefixed line\n*** End Patch",
+                        "instructions_digest": digest,
+                    },
+                )
+                assert malformed_patch.is_error, malformed_patch
+                assert source.read_text(encoding="utf-8").startswith("alpha\n")
+                diagnostic_state = (await http.get(f"{server.base}/admin/state")).json()
+                assert diagnostic_state["diagnostic_errors"] == 0, diagnostic_state
+                assert diagnostic_state["diagnostic_warnings"] >= 5, diagnostic_state
+
+                blocked = await session.call_tool(
+                    "apply_patch",
+                    {
+                        "patch": "\n".join(
+                            [
+                                "*** Begin Patch",
+                                f"*** Add File: {project / 'blocked.txt'}",
+                                "+blocked",
+                                "*** End Patch",
+                            ]
+                        )
+                    },
+                )
+                assert blocked.is_error
+                assert blocked.content
+                assert any(getattr(item, "text", "") for item in blocked.content)
+
+                patched = await session.call_tool(
+                    "apply_patch",
+                    {
+                        "patch": "\n".join(
+                            [
+                                "*** Begin Patch",
+                                f"*** Update File: {source}",
+                                "@@",
+                                "-alpha",
+                                "+ALPHA",
+                                " beta",
+                                " --scatter-compact",
+                                f"*** Add File: {project / 'added.txt'}",
+                                "+added",
+                                "*** End Patch",
+                            ]
+                        ),
+                        "instructions_digest": digest,
+                    },
+                )
+                assert not patched.is_error, patched
+                assert source.read_text(encoding="utf-8").startswith("ALPHA")
+                assert (project / "added.txt").read_text(encoding="utf-8") == "added\n"
+
+                undo_probe = project / "undo-probe.txt"
+                undo_patch = await session.call_tool(
+                    "apply_patch",
+                    {
+                        "patch": "\n".join(
+                            [
+                                "*** Begin Patch",
+                                f"*** Add File: {undo_probe}",
+                                "+temporary",
+                                "*** End Patch",
+                            ]
+                        ),
+                        "instructions_digest": digest,
+                    },
+                )
+                undo_id = undo_patch.structured_content["undo_id"]
+                assert undo_probe.is_file()
+                undone = await session.call_tool("undo_edit", {"edit_id": undo_id})
+                assert not undone.is_error, undone
+                assert not undo_probe.exists()
+
+                read_result = await session.call_tool(
+                    "read_text_files", {"requests": [{"path": str(source)}, {"path": str(project / "missing.txt")}]}
+                )
+                assert not read_result.is_error
+                assert read_result.structured_content["succeeded"] == 1
+                assert read_result.structured_content["errors"] == 1
+                assert read_result.structured_content["parallelism"] == 4
+
+                translation = await session.call_tool(
+                    "translation_batch",
+                    {
+                        "action": "start",
+                        "source_path": str(translation_source),
+                        "target_path": str(translation_target),
+                        "batch_lines": 2,
+                        "instructions_digest": digest,
+                    },
+                )
+                assert not translation.is_error, translation
+                first_translation_id = translation.structured_content["pending"]["batch_id"]
+                assert translation.structured_content["pending"]["columns"] == ["line", "source", "target"]
+                translation = await session.call_tool(
+                    "translation_batch",
+                    {
+                        "action": "commit_next",
+                        "source_path": str(translation_source),
+                        "target_path": str(translation_target),
+                        "batch_lines": 2,
+                        "batch_id": first_translation_id,
+                        "translations": [
+                            {"line": 1, "text": "하나"},
+                            {"line": 2, "text": "둘"},
+                        ],
+                        "instructions_digest": digest,
+                    },
+                )
+                assert not translation.is_error, translation
+                assert translation.structured_content["completed_through"] == 2
+                pending_translation_id = translation.structured_content["pending"]["batch_id"]
+                resumed_translation = await session.call_tool(
+                    "translation_batch",
+                    {
+                        "action": "start",
+                        "source_path": str(translation_source),
+                        "target_path": str(translation_target),
+                        "instructions_digest": digest,
+                    },
+                )
+                assert resumed_translation.structured_content["pending"]["batch_id"] == pending_translation_id
+                translation = await session.call_tool(
+                    "translation_batch",
+                    {
+                        "action": "commit_next",
+                        "source_path": str(translation_source),
+                        "target_path": str(translation_target),
+                        "batch_id": pending_translation_id,
+                        "translations": [{"line": 3, "text": "셋"}],
+                        "instructions_digest": digest,
+                    },
+                )
+                assert not translation.is_error, translation
+                assert translation.structured_content["done"] is True
+                assert translation_target.read_text(encoding="utf-8") == "하나\n둘\n셋\n"
+
+                review = await session.call_tool(
+                    "translation_review_batch",
+                    {
+                        "action": "start",
+                        "source_path": str(translation_source),
+                        "target_path": str(translation_target),
+                        "batch_lines": 2,
+                        "instructions_digest": digest,
+                    },
+                )
+                assert not review.is_error, review
+                review = await session.call_tool(
+                    "translation_review_batch",
+                    {
+                        "action": "commit_next",
+                        "source_path": str(translation_source),
+                        "target_path": str(translation_target),
+                        "batch_lines": 2,
+                        "batch_id": review.structured_content["pending"]["batch_id"],
+                        "verdict": "pass",
+                        "instructions_digest": digest,
+                    },
+                )
+                assert not review.is_error, review
+                review = await session.call_tool(
+                    "translation_review_batch",
+                    {
+                        "action": "commit_next",
+                        "source_path": str(translation_source),
+                        "target_path": str(translation_target),
+                        "batch_id": review.structured_content["pending"]["batch_id"],
+                        "verdict": "corrected",
+                        "corrections": [{"line": 3, "text": "셋!"}],
+                        "note": "punctuation correction",
+                        "instructions_digest": digest,
+                    },
+                )
+                assert not review.is_error, review
+                assert review.structured_content["done"] is True
+                assert translation_target.read_text(encoding="utf-8") == "하나\n둘\n셋!\n"
+
+                searched = await session.call_tool(
+                    "search_files", {"query": "--scatter-compact", "path": str(project)}
+                )
+                assert not searched.is_error, searched
+                assert searched.structured_content["engine"] == "rg"
+                assert searched.structured_content["count"] >= 1
+
+                command = await session.call_tool(
+                    "exec_command",
+                    {
+                        "command": "Write-Output rust-command-ok",
+                        "cwd": str(project),
+                        "instructions_digest": digest,
+                    },
+                )
+                assert not command.is_error, command
+                assert "rust-command-ok" in command.structured_content["stdout"]
+                assert command.structured_content["return_code"] == 0
+                assert command.structured_content["timed_out"] is False
+                assert command.structured_content["process_isolation"] == "job_object"
+
+                environment = await session.call_tool(
+                    "exec_command",
+                    {
+                        "command": "Write-Output ([string]::IsNullOrEmpty($env:OPENAI_API_KEY)); Write-Output $env:WEBJK_COMPAT_SAFE",
+                        "cwd": str(project),
+                        "instructions_digest": digest,
+                    },
+                )
+                assert not environment.is_error, environment
+                assert "True" in environment.structured_content["stdout"]
+                assert "safe-value" in environment.structured_content["stdout"]
+
+                large_output = await session.call_tool(
+                    "exec_command",
+                    {
+                        "command": "$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); 1..3000 | ForEach-Object { '웹쫀쿠' }",
+                        "cwd": str(project),
+                        "max_output_chars": 1000,
+                        "instructions_digest": digest,
+                    },
+                )
+                assert not large_output.is_error, large_output
+                large_body = large_output.structured_content
+                assert large_body["output_truncated"] is True
+                assert large_body["returned_output_chars"] <= 1000
+                assert "webjk: output truncated" in large_body["stdout"]
+                assert "�" not in large_body["stdout"]
+                assert Path(large_body["stdout_artifact_path"]).is_file()
+                assert len(Path(large_body["stdout_artifact_path"]).read_text(encoding="utf-8")) > 1000
+
+                repeated = await session.call_tool(
+                    "exec_command",
+                    {
+                        "command": "1..10 | ForEach-Object { Write-Output repeated-line }",
+                        "cwd": str(project),
+                        "instructions_digest": digest,
+                    },
+                )
+                assert repeated.structured_content["output_compressed"] is True
+                assert "webjk:" in repeated.structured_content["stdout"]
+
+                timed_out = await session.call_tool(
+                    "exec_command",
+                    {
+                        "command": "Start-Sleep -Seconds 2",
+                        "cwd": str(project),
+                        "timeout_seconds": 1,
+                        "instructions_digest": digest,
+                    },
+                )
+                assert not timed_out.is_error, timed_out
+                assert timed_out.structured_content["timed_out"] is True
+
+                background = await session.call_tool(
+                    "exec_command",
+                    {
+                        "command": "Write-Output rust-background-first; Start-Sleep -Milliseconds 600; Write-Output rust-background-second; Start-Sleep -Seconds 1",
+                        "cwd": str(project),
+                        "background": True,
+                        "instructions_digest": digest,
+                    },
+                )
+                process_id = background.structured_content["process_id"]
+                deadline = anyio.current_time() + 3
+                while True:
+                    status = await session.call_tool(
+                        "process_control", {"action": "status", "process_id": process_id}
+                    )
+                    if "rust-background-first" in status.structured_content["output"]:
+                        break
+                    assert anyio.current_time() < deadline, status
+                    await anyio.sleep(0.1)
+                assert "rust-background-first" in status.structured_content["output"]
+                output_cursor = status.structured_content["next_output_cursor"]
+                deadline = anyio.current_time() + 3
+                while True:
+                    next_status = await session.call_tool(
+                        "process_control",
+                        {
+                            "action": "status",
+                            "process_id": process_id,
+                            "output_cursor": output_cursor,
+                        },
+                    )
+                    if "rust-background-second" in next_status.structured_content["output"]:
+                        break
+                    assert anyio.current_time() < deadline, next_status
+                    await anyio.sleep(0.1)
+                assert "rust-background-first" not in next_status.structured_content["output"]
+                assert "rust-background-second" in next_status.structured_content["output"]
+                await session.call_tool("process_control", {"action": "stop", "process_id": process_id})
+
+                non_git = server.root / "not-a-git-repository"
+                non_git.mkdir()
+                rejected_changes = await session.call_tool(
+                    "show_changes", {"path": str(non_git), "max_output_chars": 1000}
+                )
+                assert rejected_changes.is_error
+
+                if git:
+                    (project / "large-diff.txt").write_text("before\n", encoding="utf-8")
+                    subprocess.run([git, "-C", str(project), "add", "large-diff.txt"], check=True)
+                    subprocess.run([git, "-C", str(project), "commit", "--quiet", "-m", "diff baseline"], check=True)
+                    (project / "large-diff.txt").write_text("웹쫀쿠\n" * 10000, encoding="utf-8")
+                    changes = await session.call_tool(
+                        "show_changes", {"path": str(project), "max_output_chars": 1000}
+                    )
+                    assert not changes.is_error, changes
+                    assert changes.structured_content["truncated"] is True
+                    returned = sum(
+                        len(changes.structured_content[field])
+                        for field in ("status", "stat", "unstaged_diff", "staged_diff")
+                    )
+                    assert returned <= 1000
+
+    state = (await httpx2.AsyncClient(timeout=10).get(f"{server.base}/admin/state")).json()
+    assert state["diagnostic_warnings"] >= 2
+    assert state["diagnostic_errors"] == 0
+    report = (await httpx2.AsyncClient(timeout=10).get(f"{server.base}/admin/diagnostics")).json()
+    assert report["ok"], report
+
+
+async def exercise_full(server: Server) -> None:
+    async with streamable_http_client(f"{server.base}/wjk") as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            tools = (await session.list_tools()).tools
+            names = {tool.name for tool in tools}
+            assert len(names) == 27
+            assert "project_instructions" in names
+            assert all(tool.meta is None for tool in tools)
+            assert all(tool.execution is None for tool in tools)
+            assert all(tool.title for tool in tools)
+            assert all(tool.output_schema and tool.output_schema.get("type") == "object" for tool in tools)
+            assert "write_text_file" in names
+            assert "run_command" in names
+            assert "exec_command" not in names
+
+
+async def exercise_oauth(server: Server) -> None:
+    callback = "http://127.0.0.1/callback"
+    verifier = "oauth-test-verifier-abcdefghijklmnopqrstuvwxyz-0123456789"
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    async with httpx2.AsyncClient(timeout=10, follow_redirects=False) as client:
+        metadata = await client.get(f"{server.base}/.well-known/oauth-authorization-server")
+        assert metadata.json()["issuer"] == "https://auth.example.com"
+        registration = await client.post(
+            f"{server.base}/register",
+            json={
+                "redirect_uris": [callback],
+                "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "client_name": "Rust compatibility test",
+            },
+        )
+        assert registration.status_code == 201, registration.text
+        client_id = registration.json()["client_id"]
+        authorization = await client.get(
+            f"{server.base}/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": callback,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "scope": "wjk",
+                "state": "rust-state",
+                "resource": "https://example.com/wjk",
+            },
+        )
+        assert authorization.status_code == 302, authorization.text
+        request = parse_qs(urlsplit(authorization.headers["location"]).query)["request"][0]
+        approved = await client.post(
+            f"{server.base}/approve", data={"request": request, "owner_token": server.owner}
+        )
+        assert approved.status_code == 302, approved.text
+        callback_query = parse_qs(urlsplit(approved.headers["location"]).query)
+        token = await client.post(
+            f"{server.base}/token",
+            data={
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "code": callback_query["code"][0],
+                "redirect_uri": callback,
+                "code_verifier": verifier,
+                "resource": "https://example.com/wjk",
+            },
+        )
+        assert token.status_code == 200, token.text
+        tokens = token.json()
+        unauthorized = await client.post(
+            f"{server.base}/wjk",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        )
+        assert unauthorized.status_code == 401
+        blocked_host = await client.post(
+            f"{server.base}/wjk",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            headers={"Authorization": f"Bearer {tokens['access_token']}", "Host": "not-allowed.invalid"},
+        )
+        assert blocked_host.status_code == 421
+        refreshed = await client.post(
+            f"{server.base}/token",
+            data={
+                "grant_type": "refresh_token",
+                "client_id": client_id,
+                "refresh_token": tokens["refresh_token"],
+                "scope": "wjk",
+            },
+        )
+        assert refreshed.status_code == 200, refreshed.text
+        refreshed_tokens = refreshed.json()
+        reused = await client.post(
+            f"{server.base}/token",
+            data={
+                "grant_type": "refresh_token",
+                "client_id": client_id,
+                "refresh_token": tokens["refresh_token"],
+            },
+        )
+        assert reused.status_code == 400
+
+        for method in ("client_secret_post", "client_secret_basic"):
+            secret_registration = await client.post(
+                f"{server.base}/register",
+                json={
+                    "redirect_uris": [callback],
+                    "token_endpoint_auth_method": method,
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                    "client_name": f"Rust {method} test",
+                },
+            )
+            assert secret_registration.status_code == 201, secret_registration.text
+            registered = secret_registration.json()
+            assert registered["client_secret"]
+            rejected = await client.post(
+                f"{server.base}/token",
+                data={"grant_type": "unsupported", "client_id": registered["client_id"]},
+            )
+            assert rejected.status_code == 401
+            if method == "client_secret_post":
+                authenticated = await client.post(
+                    f"{server.base}/token",
+                    data={
+                        "grant_type": "unsupported",
+                        "client_id": registered["client_id"],
+                        "client_secret": registered["client_secret"],
+                    },
+                )
+            else:
+                credentials = base64.b64encode(
+                    f"{registered['client_id']}:{registered['client_secret']}".encode()
+                ).decode()
+                authenticated = await client.post(
+                    f"{server.base}/token",
+                    data={"grant_type": "unsupported"},
+                    headers={"Authorization": f"Basic {credentials}"},
+                )
+            assert authenticated.status_code == 400
+
+    async with httpx2.AsyncClient(
+        timeout=10, headers={"Authorization": f"Bearer {refreshed_tokens['access_token']}"}
+    ) as authenticated:
+        async with streamable_http_client(
+            f"{server.base}/wjk", http_client=authenticated, terminate_on_close=False
+        ) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                assert len((await session.list_tools()).tools) == 16
+
+
+async def exercise_graceful_shutdown(server: Server) -> None:
+    assert server.process is not None
+    response = await httpx2.AsyncClient(timeout=5).post(f"{server.base}/admin/shutdown")
+    assert response.status_code == 200, response.text
+    await anyio.to_thread.run_sync(server.process.wait, 8)
+    assert server.process.returncode == 0
+    assert not (server.data / "wejksv.pid").exists()
+
+
+async def run(executable: Path, expected_version: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="webjk-rust-compat-") as temporary:
+        base = Path(temporary)
+        with Server(executable, base / "compact") as server:
+            await exercise_transport_sessions(server)
+            await exercise_browser_api(server)
+            await exercise_compact(server, expected_version)
+        with Server(executable, base / "full", mode="full") as server:
+            await exercise_full(server)
+        with Server(executable, base / "oauth", oauth=True) as server:
+            await exercise_oauth(server)
+        with Server(executable, base / "shutdown") as server:
+            await exercise_graceful_shutdown(server)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("executable", type=Path)
+    args = parser.parse_args()
+    manifest = Path(__file__).resolve().parents[1] / "wejksv-rust" / "Cargo.toml"
+    version = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
+    anyio.run(run, args.executable.resolve(), version)
+    print("Rust server compatibility tests passed")
+
+
+if __name__ == "__main__":
+    main()

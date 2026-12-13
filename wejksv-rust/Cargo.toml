@@ -1,0 +1,37 @@
+[package]
+name = "wejksv"
+version = "0.9.15"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+axum = { version = "0.8.9", features = ["form", "json", "query"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+hex = "0.4"
+html-escape = "0.2"
+parking_lot = "0.12"
+path-clean = "1.0"
+rand = "0.9"
+regex = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+sha2 = "0.10"
+subtle = "2.6"
+tokio = { version = "1.49", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = "0.1"
+url = "2.5"
+uuid = { version = "1.21", features = ["v4"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = "z"
+panic = "abort"
+strip = "symbols"
+
+[build-dependencies]
+winresource = "0.1.31"
