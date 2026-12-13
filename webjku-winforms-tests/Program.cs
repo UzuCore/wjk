@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
+using System.Threading.Tasks;
 using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -11,8 +14,10 @@ namespace WebJku.Tests
     internal static class Program
     {
         [STAThread]
-        private static int Main()
+        private static int Main(string[] args)
         {
+            // Older dotnet run invocations forward this unrecognized CLI option.
+            args = args.Where(arg => arg != "--nologo").ToArray();
             var root = Path.Combine(Path.GetTempPath(), "webjku-tests-" + Guid.NewGuid().ToString("N"));
             try
             {
@@ -139,6 +144,12 @@ namespace WebJku.Tests
                 VerifyStableRows();
                 VerifyUpdateButton();
                 VerifyUpdater(root);
+                VerifyAutomaticRestart(root);
+                if (args.Length != 0)
+                {
+                    Assert(args.Length == 3 && args[0] == "--actual-update", "actual update test arguments");
+                    VerifyActualRestart(root, args[1], args[2]).GetAwaiter().GetResult();
+                }
                 Console.WriteLine("WebJku WinForms tests passed");
                 return 0;
             }
@@ -181,16 +192,28 @@ namespace WebJku.Tests
         private static void VerifyUpdateButton()
         {
             int clicks = 0;
-            var message = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = "Ready" };
+            var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0) };
+            foreach (var text in new[] { "시작", "중지", "재시작" })
+                buttons.Controls.Add(new Button { Text = text, Size = new System.Drawing.Size(MainForm.ButtonWidthFor(text), 32) });
+            buttons.Controls.Add(new Panel { Size = new System.Drawing.Size(112, 32) });
+            var autostart = new CheckBox { Text = "윈도우 시작 시 서버 자동 실행", AutoSize = true, Margin = new Padding(6, 7, 0, 0) };
+            buttons.Controls.Add(autostart);
             Button update;
-            using (var footer = MainForm.BuildUpdateFooter(message, (sender, args) => clicks++, out update))
+            using (var commands = MainForm.BuildServerCommandRow(buttons, (sender, args) => clicks++, out update))
             {
-                footer.Size = new System.Drawing.Size(658, 36);
-                footer.PerformLayout();
-                Assert(footer.GetColumn(update) == 1 && footer.GetColumn(message) == 0 &&
-                    update.Name == "updateButton" && update.AccessibleName == "업데이트 확인" &&
-                    update.Right <= footer.Width && update.Left >= message.Right && update.Bottom <= footer.Height,
-                    "update button fits shared footer at minimum window width");
+                commands.Font = new System.Drawing.Font("맑은 고딕", 9F);
+                foreach (int width in new[] { 652, 752, 1052 })
+                {
+                    commands.Size = new System.Drawing.Size(width, 38);
+                    commands.PerformLayout();
+                    buttons.PerformLayout();
+                    Console.WriteLine("Command row " + width + ": button=" + update.Bounds + ", group=" + buttons.Bounds + ", startup=" + autostart.Bounds);
+                    Assert(commands.GetColumn(update) == 1 && commands.GetColumn(buttons) == 0 &&
+                        update.Name == "updateButton" && update.AccessibleName == "업데이트 확인" &&
+                        update.Right == width - 3 && update.Left >= buttons.Right &&
+                        autostart.Right <= buttons.Width && update.Bottom <= commands.Height,
+                        "update button right aligns under Copy without clipping startup checkbox: " + width);
+                }
                 update.PerformClick();
                 Assert(clicks == 1, "update button invokes manual update handler");
                 update.Enabled = false;
@@ -201,6 +224,162 @@ namespace WebJku.Tests
                 Assert(clicks == 2, "update button is usable again");
             }
             Console.WriteLine("Update button tests passed");
+        }
+
+        private static void VerifyAutomaticRestart(string root)
+        {
+            var old = new Version(0, 9, 16);
+            var next = new Version(0, 9, 17);
+            var health = new Dictionary<string, object> {
+                ["ok"] = true, ["name"] = "wejksv", ["running_processes"] = 0,
+                ["session_pressure"] = new Dictionary<string, object> { ["active_calls"] = 0, ["live_sse"] = 1 }
+            };
+            Assert(ServerController.UpdateServerIsIdle(health), "idle SSE connection permits graceful restart");
+            health["running_processes"] = 1;
+            Assert(!ServerController.UpdateServerIsIdle(health), "active process blocks shutdown");
+            health["running_processes"] = 0;
+            ((Dictionary<string, object>)health["session_pressure"])["active_calls"] = 1;
+            Assert(!ServerController.UpdateServerIsIdle(health), "active MCP call blocks shutdown");
+            health.Remove("session_pressure");
+            ExpectUpdateFailure(() => ServerController.UpdateServerIsIdle(health));
+
+            var steps = new List<string>();
+            var dir = Path.Combine(root, "activation");
+            Directory.CreateDirectory(dir);
+            var file = Path.Combine(dir, "server");
+            var staged = Path.Combine(dir, "new");
+            var backup = Path.Combine(dir, "old");
+            File.WriteAllBytes(file, new byte[] { 1 });
+            File.WriteAllBytes(staged, new byte[] { 2 });
+            var item = new ReleaseUpdater.Item { Destination = file, Staged = staged, Backup = backup,
+                BeforeHash = ReleaseUpdater.Hash(new byte[] { 1 }), AfterHash = ReleaseUpdater.Hash(new byte[] { 2 }) };
+            Func<Task<ReleaseUpdater.Installation>> install = () => {
+                steps.Add("install"); ReleaseUpdater.Swap(new[] { item });
+                return Task.FromResult(new ReleaseUpdater.Installation { Stage = dir, Version = next, Items = new[] { item } });
+            };
+            ExpectUpdateFailure(() => ReleaseUpdater.ActivateAndRestartAsync(
+                () => { steps.Add("stop"); return Task.FromResult(true); },
+                install,
+                version => {
+                    steps.Add("start-" + version);
+                    if (version == next) throw new IOException("injected failed launch");
+                    Assert(File.ReadAllBytes(file).SequenceEqual(new byte[] { 1 }), "restored prior image before restart");
+                    return Task.CompletedTask;
+                }, () => Task.FromResult(true), old).GetAwaiter().GetResult());
+            Assert(steps.SequenceEqual(new[] { "stop", "install", "start-" + next, "start-" + old }) &&
+                File.ReadAllBytes(file).SequenceEqual(new byte[] { 1 }) && File.Exists(Path.Combine(dir, "rolled-back.txt")),
+                "failed restart rolls back before restoring old server");
+            steps.Clear();
+            ExpectUpdateFailure(() => ReleaseUpdater.ActivateAndRestartAsync(
+                () => { throw new IOException("server busy"); }, install,
+                _ => { throw new InvalidOperationException("must not launch"); }, () => Task.FromResult(true), old).GetAwaiter().GetResult());
+            Assert(steps.Count == 0 && File.ReadAllBytes(file).SequenceEqual(new byte[] { 1 }),
+                "busy shutdown failure never changes files");
+            var mutex = @"Local\webjku-test-" + Guid.NewGuid().ToString("N");
+            bool relaunched = false;
+            WebJku.Program.RunSingleInstance(mutex, () => true,
+                () => WebJku.Program.RunSingleInstance(mutex, () => { relaunched = true; return false; },
+                    () => { throw new InvalidOperationException("duplicate relaunch"); },
+                    () => { throw new InvalidOperationException("old mutex was not released"); }),
+                () => { throw new InvalidOperationException("test mutex unexpectedly exists"); });
+            Assert(relaunched, "UI relaunch occurs after single-instance mutex release");
+            Console.WriteLine("Automatic restart and rollback tests passed");
+        }
+
+        private static Dictionary<string, byte[]> ReadTestPackage(string path, Version version, out ReleaseUpdater.Release release)
+        {
+            var bytes = File.ReadAllBytes(path);
+            release = new ReleaseUpdater.Release { Version = version, Size = bytes.Length, Hash = ReleaseUpdater.Hash(bytes) };
+            return ReleaseUpdater.VerifyPackage(bytes, release);
+        }
+
+        private static async Task VerifyActualRestart(string root, string oldZip, string newZip)
+        {
+            var installation = Path.Combine(root, "actual-install");
+            Directory.CreateDirectory(installation);
+            var oldVersion = new Version(0, 9, 16);
+            var newVersion = new Version(0, 9, 17);
+            ReleaseUpdater.Release oldRelease, newRelease;
+            var beforeFiles = ReadTestPackage(oldZip, oldVersion, out oldRelease);
+            var afterFiles = ReadTestPackage(newZip, newVersion, out newRelease);
+            foreach (var pair in beforeFiles)
+            {
+                var path = Path.Combine(installation, pair.Key.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllBytes(path, pair.Value);
+            }
+            var store = new JsonStore(Path.Combine(root, "actual-data"));
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            listener.Stop();
+            store.SetPort(port);
+            var marker = Path.Combine(store.DataDirectory, "user-data.txt");
+            File.WriteAllText(marker, "한글🙂");
+            string server = Path.Combine(installation, "wejksv.exe"), ui = Path.Combine(installation, "webjku.exe");
+            using (var controller = new ServerController(store))
+            {
+                try
+                {
+                    await controller.StartForUpdateAsync(server, oldVersion).ConfigureAwait(false);
+                    var config = File.ReadAllBytes(store.ConfigPath);
+                    var pidPath = Path.Combine(store.DataDirectory, "wejksv.pid");
+                    var pid = Json.Number(Json.Map(Json.CreateSerializer().DeserializeObject(File.ReadAllText(pidPath))), "pid");
+                    Assert(pid > 0, "actual old server PID");
+                    Func<Task<ReleaseUpdater.Installation>> install =
+                        () => Task.Run(() => ReleaseUpdater.InstallForRestart(ui, server, newRelease, afterFiles));
+                    bool rolledBack = false;
+                    try
+                    {
+                        await ReleaseUpdater.ActivateAndRestartAsync(
+                            () => controller.StopForUpdateAsync(server), install,
+                            expected => expected == newVersion
+                                ? Task.FromException(new IOException("injected startup failure"))
+                                : controller.StartForUpdateAsync(server, expected),
+                            () => controller.ConfirmStoppedAsync(server), oldVersion).ConfigureAwait(false);
+                    }
+                    catch (IOException error) { rolledBack = error.Message.Contains("injected startup failure"); }
+                    Assert(rolledBack && ReleaseUpdater.DiskVersion(server) == oldVersion &&
+                        ReleaseUpdater.DiskVersion(ui) == oldVersion, "actual rollback restores old binaries");
+                    Console.WriteLine("ACTUAL ROLLBACK PASS: old server restarted after injected launch failure");
+                    // Keep a real standalone MCP SSE stream attached while the
+                    // idle server shuts down. The existing graceful shutdown closes it.
+                    using (var http = new HttpClient(new HttpClientHandler { UseProxy = false }))
+                    {
+                        http.Timeout = TimeSpan.FromSeconds(8);
+                        string origin = "http://127.0.0.1:" + port;
+                        http.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+                        http.DefaultRequestHeaders.Accept.ParseAdd("text/event-stream");
+                        var request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"update-test\",\"version\":\"1\"}}}";
+                        using (var response = await http.PostAsync(origin + "/wjk", new StringContent(request, Encoding.UTF8, "application/json")).ConfigureAwait(false))
+                        {
+                            response.EnsureSuccessStatusCode();
+                            http.DefaultRequestHeaders.Add("Mcp-Session-Id", response.Headers.GetValues("Mcp-Session-Id").Single());
+                            http.DefaultRequestHeaders.Add("Mcp-Protocol-Version", "2025-06-18");
+                        }
+                        using (var response = await http.PostAsync(origin + "/wjk", new StringContent(
+                            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", Encoding.UTF8, "application/json")).ConfigureAwait(false))
+                            response.EnsureSuccessStatusCode();
+                        using (var stream = await http.GetAsync(origin + "/wjk", HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
+                        {
+                            stream.EnsureSuccessStatusCode();
+                            var h = Json.Map(Json.CreateSerializer().DeserializeObject(await http.GetStringAsync(origin + "/healthz").ConfigureAwait(false)));
+                            Assert(Json.Number(h, "active_mcp_sse_connections") == 1, "actual SSE stream attached during update");
+                            await ReleaseUpdater.ActivateAndRestartAsync(
+                                () => controller.StopForUpdateAsync(server), install,
+                                expected => controller.StartForUpdateAsync(server, expected),
+                                () => controller.ConfirmStoppedAsync(server), oldVersion).ConfigureAwait(false);
+                        }
+                    }
+                    var newPid = Json.Number(Json.Map(Json.CreateSerializer().DeserializeObject(File.ReadAllText(pidPath))), "pid");
+                    Assert(newPid > 0 && newPid != pid && ReleaseUpdater.DiskVersion(ui) == newVersion &&
+                        ReleaseUpdater.DiskVersion(server) == newVersion, "actual version switch and new server PID");
+                    Assert(File.ReadAllBytes(store.ConfigPath).SequenceEqual(config) && File.ReadAllText(marker) == "한글🙂",
+                        "actual update preserves configuration and user data");
+                    Console.WriteLine("ACTUAL RESTART PASS: 0.9.16 -> 0.9.17, old PID " + pid + ", new PID " + newPid);
+                }
+                finally { await controller.StopForUpdateAsync(server).ConfigureAwait(false); }
+            }
         }
 
         private static void VerifyUpdater(string root)

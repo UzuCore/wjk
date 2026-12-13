@@ -48,6 +48,8 @@ namespace WebJku
         private bool _updateBusy;
         private bool _updateApplying;
         private Button _updateButton;
+        private bool _serverControlBusy;
+        internal bool RelaunchAfterUpdate { get; private set; }
         private int _selectedPageIndex;
         private string _lastError = "";
 
@@ -223,6 +225,7 @@ namespace WebJku
             if (_updateBusy || IsDisposed || Disposing) return;
             _updateBusy = true;
             _updateButton.Enabled = false;
+            bool activationAttempted = false;
             try
             {
                 if (manual) SetMessage("업데이트를 확인하는 중입니다.");
@@ -239,8 +242,8 @@ namespace WebJku
                     var confirm = MessageBox.Show(this,
                         "웹쫀쿠 " + release.Version.ToString(3) + " 업데이트가 있습니다.\n" +
                         "GitHub 공식 릴리스의 SHA-256을 확인한 뒤 실행 파일을 갱신합니다.\n" +
-                        "서명되지 않은 배포본일 수 있으며 현재 연결은 종료하지 않습니다.\n" +
-                        "적용은 UI 및 서버 재시작 후 이루어집니다. 설치하시겠습니까?",
+                        "서명되지 않은 배포본일 수 있습니다.\n" +
+                        "설치 후 UI와 서버가 자동 재시작되며 연결이 잠시 끊어집니다. 설치하시겠습니까?",
                         "웹쫀쿠 업데이트", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
                     if (confirm != DialogResult.Yes)
                     {
@@ -252,26 +255,51 @@ namespace WebJku
                     if (IsDisposed || Disposing) return;
                     var ui = Application.ExecutablePath;
                     var server = _server.FindServerExecutable();
+                    if (_serverControlBusy) throw new InvalidOperationException("서버 제어 작업이 진행 중입니다. 완료 후 다시 시도하세요.");
+                    activationAttempted = true;
                     _updateApplying = true;
-                    try { await Task.Run(() => ReleaseUpdater.Install(ui, server, release, files)); }
-                    finally { _updateApplying = false; }
+                    _timer.Stop();
+                    _serverControls.Enabled = false;
+                    _oauthPanel.Enabled = false;
+                    _pageHost.Enabled = false;
+                    try
+                    {
+                        SetMessage("서버 작업을 확인하고 업데이트를 적용하는 중입니다.");
+                        await ReleaseUpdater.ActivateAndRestartAsync(
+                            () => _server.StopForUpdateAsync(server),
+                            () => Task.Run(() => ReleaseUpdater.InstallForRestart(ui, server, release, files)),
+                            expected => _server.StartForUpdateAsync(server, expected),
+                            () => _server.ConfirmStoppedAsync(server),
+                            ReleaseUpdater.DiskVersion(server));
+                        RelaunchAfterUpdate = true;
+                    }
+                    finally
+                    {
+                        _updateApplying = false;
+                        _serverControls.Enabled = true;
+                        _oauthPanel.Enabled = true;
+                        _pageHost.Enabled = true;
+                    }
                     if (!IsDisposed && !Disposing)
                     {
-                        SetMessage("업데이트 완료 · UI 및 서버 재시작 후 적용됩니다.");
-                        MessageBox.Show(this, "업데이트 파일 갱신 완료. 트레이에서 UI를 종료하고 다시 실행한 뒤 서버를 재시작하세요.",
-                            "웹쫀쿠 업데이트", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        SetMessage("업데이트 완료 · UI를 다시 시작합니다.");
+                        ExitFromTray();
                     }
                 }
             }
             catch (Exception error)
             {
-                if (manual && !IsDisposed && !Disposing) ShowControlError("업데이트 실패", error);
+                if ((manual || activationAttempted) && !IsDisposed && !Disposing) ShowControlError("업데이트 실패", error);
                 else if (!IsDisposed && !Disposing) SetMessage("업데이트 확인 실패: 트레이 메뉴에서 다시 확인할 수 있습니다.");
             }
             finally
             {
                 _updateBusy = false;
-                if (!_updateButton.IsDisposed) _updateButton.Enabled = true;
+                if (!IsDisposed && !Disposing)
+                {
+                    _updateButton.Enabled = true;
+                    if (!RelaunchAfterUpdate) _timer.Start();
+                }
             }
         }
 
@@ -323,7 +351,7 @@ namespace WebJku
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
             shell.Controls.Add(root, 1, 0);
 
             _pageTitle.Text = MainTabTitles()[0];
@@ -387,9 +415,6 @@ namespace WebJku
             oauth.Controls.Add(oauthRow);
             root.Controls.Add(oauth, 0, 2);
 
-            var controls = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, BackColor = WorkAreaColor };
-            _serverControls = controls;
-            controls.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = new Padding(0), BackColor = WorkAreaColor };
             buttons.Controls.Add(ButtonFor("시작", async (sender, args) => await StartServerAsync()));
             buttons.Controls.Add(ButtonFor("중지", async (sender, args) => await StopServerAsync()));
@@ -418,10 +443,11 @@ namespace WebJku
             _autostart.Text = "윈도우 시작 시 서버 자동 실행";
             _autostart.AutoSize = true;
             _autostart.BackColor = WorkAreaColor;
-            _autostart.Margin = new Padding(12, 7, 0, 0);
+            _autostart.Margin = new Padding(6, 7, 0, 0);
             _autostart.CheckedChanged += (sender, args) => ToggleAutostart();
             buttons.Controls.Add(_autostart);
-            controls.Controls.Add(buttons, 0, 0);
+            var controls = BuildServerCommandRow(buttons, async (sender, args) => await CheckForUpdateAsync(true), out _updateButton);
+            _serverControls = controls;
             root.Controls.Add(controls, 0, 3);
 
             for (var index = 0; index < _pages.Length; index++)
@@ -443,31 +469,43 @@ namespace WebJku
             _message.TextAlign = ContentAlignment.MiddleLeft;
             _message.ForeColor = Color.FromArgb(99, 107, 116);
             _message.BackColor = WorkAreaColor;
-            root.Controls.Add(BuildUpdateFooter(_message, async (sender, args) => await CheckForUpdateAsync(true), out _updateButton), 0, 5);
+            root.Controls.Add(_message, 0, 5);
 
             SelectPage(0);
         }
 
-        // This footer stays visible even on the authority page, which hides the server menu.
-        internal static TableLayoutPanel BuildUpdateFooter(Label message, EventHandler action, out Button update)
+        // Right edge and margin match the Copy button above the server controls.
+        internal static TableLayoutPanel BuildServerCommandRow(FlowLayoutPanel buttons, EventHandler action, out Button update)
         {
-            var footer = new TableLayoutPanel
+            var controls = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                Margin = new Padding(0),
+                Margin = new Padding(3),
                 ColumnCount = 2,
                 RowCount = 1,
                 BackColor = WorkAreaColor
             };
-            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            footer.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            controls.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            controls.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            controls.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            foreach (Control button in buttons.Controls)
+                if (!(button is CheckBox))
+                {
+                    button.Margin = new Padding(1, 2, 1, 2);
+                    // Preserve room for the startup checkbox at the minimum window width.
+                    if (button is Button)
+                    {
+                        int width = Math.Max(76, TextRenderer.MeasureText(button.Text, button.Font).Width + 22);
+                        button.MinimumSize = new Size(width, 32);
+                        button.Size = new Size(width, 32);
+                    }
+                }
             update = ButtonFor("업데이트", action);
             update.Name = "updateButton";
             update.AccessibleName = "업데이트 확인";
-            footer.Controls.Add(message, 0, 0);
-            footer.Controls.Add(update, 1, 0);
-            return footer;
+            controls.Controls.Add(buttons, 0, 0);
+            controls.Controls.Add(update, 1, 0);
+            return controls;
         }
 
         private Control BuildTitleBar()
@@ -893,7 +931,7 @@ namespace WebJku
 
         private async Task RefreshStateAsync(bool force = false)
         {
-            if (IsDisposed || Disposing) return;
+            if (IsDisposed || Disposing || _updateApplying) return;
             if (_refreshBusy) { _refreshPending |= force; return; }
             _refreshBusy = true;
             try
@@ -904,7 +942,7 @@ namespace WebJku
                 Dictionary<string, object> state = null;
                 try { state = await _server.GetStateAsync(); }
                 catch { }
-                if (IsDisposed || Disposing) return;
+                if (IsDisposed || Disposing || _updateApplying) return;
                 _state = state;
                 if (state == null)
                 {
@@ -1003,7 +1041,8 @@ namespace WebJku
 
         private async Task StartServerAsync()
         {
-            if (_updateApplying) return;
+            if (_updateApplying || _serverControlBusy) return;
+            _serverControlBusy = true;
             try
             {
                 var existing = await TryGetStateAsync();
@@ -1018,11 +1057,13 @@ namespace WebJku
                 await WaitForServerAsync();
             }
             catch (Exception exc) { ShowControlError("시작 실패", exc); }
+            finally { _serverControlBusy = false; }
         }
 
         private async Task StopServerAsync()
         {
-            if (_updateApplying) return;
+            if (_updateApplying || _serverControlBusy) return;
+            _serverControlBusy = true;
             try
             {
                 await Task.Run(() => _server.Stop());
@@ -1032,11 +1073,13 @@ namespace WebJku
                 await RefreshStateAsync(true);
             }
             catch (Exception exc) { ShowControlError("중지 실패", exc); }
+            finally { _serverControlBusy = false; }
         }
 
         private async Task RestartServerAsync()
         {
-            if (_updateApplying) return;
+            if (_updateApplying || _serverControlBusy) return;
+            _serverControlBusy = true;
             try
             {
                 SetStatus("starting");
@@ -1046,6 +1089,7 @@ namespace WebJku
                 await WaitForServerAsync();
             }
             catch (Exception exc) { ShowControlError("재시작 실패", exc); }
+            finally { _serverControlBusy = false; }
         }
 
         private async Task WaitForServerAsync()

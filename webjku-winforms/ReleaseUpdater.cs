@@ -229,6 +229,93 @@ namespace WebJku
 
         internal static string Install(string uiPath, string serverPath, Release release, Dictionary<string, byte[]> files)
         {
+            return InstallForRestart(uiPath, serverPath, release, files).Stage;
+        }
+
+        internal sealed class Installation
+        {
+            internal string Stage;
+            internal Version Version;
+            internal IList<Item> Items;
+
+            internal void Rollback()
+            {
+                // Preflight every item before touching any; never overwrite external edits.
+                foreach (var item in Items)
+                {
+                    CheckPath(item.Destination);
+                    CheckPath(item.Backup);
+                    CheckPath(item.Staged);
+                    if (!File.Exists(item.Destination) || Hash(File.ReadAllBytes(item.Destination)) != item.AfterHash ||
+                        File.Exists(item.Staged) || Directory.Exists(item.Staged) ||
+                        (item.BeforeHash != null && (!File.Exists(item.Backup) || Hash(File.ReadAllBytes(item.Backup)) != item.BeforeHash)))
+                        throw new IOException("업데이트 복구 파일이 변경되었습니다: " + Stage);
+                }
+                var restored = new List<Item>();
+                try
+                {
+                    foreach (var item in Items.Reverse())
+                    {
+                        File.Move(item.Destination, item.Staged);
+                        try
+                        {
+                            if (item.BeforeHash != null) File.Move(item.Backup, item.Destination);
+                        }
+                        catch { File.Move(item.Staged, item.Destination); throw; }
+                        restored.Add(item);
+                    }
+                }
+                catch
+                {
+                    foreach (var item in restored.AsEnumerable().Reverse())
+                    {
+                        if (item.BeforeHash != null)
+                        {
+                            if (Hash(File.ReadAllBytes(item.Destination)) != item.BeforeHash)
+                                throw new IOException("복구 중 외부 변경이 발견되었습니다: " + Stage);
+                            File.Move(item.Destination, item.Backup);
+                        }
+                        File.Move(item.Staged, item.Destination);
+                    }
+                    throw;
+                }
+                DurableWrite(Path.Combine(Stage, "rolled-back.txt"), Encoding.UTF8.GetBytes(Version.ToString(3)));
+            }
+        }
+
+        // Stop before replacing files so a busy/unresponsive old server is never
+        // forcibly killed. Relaunch UI only after the new server verifies healthy.
+        internal static async Task ActivateAndRestartAsync(Func<Task<bool>> stop,
+            Func<Task<Installation>> install, Func<Version, Task> start,
+            Func<Task<bool>> confirmStopped, Version previous)
+        {
+            bool wasRunning = await stop().ConfigureAwait(false);
+            Installation installed = null;
+            try
+            {
+                installed = await install().ConfigureAwait(false);
+                await start(installed.Version).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                try
+                {
+                    if (!await confirmStopped().ConfigureAwait(false))
+                        throw new IOException("실행 중인 서버가 있어 자동 복구를 중단했습니다. 이전 파일은 업데이트 복구 폴더에 보존됩니다.");
+                    if (installed != null) await Task.Run(() => installed.Rollback()).ConfigureAwait(false);
+                    if (wasRunning) await start(previous).ConfigureAwait(false);
+                }
+                catch (Exception recovery)
+                {
+                    throw new IOException("업데이트 재시작 실패: " + error.Message + "\n자동 복구 실패: " + recovery.Message +
+                        (installed == null ? "" : "\n복구 폴더: " + installed.Stage), recovery);
+                }
+                throw new IOException("업데이트를 완료하지 못해 이전 실행 파일을 유지 또는 복구했습니다.\n" + error.Message, error);
+            }
+        }
+
+        internal static Installation InstallForRestart(string uiPath, string serverPath, Release release, Dictionary<string, byte[]> files)
+        {
             uiPath = Path.GetFullPath(uiPath);
             serverPath = Path.GetFullPath(serverPath);
             string root = Path.GetDirectoryName(uiPath);
@@ -284,7 +371,7 @@ namespace WebJku
             DurableWrite(Path.Combine(stage, "update-plan.json"), Encoding.UTF8.GetBytes(Json.CreateSerializer().Serialize(
                 items.Select(i => new { path = i.Destination, previous = i.Backup, before = i.BeforeHash, after = i.AfterHash }).ToArray())));
             Swap(items, () => DurableWrite(Path.Combine(stage, "applied.txt"), Encoding.UTF8.GetBytes(release.Version.ToString(3))));
-            return stage;
+            return new Installation { Stage = stage, Version = release.Version, Items = items };
         }
 
         internal static void Swap(IList<Item> items, Action commit = null)

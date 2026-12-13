@@ -7,6 +7,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -354,6 +355,7 @@ namespace WebJku
         private readonly JsonStore _config;
         private readonly HttpClient _http;
         private readonly JavaScriptSerializer _json = Json.CreateSerializer();
+        private Process _updateLaunch;
 
         public ServerController(JsonStore config)
         {
@@ -400,7 +402,12 @@ namespace WebJku
 
         public void Start()
         {
-            var server = FindServerExecutable();
+            using (var process = StartProcess()) { }
+        }
+
+        private Process StartProcess(string serverPath = null)
+        {
+            var server = serverPath ?? FindServerExecutable();
             Directory.CreateDirectory(_config.DataDirectory);
             File.AppendAllText(ErrorLogPath,
                 "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] wejksv start: " + server + Environment.NewLine,
@@ -415,7 +422,131 @@ namespace WebJku
                 WindowStyle = ProcessWindowStyle.Hidden
             };
             SanitizeEnvironment(info);
-            Process.Start(info);
+            return Process.Start(info) ?? throw new InvalidOperationException("서버 프로세스를 시작하지 못했습니다.");
+        }
+
+        private Task<Dictionary<string, object>> GetHealthAsync()
+        {
+            return GetMapAsync("http://127.0.0.1:" + _config.Port + "/healthz", 1.2);
+        }
+
+        private Task<bool> PortIsListeningAsync()
+        {
+            // Inspect the local listener table rather than relying on Windows'
+            // TCP refusal/retransmission timing. Any listener on the configured
+            // port is conservatively treated as occupied.
+            return Task.Run(() => IPGlobalProperties.GetIPGlobalProperties()
+                .GetActiveTcpListeners().Any(endpoint => endpoint.Port == _config.Port));
+        }
+
+        private Process FindUpdateTarget(string serverPath)
+        {
+            int pid = ReadPid();
+            if (pid <= 0) return null;
+            Process target;
+            try { target = Process.GetProcessById(pid); }
+            catch (ArgumentException) { return null; }
+            try
+            {
+                if (target.HasExited) { target.Dispose(); return null; }
+                // Keep the process handle open across shutdown; never kill a reused PID.
+                var handle = target.Handle;
+                if (!string.Equals(target.ProcessName, "wejksv", StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(Path.GetFullPath(target.MainModule.FileName), Path.GetFullPath(serverPath), StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("현재 설치의 서버 프로세스를 확인하지 못했습니다.");
+                return target;
+            }
+            catch { target.Dispose(); throw; }
+        }
+
+        internal static bool UpdateServerIsIdle(Dictionary<string, object> health)
+        {
+            if (health == null || !Json.Flag(health, "ok") || Json.Text(health, "name") != "wejksv" ||
+                !health.ContainsKey("running_processes") || !health.ContainsKey("session_pressure"))
+                throw new IOException("서버 작업 상태를 확인하지 못했습니다.");
+            var pressure = Json.Map(health["session_pressure"]);
+            if (!pressure.ContainsKey("active_calls")) throw new IOException("서버 호출 상태를 확인하지 못했습니다.");
+            long calls = Convert.ToInt64(pressure["active_calls"], CultureInfo.InvariantCulture);
+            long processes = Convert.ToInt64(health["running_processes"], CultureInfo.InvariantCulture);
+            return calls == 0 && processes == 0;
+        }
+
+        internal async Task<bool> StopForUpdateAsync(string serverPath)
+        {
+            using (var target = FindUpdateTarget(serverPath))
+            {
+                if (target == null)
+                {
+                    if (await PortIsListeningAsync().ConfigureAwait(false))
+                        throw new IOException("서버 포트에 확인되지 않은 프로세스가 실행 중입니다.");
+                    return false;
+                }
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (!target.HasExited)
+                {
+                    if (ReadPid() != target.Id) throw new IOException("서버 프로세스가 변경되었습니다.");
+                    if (UpdateServerIsIdle(await GetHealthAsync().ConfigureAwait(false))) break;
+                    if (DateTime.UtcNow >= deadline)
+                        throw new IOException("진행 중인 서버 작업이 있습니다. 완료 후 업데이트를 다시 시도하세요.");
+                    await Task.Delay(250).ConfigureAwait(false);
+                }
+                if (!target.HasExited)
+                {
+                    using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+                    using (var response = await _http.PostAsync(
+                        "http://127.0.0.1:" + _config.Port + "/admin/shutdown",
+                        new ByteArrayContent(new byte[0]), cancellation.Token).ConfigureAwait(false))
+                        response.EnsureSuccessStatusCode();
+                    if (!await Task.Run(() => target.WaitForExit(30000)).ConfigureAwait(false))
+                        throw new IOException("서버 정상 종료 시간이 초과되었습니다. 파일을 교체하지 않았습니다.");
+                }
+                if (await PortIsListeningAsync().ConfigureAwait(false))
+                    throw new IOException("서버 종료 후 포트가 아직 사용 중입니다.");
+                return true;
+            }
+        }
+
+        internal async Task<bool> ConfirmStoppedAsync(string serverPath)
+        {
+            if (_updateLaunch != null)
+            {
+                if (!_updateLaunch.HasExited) return false;
+                _updateLaunch.Dispose();
+                _updateLaunch = null;
+            }
+            using (var target = FindUpdateTarget(serverPath))
+                if (target != null) return false;
+            return !await PortIsListeningAsync().ConfigureAwait(false);
+        }
+
+        internal async Task StartForUpdateAsync(string serverPath, Version expected)
+        {
+            if (!await ConfirmStoppedAsync(serverPath).ConfigureAwait(false))
+                throw new IOException("기존 서버가 아직 실행 중입니다.");
+            if (ReleaseUpdater.DiskVersion(serverPath) != expected)
+                throw new IOException("재시작할 서버 실행 파일 버전이 일치하지 않습니다.");
+            _updateLaunch = await Task.Run(() => StartProcess(serverPath)).ConfigureAwait(false);
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            while (DateTime.UtcNow < deadline && !_updateLaunch.HasExited)
+            {
+                Dictionary<string, object> health = null;
+                try { health = await GetHealthAsync().ConfigureAwait(false); }
+                catch (HttpRequestException) { }
+                catch (TaskCanceledException) { }
+                if (health != null && Json.Flag(health, "ok") && Json.Text(health, "name") == "wejksv" &&
+                    ReadPid() == _updateLaunch.Id)
+                {
+                    if (Json.Text(health, "version") != expected.ToString(3))
+                        throw new IOException("재시작한 서버 버전이 일치하지 않습니다.");
+                    _updateLaunch.Dispose();
+                    _updateLaunch = null;
+                    return;
+                }
+                await Task.Delay(150).ConfigureAwait(false);
+            }
+            // An unhealthy child that is still alive is not force-killed. The
+            // activation coordinator will refuse rollback while it owns the port.
+            throw new IOException("업데이트 서버가 정상 시작되지 않았습니다. 로그: " + ErrorLogPath);
         }
 
         public void Stop()
@@ -533,7 +664,11 @@ namespace WebJku
             return "\"" + value.Replace("\"", "\\\"") + "\"";
         }
 
-        public void Dispose() { _http.Dispose(); }
+        public void Dispose()
+        {
+            if (_updateLaunch != null) _updateLaunch.Dispose();
+            _http.Dispose();
+        }
     }
 
     internal static class AuthorityResources
