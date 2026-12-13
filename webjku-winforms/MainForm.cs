@@ -47,6 +47,7 @@ namespace WebJku
         private bool _exitRequested;
         private bool _updateBusy;
         private bool _updateApplying;
+        private Button _updateButton;
         private int _selectedPageIndex;
         private string _lastError = "";
 
@@ -221,8 +222,10 @@ namespace WebJku
         {
             if (_updateBusy || IsDisposed || Disposing) return;
             _updateBusy = true;
+            _updateButton.Enabled = false;
             try
             {
+                if (manual) SetMessage("업데이트를 확인하는 중입니다.");
                 using (var updater = new ReleaseUpdater())
                 {
                     var current = await Task.Run(() => ReleaseUpdater.DiskVersion(Application.ExecutablePath));
@@ -239,7 +242,11 @@ namespace WebJku
                         "서명되지 않은 배포본일 수 있으며 현재 연결은 종료하지 않습니다.\n" +
                         "적용은 UI 및 서버 재시작 후 이루어집니다. 설치하시겠습니까?",
                         "웹쫀쿠 업데이트", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                    if (confirm != DialogResult.Yes) return;
+                    if (confirm != DialogResult.Yes)
+                    {
+                        if (manual) SetMessage("업데이트를 취소했습니다.");
+                        return;
+                    }
                     SetMessage("업데이트를 다운로드하고 검증하는 중입니다.");
                     var files = await updater.DownloadAsync(release);
                     if (IsDisposed || Disposing) return;
@@ -249,8 +256,11 @@ namespace WebJku
                     try { await Task.Run(() => ReleaseUpdater.Install(ui, server, release, files)); }
                     finally { _updateApplying = false; }
                     if (!IsDisposed && !Disposing)
+                    {
+                        SetMessage("업데이트 완료 · UI 및 서버 재시작 후 적용됩니다.");
                         MessageBox.Show(this, "업데이트 파일 갱신 완료. 트레이에서 UI를 종료하고 다시 실행한 뒤 서버를 재시작하세요.",
                             "웹쫀쿠 업데이트", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
                 }
             }
             catch (Exception error)
@@ -258,7 +268,11 @@ namespace WebJku
                 if (manual && !IsDisposed && !Disposing) ShowControlError("업데이트 실패", error);
                 else if (!IsDisposed && !Disposing) SetMessage("업데이트 확인 실패: 트레이 메뉴에서 다시 확인할 수 있습니다.");
             }
-            finally { _updateBusy = false; }
+            finally
+            {
+                _updateBusy = false;
+                if (!_updateButton.IsDisposed) _updateButton.Enabled = true;
+            }
         }
 
         private void BuildLayout()
@@ -309,7 +323,7 @@ namespace WebJku
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
             shell.Controls.Add(root, 1, 0);
 
             _pageTitle.Text = MainTabTitles()[0];
@@ -429,9 +443,31 @@ namespace WebJku
             _message.TextAlign = ContentAlignment.MiddleLeft;
             _message.ForeColor = Color.FromArgb(99, 107, 116);
             _message.BackColor = WorkAreaColor;
-            root.Controls.Add(_message, 0, 5);
+            root.Controls.Add(BuildUpdateFooter(_message, async (sender, args) => await CheckForUpdateAsync(true), out _updateButton), 0, 5);
 
             SelectPage(0);
+        }
+
+        // This footer stays visible even on the authority page, which hides the server menu.
+        internal static TableLayoutPanel BuildUpdateFooter(Label message, EventHandler action, out Button update)
+        {
+            var footer = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0),
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = WorkAreaColor
+            };
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            footer.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            update = ButtonFor("업데이트", action);
+            update.Name = "updateButton";
+            update.AccessibleName = "업데이트 확인";
+            footer.Controls.Add(message, 0, 0);
+            footer.Controls.Add(update, 1, 0);
+            return footer;
         }
 
         private Control BuildTitleBar()

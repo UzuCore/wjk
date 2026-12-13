@@ -137,6 +137,7 @@ namespace WebJku.Tests
                 Assert(!TrayWindowPolicy.ShouldHide(CloseReason.WindowsShutDown, false), "Windows shutdown closes UI");
 
                 VerifyStableRows();
+                VerifyUpdateButton();
                 VerifyUpdater(root);
                 Console.WriteLine("WebJku WinForms tests passed");
                 return 0;
@@ -175,6 +176,31 @@ namespace WebJku.Tests
                 MainForm.ReplaceStableRows(grid, Enumerable.Empty<System.Collections.Generic.KeyValuePair<string, object[]>>());
                 Assert(grid.Rows.Count == 0, "disconnect clears all rows");
             }
+        }
+
+        private static void VerifyUpdateButton()
+        {
+            int clicks = 0;
+            var message = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = "Ready" };
+            Button update;
+            using (var footer = MainForm.BuildUpdateFooter(message, (sender, args) => clicks++, out update))
+            {
+                footer.Size = new System.Drawing.Size(658, 36);
+                footer.PerformLayout();
+                Assert(footer.GetColumn(update) == 1 && footer.GetColumn(message) == 0 &&
+                    update.Name == "updateButton" && update.AccessibleName == "업데이트 확인" &&
+                    update.Right <= footer.Width && update.Left >= message.Right && update.Bottom <= footer.Height,
+                    "update button fits shared footer at minimum window width");
+                update.PerformClick();
+                Assert(clicks == 1, "update button invokes manual update handler");
+                update.Enabled = false;
+                update.PerformClick();
+                Assert(clicks == 1, "disabled update button suppresses duplicate clicks");
+                update.Enabled = true;
+                update.PerformClick();
+                Assert(clicks == 2, "update button is usable again");
+            }
+            Console.WriteLine("Update button tests passed");
         }
 
         private static void VerifyUpdater(string root)
