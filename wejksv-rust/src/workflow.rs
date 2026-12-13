@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -200,16 +200,39 @@ impl Workflows {
         }
 
         let affected = patch::affected_paths(paths, patch_text)?;
-        let expected = inspection
-            .files
-            .keys()
-            .map(|path| normalized(path))
-            .collect::<HashSet<_>>();
-        if affected
-            .iter()
-            .any(|path| !expected.contains(&normalized(path)))
-        {
-            bail!("patch affects a path that was not declared during workflow_inspect")
+        for path in &affected {
+            // inspect() stores canonical scoped paths. Resolve affected paths the
+            // same way: Windows temp roots may use an 8.3 spelling, whereas
+            // canonicalize() expands it and returns a verbatim long path.
+            // A final reparse point is different: patch replacement could change
+            // the link itself instead of the inspected target.
+            match fs::symlink_metadata(path) {
+                Ok(metadata) => {
+                    let link = metadata.file_type().is_symlink();
+                    #[cfg(windows)]
+                    let link = {
+                        use std::os::windows::fs::MetadataExt;
+                        link || metadata.file_attributes() & 0x400 != 0
+                    };
+                    if link {
+                        bail!(
+                            "workflow patch target is a reparse point: {}",
+                            path.display()
+                        );
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).context("could not inspect workflow patch target");
+                }
+            }
+            let raw = path
+                .to_str()
+                .context("workflow path is not valid Unicode")?;
+            let canonical = paths.scoped_path(&inspection.root, raw)?;
+            if !inspection.files.contains_key(&canonical) {
+                bail!("patch affects a path that was not declared during workflow_inspect")
+            }
         }
         for (path, expected_hash) in &inspection.files {
             paths.require_read(path)?;
@@ -352,15 +375,6 @@ fn strings(args: &Value, name: &str, max: usize) -> Result<Vec<String>> {
                 .with_context(|| format!("{name} must contain strings"))
         })
         .collect()
-}
-
-fn normalized(path: &Path) -> String {
-    let rendered = path.components().collect::<PathBuf>().display().to_string();
-    rendered
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&rendered)
-        .trim_end_matches(['\\', '/'])
-        .to_lowercase()
 }
 
 fn file_hash(path: &Path) -> Result<Option<String>> {
@@ -519,6 +533,32 @@ mod tests {
                 .apply(&paths, &processes, &drift_args)
                 .await
                 .is_err()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn canonical_workflow_scope_rejects_undeclared_file_with_same_content() {
+        let (root, paths, processes, workflows) = fixture();
+        fs::write(root.join("other.txt"), "before\n").unwrap();
+        let inspected = workflows
+            .inspect(&paths, &json!({"path":root,"changed_paths":["note.txt"]}))
+            .await
+            .unwrap();
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {}\n@@\n-before\n+bad\n*** End Patch",
+            root.join("other.txt").display()
+        );
+        let result = workflows.apply(&paths, &processes,
+            &json!({"workflow_id":inspected["workflow_id"],"request_id":"request-undeclared","patch":patch,"verify":false})).await;
+        assert!(result.unwrap_err().to_string().contains("not declared"));
+        assert_eq!(
+            fs::read_to_string(root.join("note.txt")).unwrap(),
+            "before\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("other.txt")).unwrap(),
+            "before\n"
         );
         let _ = fs::remove_dir_all(root);
     }
