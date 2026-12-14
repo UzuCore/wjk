@@ -1,6 +1,12 @@
 # 웹쫀쿠 (webjku / wejksv)
 
-### 현재 버전: 0.9.36
+### 현재 버전: 0.9.37
+
+- Compact 16개 도구와 기존 Full 27개 호환 도구를 유지하고, Full에 전문 조회 도구 8개를 추가하여 총 35개를 제공합니다: `repo_map`, `repo_symbols`, `project_profile`, `detect_test_commands`, `git_status`, `git_diff`, `file_info`, `workspace_doctor`. 두 모드에서 모두 `read_text_files`의 동일한 kind로 혼합 일괄 조회할 수 있습니다. 기존 클라이언트의 스키마 갱신은 재접속 후 수행합니다.
+- 프로젝트 분석은 언어·manifest·파일 표본을 읽기 전용으로 조회하며, 선언 이름/언어 필터 및 중첩 프로젝트의 test/build/check/lint 후보를 지원합니다. `analysis_include_commands=true`는 개요와 명령 후보를 한 번에 수집합니다. package.json의 알려진 스크립트 이름만 확인하고 스크립트 본문을 반환하거나 실행하지 않습니다. 탐지 결과는 검토용 후보이며 AST/LSP 분석 또는 설치된 검증 환경의 보증이 아닙니다.
+- `git_status`는 staged/unstaged/untracked/conflict 및 rename 원래 경로를 구조화하고 scope와 상태 목록 해시로 페이지 일관성을 확인합니다. 후속 페이지에 status_cursor와 expected_status_sha256을 전달합니다. 파일 내용의 스냅샷은 아닙니다. `git_diff`는 지정한 리터럴 경로의 staged/unstaged/both 결과를 제한 출력하며 untracked 내용과 서브모듈 변경은 포함하지 않습니다. 내부 Git 호출은 선택적 인덱스 잠금·fsmonitor·외부 diff/textconv를 억제하고 상속 Git 환경을 제거합니다. 신뢰 가능한 로컬 저장소에서만 사용하며 Git 자체는 OS 샌드박스가 아닙니다.
+- `file_info`는 일반 파일/디렉터리 메타데이터 및 선택적 128MiB 이하 파일의 스트리밍 SHA256을 제공합니다. `workspace_doctor`는 경로 정책, 지침 digest, Git/ConPTY 가용성을 조회합니다. 파일 쓰기 허용 여부는 설정 정책 검사이지 실제 Windows ACL 쓰기 시험이 아닙니다.
+- ConPTY의 일반 짧은 드라이브 실행 파일/작업 디렉터리는 동일한 정규 경로로 확인된 경우에만 확장 경로 접두사를 제거하여 Windows PowerShell 5.1 시작 오류를 수정했습니다. 긴 경로와 UNC는 유지합니다.
 
 - 파일 전송 영속 저널: transfer_action=recovery_status로 중단 기록을 조회하고 recovery_id로 recover 또는 acknowledge를 명시적으로 요청합니다. recover는 동일한 파일 및 부모 디렉터리 식별자가 확인된 누락 경로에만 보존본을 복원하며 기존 경로를 덮어쓰거나 파일을 삭제하지 않습니다. acknowledge는 보존된 파일을 확인한 뒤 기록을 해제합니다. 미해결 기록은 내부 파일 변경을 차단합니다. 자동 이어받기나 모든 전원 장애 복구는 보장하지 않습니다.
 - 실제 Windows ConPTY: Compact exec_command(background=true) 또는 Full start_process에 program, arguments, terminal=true, columns/rows를 지정합니다. 기존 input/status/stop과 출력 커서, action=resize, Job Object, 제한시간을 사용합니다. 원시 UTF-8/VT 출력이며 화면 렌더러 및 재시작 세션 복원은 아닙니다.
@@ -172,7 +178,7 @@ UI(`webjku`)는 C# .NET Framework 4.8, 서버(`wejksv`)는 Rust로 만든 독립
 - 배포 ZIP의 `tools\safe_update.ps1`은 새 패키지 SHA-256 검증 → 서버 정상 종료 → 바이너리 교체 → `/healthz` 버전 확인 순으로 업데이트하고, 실패하면 이전 바이너리를 복구해 다시 실행합니다. `-VerifyOnly`를 주면 파일을 바꾸지 않고 ZIP 무결성만 확인합니다.
 - 모든 도구는 MCP Apps 위젯이 아닌 일반 MCP 도구로 등록됩니다. Apps `_meta`, `ui.resourceUri`, `openai/outputTemplate`, 도구 상태 문구와 `execution`을 descriptor에 넣지 않습니다. `taskSupport`는 생략 시에도 MCP 기본값이 `forbidden`이므로 장기 Task 실행은 허용되지 않습니다. 각 도구에는 사람이 읽는 `title`과 실제 구조를 표현하는 `outputSchema`를 제공합니다. 성공 결과는 모델이 사용하는 `structuredContent`에만 실제 데이터를 두고 사용자에게 노출될 수 있는 텍스트 `content`는 빈 배열로 반환합니다. 실패만 `isError=true`와 짧은 오류 텍스트를 반환합니다. ChatGPT 자체가 표시하는 도구 사용 표시 여부는 클라이언트 UI 영역이므로 서버가 강제로 숨기지는 않습니다.
 
-기존 개별 도구 이름이 필요한 클라이언트는 서버를 시작하기 전에 `WEBJK_TOOL_MODE=full`을 설정할 수 있습니다. full 모드는 27개 호환 도구를 제공하며, 기본값은 더 가벼운 compact 16개입니다. 두 모드 모두 2단계 작업 흐름을 제공합니다.
+기존 개별 도구 이름이 필요한 클라이언트는 서버를 시작하기 전에 `WEBJK_TOOL_MODE=full`을 설정할 수 있습니다. Full 모드는 기존 27개 호환 도구와 8개 전문 조회 도구(총 35개)를 제공하며, 기본값은 더 가벼운 Compact 16개입니다. 두 모드 모두 2단계 작업 흐름과 전문 조회의 혼합 일괄 실행을 제공합니다.
 
 ### 애드온 0.4.5 연결 끊김 이어가기
 

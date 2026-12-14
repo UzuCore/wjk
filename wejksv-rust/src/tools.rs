@@ -1,4 +1,5 @@
 mod process;
+pub(crate) mod professional;
 pub(crate) mod project_analysis;
 mod search_json;
 mod search_sessions;
@@ -2039,21 +2040,27 @@ impl Paths {
         let status = git_piece(&repo, &["status", "--short"], &mut remaining, &mut any).await?;
         let stat = git_piece(
             &repo,
-            &["diff", "--stat", "--no-ext-diff"],
+            &["diff", "--stat", "--no-ext-diff", "--no-textconv"],
             &mut remaining,
             &mut any,
         )
         .await?;
         let unstaged = git_piece(
             &repo,
-            &["diff", "--no-ext-diff", "--no-color"],
+            &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
             &mut remaining,
             &mut any,
         )
         .await?;
         let staged = git_piece(
             &repo,
-            &["diff", "--cached", "--no-ext-diff", "--no-color"],
+            &[
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+            ],
             &mut remaining,
             &mut any,
         )

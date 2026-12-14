@@ -1291,7 +1291,88 @@ async def exercise_project_analysis(session: ClientSession, root: Path, mode: st
     limited = batch.structured_content["results"][0]["result"]
     assert len(limited["symbols"]) == 1 and limited["symbols_truncated"], limited
     assert batch.structured_content["returned_chars"] <= 5000, batch
+    await exercise_specialists(session, fixture, mode)
     print(f"Project analysis {mode} PASS: manifests, languages, lexical declarations, generated exclusion, mixed batch bounds", flush=True)
+
+
+async def exercise_specialists(session: ClientSession, fixture: Path, mode: str) -> None:
+    async def invoke(name, args, *, error=False):
+        if mode == "full":
+            result = await session.call_tool(name, args)
+            assert bool(result.is_error) == error, (name, result)
+            return None if error else result.structured_content
+        result = await session.call_tool("read_text_files", {"requests":[dict(args, kind=name)],"max_total_chars":20000})
+        assert not result.is_error, (name,result)
+        row = result.structured_content["results"][0]
+        assert row["kind"] == name and ("error" in row) == error, (name,row)
+        return None if error else row["result"]
+
+    package = fixture / "web"
+    package.mkdir(exist_ok=True)
+    (package / "package.json").write_text(json.dumps({"name":"fixture","scripts":{"test":"echo DO_NOT_EXECUTE","build":"echo build","lint":"echo lint","custom":"never run"}}), encoding="utf-8")
+    (package / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n",encoding="utf-8")
+    path = str(fixture)
+    repo_map = await invoke("repo_map", {"path":path})
+    assert repo_map["view"] == "map" and repo_map["symbol_files_read"] == 0 and "symbols" not in repo_map, repo_map
+    symbols = await invoke("repo_symbols", {"path":path,"analysis_symbol_query":"RUN","analysis_symbol_language":"Rust"})
+    assert [row["name"] for row in symbols["symbols"]] == ["run"], symbols
+    profile = await invoke("project_profile", {"path":path})
+    assert profile["commands_executed"] is False, profile
+    commands = {(row["cwd"],row["kind"],row["command"]) for row in profile["commands"]}
+    assert (".","test","cargo test") in commands and ("web","test","pnpm run test") in commands, profile
+    assert "DO_NOT_EXECUTE" not in json.dumps(profile) and "never run" not in json.dumps(profile), profile
+    tests = await invoke("detect_test_commands", {"path":path,"analysis_command_kind":"test"})
+    assert len(tests["commands"]) == 2 and all(c["kind"]=="test" and c["requires_review"] for c in tests["commands"]), tests
+    file = fixture / "src" / "lib.rs"
+    metadata = await invoke("file_info", {"path":str(file),"hash_sha256":True})
+    assert metadata["sha256"] == hashlib.sha256(file.read_bytes()).hexdigest() and metadata["hash_bytes"] == file.stat().st_size, metadata
+    doctor = await invoke("workspace_doctor", {"path":path})
+    assert doctor["read_allowed"] and doctor["write_policy_allowed"] and doctor["checks_are_read_only"], doctor
+    git = shutil.which("git")
+    assert git, "Git is required for specialist integration verification"
+    project = fixture / "git-fixture"
+    project.mkdir(exist_ok=True)
+    def git_call(*args):
+        subprocess.run([git,"--literal-pathspecs","-C",str(project),*args],check=True,capture_output=True)
+    git_call("init","--quiet")
+    git_call("config","user.email","compat@example.invalid")
+    git_call("config","user.name","webjk compatibility")
+    git_call("config","core.autocrlf","false")
+    (project / "old name.txt").write_text("rename me\n",encoding="utf-8")
+    (project / "a[1].txt").write_text("original literal\n",encoding="utf-8")
+    (project / "a1.txt").write_text("original other\n",encoding="utf-8")
+    git_call("add",".")
+    git_call("commit","--quiet","-m","baseline")
+    git_call("mv","old name.txt","new name.txt")
+    (project / "a[1].txt").write_text("staged literal\n",encoding="utf-8")
+    git_call("add","a[1].txt")
+    (project / "a[1].txt").write_text("unstaged literal\n",encoding="utf-8")
+    (project / "a1.txt").write_text("unstaged other\n",encoding="utf-8")
+    (project / "untracked.txt").write_text("untracked\n",encoding="utf-8")
+    first = await invoke("git_status", {"path":str(project),"status_max_entries":1})
+    assert first["total"] == 4 and first["staged"] == 2 and first["unstaged"] == 2 and first["untracked"] == 1 and first["next_cursor"] == 1, first
+    second = await invoke("git_status", {"path":str(project),"status_cursor":1,"expected_status_sha256":first["status_sha256"]})
+    rows = first["entries"] + second["entries"]
+    assert len(rows) == 4 and any(r["path"]=="new name.txt" and r["old_path"]=="old name.txt" for r in rows), rows
+    scoped = await invoke("git_status", {"path":str(project / "a[1].txt")})
+    assert scoped["total"] == 1 and scoped["entries"][0]["path"] == "a[1].txt", scoped
+    diff = await invoke("git_diff", {"path":str(project / "a[1].txt")})
+    assert "+staged literal" in diff["staged_diff"] and "+unstaged literal" in diff["unstaged_diff"] and "unstaged other" not in json.dumps(diff), diff
+    (project / "another.txt").write_text("drift\n",encoding="utf-8")
+    await invoke("git_status", {"path":str(project),"status_cursor":1,"expected_status_sha256":first["status_sha256"]}, error=True)
+    mixed = await session.call_tool("read_text_files", {"requests":[
+        {"kind":"repo_map","path":path},
+        {"kind":"repo_symbols","path":path,"analysis_symbol_query":"run"},
+        {"kind":"project_profile","path":path},
+        {"kind":"detect_test_commands","path":path,"analysis_command_kind":"test"},
+        {"kind":"git_status","path":str(project)},
+        {"kind":"git_diff","path":str(project / "a[1].txt")},
+        {"kind":"file_info","path":str(file),"hash_sha256":True},
+        {"kind":"workspace_doctor","path":path}
+    ],"max_total_chars":40000})
+    assert not mixed.is_error and mixed.structured_content["succeeded"]==8, mixed
+    assert mixed.structured_content["returned_chars"] <= 40000, mixed
+    print(f"Specialist {mode} PASS: all eight operations, literal Git scope/rename/pagination/drift, SHA256, command discovery, mixed batch",flush=True)
 
 
 async def exercise_terminal(session: ClientSession, root: Path, mode: str, digest: str | None) -> None:
@@ -1357,6 +1438,32 @@ async def exercise_terminal(session: ClientSession, root: Path, mode: str, diges
         stop_args["action"] = "stop"
     stopped = await session.call_tool("process_control" if mode == "compact" else "stop_process", stop_args)
     assert not stopped.is_error and stopped.structured_content["status"] == "stopped", stopped
+    powershell = Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if powershell.is_file():
+        started = await session.call_tool(start_tool,dict(launch,program=str(powershell),arguments=["-NoLogo","-NoProfile"],max_runtime_seconds=30))
+        assert not started.is_error, started
+        pid = started.structured_content["process_id"]
+        deadline = anyio.current_time()+12
+        while True:
+            status = await session.call_tool(control,{"action":"status","process_id":pid,"output_cursor":0})
+            assert not status.is_error,status
+            row = status.structured_content
+            assert row["status"]=="running" and anyio.current_time()<deadline,row
+            if "PS " in row["output"]: break
+            await anyio.sleep(.1)
+        sent = await session.call_tool(control,{"action":"input","process_id":pid,"input":"Write-Output ('WEBJK_PS_'+'OK')\r"})
+        assert not sent.is_error,sent
+        deadline = anyio.current_time()+10
+        while True:
+            status = await session.call_tool(control,{"action":"status","process_id":pid,"output_cursor":0})
+            assert not status.is_error,status
+            row = status.structured_content
+            if "WEBJK_PS_OK" in row["output"]: break
+            assert row["status"]=="running" and anyio.current_time()<deadline,row
+            await anyio.sleep(.1)
+        stopped = await session.call_tool("process_control" if mode=="compact" else "stop_process",dict({"process_id":pid},**({"action":"stop"} if mode=="compact" else {})))
+        assert not stopped.is_error and stopped.structured_content["status"]=="stopped",stopped
+        print(f"PowerShell 5.1 ConPTY {mode} PASS: interactive startup and command result",flush=True)
     print(f"ConPTY {mode} PASS: actual console, sanitized environment, Unicode input, VT, resize, timeout, stop", flush=True)
 
 
@@ -1366,7 +1473,8 @@ async def exercise_full(server: Server) -> None:
             await session.initialize()
             tools = (await session.list_tools()).tools
             names = {tool.name for tool in tools}
-            assert len(names) == 27
+            assert len(names) == 35
+            assert {"repo_map","repo_symbols","project_profile","detect_test_commands","git_status","git_diff","file_info","workspace_doctor"} <= names
             assert "project_instructions" in names
             assert all(tool.meta is None for tool in tools)
             assert all(tool.execution is None for tool in tools)

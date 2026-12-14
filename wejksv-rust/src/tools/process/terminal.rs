@@ -10,7 +10,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::ExitStatusExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitStatus,
     ptr,
     sync::OnceLock,
@@ -66,6 +66,24 @@ pub(super) fn available() -> bool {
 
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(Some(0)).collect()
+}
+
+// Legacy .NET Framework console applications can reject a verbatim DOS
+// executable/current-directory path while resolving their configuration.
+// Only remove the prefix for ordinary short drive paths that resolve to the
+// exact same canonical path. Keep UNC, long and special paths unchanged.
+fn launch_path(path: &Path) -> PathBuf {
+    if let Some(normal) = path.to_str().and_then(|value| value.strip_prefix(r"\\?\"))
+        && normal.as_bytes().get(1) == Some(&b':')
+        && normal.as_bytes().get(2) == Some(&b'\\')
+        && normal.encode_utf16().count() < 260
+        && Path::new(normal)
+            .canonicalize()
+            .is_ok_and(|resolved| resolved == path)
+    {
+        return PathBuf::from(normal);
+    }
+    path.to_path_buf()
 }
 
 fn quote_arg(value: &OsStr, out: &mut Vec<u16>) {
@@ -249,7 +267,9 @@ impl Child {
         child_output: File,
     ) -> Result<(Self, ProcessJobObject)> {
         let api = api()?;
-        let mut command = command_line(program, arguments)?;
+        let program = launch_path(program);
+        let cwd = launch_path(cwd);
+        let mut command = command_line(&program, arguments)?;
         let app = wide(program.as_os_str());
         let cwd = wide(cwd.as_os_str());
         let environment = environment();
@@ -381,6 +401,15 @@ impl Drop for Child {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normalizes_only_equivalent_short_drive_paths() -> Result<()> {
+        let executable = std::env::current_exe()?.canonicalize()?;
+        let plain = launch_path(&executable);
+        assert_eq!(plain.canonicalize()?, executable);
+        let special = Path::new(r"\\?\UNC\server\share\app.exe");
+        assert_eq!(launch_path(special), special);
+        Ok(())
+    }
     #[test]
     fn quotes_windows_terminal_arguments() {
         let args = vec![

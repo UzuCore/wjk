@@ -15,6 +15,20 @@ pub(crate) struct Options {
     pub max_symbols: usize,
     pub max_chars: usize,
     pub include_generated: bool,
+    pub symbol_query: Option<String>,
+    pub symbol_language: Option<String>,
+    pub include_commands: bool,
+    pub command_kind: Option<String>,
+    pub view: View,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    Overview,
+    Map,
+    Symbols,
+    Profile,
+    Commands,
 }
 
 fn language(path: &Path) -> Option<&'static str> {
@@ -78,6 +92,13 @@ fn manifest(path: &Path) -> bool {
             | "directory.build.props"
             | "directory.packages.props"
             | "pubspec.yaml"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "pytest.ini"
+            | "setup.cfg"
     ) || name.ends_with(".csproj")
         || name.ends_with(".fsproj")
         || name.ends_with(".sln")
@@ -149,6 +170,10 @@ fn relative(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 fn read_source(paths: &Paths, root: &Path, path: &Path, limit: usize) -> Result<Vec<u8>> {
+    paths.require_read(path)?;
+    if is_reparse(&fs::symlink_metadata(path)?) || !path_within(&path.canonicalize()?, root) {
+        bail!("project source escaped root or is a reparse point");
+    }
     #[cfg(windows)]
     let file = crate::storage::open_validated_file(path, |opened| {
         paths.require_read(opened)?;
@@ -166,6 +191,119 @@ fn read_source(paths: &Paths, root: &Path, path: &Path, limit: usize) -> Result<
     }
     Ok(bytes)
 }
+
+// Report fixed, reviewable command candidates. Never execute repository scripts
+// or interpolate script bodies, package names, or paths into a shell command.
+fn detect_commands(paths: &Paths, root: &Path, manifests: &[String]) -> (Vec<Value>, usize) {
+    let mut commands = BTreeMap::<(String, String, String), Value>::new();
+    let mut errors = 0;
+    let mut manifest_bytes = 0usize;
+    for source in manifests {
+        let path = Path::new(source);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let lower = name.to_ascii_lowercase();
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let cwd = if parent.as_os_str().is_empty() {
+            ".".to_string()
+        } else {
+            parent.to_string_lossy().replace('\\', "/")
+        };
+        let mut add = |kind: &str, command: &str, confidence: &str| {
+            let key = (cwd.clone(), kind.to_string(), command.to_string());
+            commands.entry(key).or_insert_with(|| {
+                json!({
+                    "cwd":cwd,"kind":kind,"command":command,"source":source,
+                    "confidence":confidence,"requires_review":true
+                })
+            });
+        };
+        match lower.as_str() {
+            "cargo.toml" => {
+                add("test", "cargo test", "manifest");
+                add("build", "cargo build", "manifest");
+                add("check", "cargo check", "manifest");
+                add("lint", "cargo clippy", "candidate");
+            }
+            "package.json" => {
+                let limit =
+                    (256 * 1024usize).min((2 * 1024 * 1024usize).saturating_sub(manifest_bytes));
+                if limit == 0 {
+                    errors += 1;
+                    continue;
+                }
+                let raw = match read_source(paths, root, &root.join(path), limit) {
+                    Ok(raw) => raw,
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                };
+                manifest_bytes += raw.len();
+                let value: Value = match serde_json::from_slice(
+                    raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&raw),
+                ) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        errors += 1;
+                        continue;
+                    }
+                };
+                let marker = |name: &str| {
+                    let relative = parent.join(name).to_string_lossy().replace('\\', "/");
+                    manifests.iter().any(|m| m.eq_ignore_ascii_case(&relative))
+                };
+                let manager = match value["packageManager"]
+                    .as_str()
+                    .and_then(|s| s.split_once('@').map(|(m, _)| m))
+                {
+                    Some(m @ ("npm" | "pnpm" | "yarn" | "bun")) => m,
+                    _ if marker("pnpm-lock.yaml") => "pnpm",
+                    _ if marker("yarn.lock") => "yarn",
+                    _ if marker("bun.lock") || marker("bun.lockb") => "bun",
+                    _ => "npm",
+                };
+                for (script, kind) in [
+                    ("test", "test"),
+                    ("build", "build"),
+                    ("lint", "lint"),
+                    ("typecheck", "check"),
+                    ("check", "check"),
+                ] {
+                    if value["scripts"][script].is_string() {
+                        add(kind, &format!("{manager} run {script}"), "declared_script");
+                    }
+                }
+            }
+            "go.mod" => {
+                add("test", "go test ./...", "manifest");
+                add("build", "go build ./...", "manifest");
+                add("lint", "go vet ./...", "manifest");
+            }
+            "pyproject.toml" | "pytest.ini" | "setup.cfg" => {
+                add("test", "python -m pytest -q", "candidate")
+            }
+            "pom.xml" => {
+                add("test", "mvn test", "manifest");
+                add("build", "mvn package -DskipTests", "manifest");
+            }
+            "build.gradle" | "build.gradle.kts" => {
+                add("test", "gradle test", "manifest");
+                add("build", "gradle build", "manifest");
+            }
+            _ if lower.ends_with(".sln")
+                || lower.ends_with(".slnx")
+                || lower.ends_with(".csproj")
+                || lower.ends_with(".fsproj") =>
+            {
+                add("test", "dotnet test --nologo", "candidate");
+                add("build", "dotnet build --nologo", "candidate");
+            }
+            _ => {}
+        }
+    }
+    (commands.into_values().collect(), errors)
+}
+
 pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Value> {
     let requested = paths.resolve(Some(value))?;
     paths.require_read(&requested)?;
@@ -176,8 +314,14 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
     paths.require_read(&root)?;
     let max_entries = options.max_entries.clamp(1, 50000);
     let max_depth = options.max_depth.clamp(1, 16);
-    let max_symbols = options.max_symbols.min(500);
+    let max_symbols = if matches!(options.view, View::Overview | View::Symbols) {
+        options.max_symbols.min(500)
+    } else {
+        0
+    };
     let max_chars = options.max_chars.clamp(1000, 50000);
+    let query = options.symbol_query.as_deref().unwrap_or("").to_lowercase();
+    let language_filter = options.symbol_language.as_deref().unwrap_or("");
     let mut pending = vec![(root.clone(), 0usize)];
     let mut visited = 0usize;
     let mut files = 0usize;
@@ -185,6 +329,7 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
     let mut bytes = 0u64;
     let mut languages = BTreeMap::<&str, u64>::new();
     let mut manifests = Vec::new();
+    let mut manifests_truncated = false;
     let mut samples = Vec::new();
     let mut symbols = Vec::new();
     let mut symbol_bytes = 0usize;
@@ -272,20 +417,27 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
             if let Some(lang) = lang {
                 *languages.entry(lang).or_default() += 1;
             }
-            if manifests.len() < MAX_SAMPLE && manifest(&path) {
-                manifests.push(relative(&root, &path));
+            if manifest(&path) {
+                if manifests.len() < MAX_SAMPLE {
+                    manifests.push(relative(&root, &path));
+                } else {
+                    manifests_truncated = true;
+                }
             }
             if samples.len() < MAX_SAMPLE && lang.is_some() {
                 samples.push(
                     json!({"path":relative(&root, &path),"language":lang,"bytes":metadata.len()}),
                 );
             }
+            if max_symbols == 0
+                || (!language_filter.is_empty()
+                    && !lang.is_some_and(|l| l.eq_ignore_ascii_case(language_filter)))
+            {
+                continue;
+            }
             let Some(regex) = lang.and_then(pattern) else {
                 continue;
             };
-            if max_symbols == 0 {
-                continue;
-            }
             if symbols.len() >= max_symbols
                 || metadata.len() > MAX_SYMBOL_FILE_BYTES
                 || metadata.len() as usize > MAX_SYMBOL_BYTES.saturating_sub(symbol_bytes)
@@ -316,9 +468,13 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
                     break;
                 }
                 if let Some(caps) = regex.captures(line) {
+                    let name = caps.get(2).context("declaration name")?.as_str();
+                    if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                        continue;
+                    }
                     symbols.push(json!({"path":relative(&root,&path),"line":index+1,
                         "kind":caps.get(1).context("declaration kind")?.as_str(),
-                        "name":caps.get(2).context("declaration name")?.as_str(),"language":lang}));
+                        "name":name,"language":lang}));
                 }
             }
         }
@@ -329,18 +485,69 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
         pending.extend(children);
     }
     manifests.sort();
+    let include_commands =
+        options.include_commands || matches!(options.view, View::Profile | View::Commands);
+    let (mut commands, command_read_errors) = if include_commands {
+        detect_commands(paths, &root, &manifests)
+    } else {
+        (Vec::new(), 0)
+    };
+    if let Some(kind) = options.command_kind.as_deref() {
+        commands.retain(|row| row["kind"].as_str() == Some(kind));
+    }
     let mut value = json!({"root":root,"analysis_kind":"bounded_filesystem_and_lexical_declarations",
         "visited_entries":visited,"files":files,"directories":directories,"bytes":bytes,"languages":languages,
         "manifests":manifests,"file_samples":samples,"symbols":symbols,
         "symbol_files_read":symbol_files,"symbol_bytes_read":symbol_bytes,"symbol_read_errors":symbol_errors,
         "scan_truncated":scan_limited,"symbols_truncated":symbol_limited,"output_truncated":false,
         "skipped_generated":skipped_generated,"skipped_reparse":skipped_reparse,
-        "skipped_denied":skipped_denied,"scan_errors":errors});
+        "skipped_denied":skipped_denied,"scan_errors":errors,"manifests_truncated":manifests_truncated});
+    if include_commands {
+        value["commands"] = json!(commands);
+        value["command_read_errors"] = json!(command_read_errors);
+        value["commands_executed"] = json!(false);
+        value["commands_are_candidates"] = json!(true);
+    }
+    if options.view != View::Overview {
+        value["view"] = json!(match options.view {
+            View::Map => "map",
+            View::Symbols => "symbols",
+            View::Profile => "profile",
+            View::Commands => "commands",
+            View::Overview => unreachable!(),
+        });
+        let object = value.as_object_mut().unwrap();
+        if options.view != View::Map {
+            object.remove("file_samples");
+        }
+        if options.view != View::Symbols {
+            object.remove("symbols");
+        }
+        if options.view == View::Symbols {
+            object.remove("manifests");
+        }
+        if options.view == View::Commands {
+            for key in [
+                "manifests",
+                "languages",
+                "files",
+                "directories",
+                "bytes",
+                "symbol_files_read",
+                "symbol_bytes_read",
+                "symbol_read_errors",
+                "symbols_truncated",
+            ] {
+                object.remove(key);
+            }
+        }
+    }
+    value["truncated"] = json!(scan_limited || symbol_limited || manifests_truncated);
     let mut output_chars = value.to_string().chars().count();
     while output_chars > max_chars {
         let mut removed = false;
-        for key in ["symbols", "file_samples", "manifests"] {
-            if let Some(array) = value[key].as_array_mut()
+        for key in ["symbols", "file_samples", "manifests", "commands"] {
+            if let Some(array) = value.get_mut(key).and_then(Value::as_array_mut)
                 && !array.is_empty()
             {
                 if let Some(item) = array.pop() {
@@ -356,6 +563,7 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
             anyhow::bail!("project analysis summary exceeds max_chars");
         }
         value["output_truncated"] = json!(true);
+        value["truncated"] = json!(true);
     }
     Ok(value)
 }
@@ -381,6 +589,16 @@ mod tests {
         )?;
         fs::write(root.join("target/generated.rs"), "fn generated() {}")?;
         fs::write(root.join("private/secret.py"), "def forbidden(): pass")?;
+        fs::create_dir_all(root.join("web"))?;
+        fs::write(
+            root.join("web/package.json"),
+            r#"{"scripts":{"test":"DO_NOT_EXECUTE","build":"build","custom":"secret"}}"#,
+        )?;
+        fs::write(root.join("web/pnpm-lock.yaml"), "lockfileVersion: '9.0'")?;
+        fs::write(
+            root.join("private/package.json"),
+            r#"{"scripts":{"lint":"forbidden"}}"#,
+        )?;
         let paths = Paths::new_with_rules(
             root.clone(),
             &root,
@@ -397,6 +615,11 @@ mod tests {
             max_symbols: 100,
             max_chars: 10000,
             include_generated: false,
+            symbol_query: None,
+            symbol_language: None,
+            include_commands: false,
+            command_kind: None,
+            view: View::Overview,
         };
         let result = inspect(&paths, root.to_str().unwrap(), opts())?;
         assert_eq!(result["languages"]["Rust"], 1);
@@ -430,6 +653,49 @@ mod tests {
         )?;
         assert_eq!(limited["symbols"].as_array().unwrap().len(), 1);
         assert_eq!(limited["symbols_truncated"], true);
+        let filtered = inspect(
+            &paths,
+            root.to_str().unwrap(),
+            Options {
+                symbol_query: Some("RUN".into()),
+                symbol_language: Some("Rust".into()),
+                view: View::Symbols,
+                ..opts()
+            },
+        )?;
+        assert_eq!(filtered["symbols"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["symbols"][0]["name"], "run");
+        let commands = inspect(
+            &paths,
+            root.to_str().unwrap(),
+            Options {
+                view: View::Commands,
+                command_kind: Some("test".into()),
+                ..opts()
+            },
+        )?;
+        assert_eq!(commands["commands_executed"], false);
+        assert_eq!(commands["commands"].as_array().unwrap().len(), 2);
+        assert!(
+            commands["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["command"] == "pnpm run test" && v["cwd"] == "web")
+        );
+        assert!(!commands.to_string().contains("DO_NOT_EXECUTE"));
+        let map = inspect(
+            &paths,
+            root.to_str().unwrap(),
+            Options {
+                view: View::Map,
+                max_chars: 1000,
+                ..opts()
+            },
+        )?;
+        assert!(map.to_string().chars().count() <= 1000);
+        assert!(map.get("symbols").is_none());
+        assert_eq!(map["symbol_files_read"], 0);
         fs::remove_dir_all(root)?;
         Ok(())
     }

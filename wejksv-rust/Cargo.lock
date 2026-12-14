@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "wejksv"
-version = "0.9.36"
+version = "0.9.37"
 dependencies = [
  "anyhow",
  "axum",

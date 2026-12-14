@@ -21,3 +21,8 @@ Source snapshots were retrieved on 2026-12-14 into the ignored local research di
 - Candidate future work: persistent task status (not persistent private SSE body), mixed batched process status, combined workflow inspection with richer evidence and continuation, parallel local search indexes only if measured; evaluate SDK interoperability without introducing a second runtime.
 
 License provenance: the original license files are kept alongside each checked-out source snapshot. If any future change directly incorporates upstream code, verify the specific file's license and include the applicable attribution, license and NOTICE before distribution.
+
+## WebJK 0.9.37
+
+- Compared the independently documented specialist catalogs of [Desktop Commander](https://github.com/wonderwhy-er/DesktopCommanderMCP), [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) and [Local Coding Agent](https://github.com/LongNgn204/local-coding-agent). WebJK retains the original Compact 16 and Full 27 tool names; Full adds eight native read-only specialists, and Compact uses their same operation names as mixed inspection kinds. No upstream source, packages or runtimes are incorporated.
+- The project overview and lexical symbol scan are shared with command-candidate discovery; package script bodies are never executed by detection. Structured Git status uses scoped porcelain output and a status-list digest, with bounded literal-path diffs. Neither the Git operations nor the general command runner is an OS sandbox.

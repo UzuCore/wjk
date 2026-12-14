@@ -830,6 +830,14 @@ fn tool_title(name: &str) -> &'static str {
         "search_files" => "Search files",
         "search_files_batch" => "Search files batch",
         "show_changes" => "Show changes",
+        "repo_map" => "Repository map",
+        "repo_symbols" => "Find project declarations",
+        "project_profile" => "Project profile",
+        "detect_test_commands" => "Detect verification commands",
+        "git_status" => "Structured Git status",
+        "git_diff" => "Scoped Git diff",
+        "file_info" => "File metadata and SHA256",
+        "workspace_doctor" => "Workspace diagnostics",
         "translation_batch" => "Translate line batch",
         "translation_review_batch" => "Review translation batch",
         "path_operation" => "Manage path",
@@ -1128,6 +1136,85 @@ fn tool_output_schema(name: &str) -> Value {
                 "truncated",
             ],
         ),
+        "repo_map" | "repo_symbols" | "project_profile" | "detect_test_commands" => output_obj(
+            json!({"root":{"type":"string"},"view":{"type":"string"},
+                "analysis_kind":{"type":"string"},"visited_entries":{"type":"integer"},
+                "manifests":{"type":"array","items":{"type":"string"}},
+                "languages":{"type":"object"},"file_samples":{"type":"array","items":{"type":"object"}},
+                "symbols":{"type":"array","items":{"type":"object"}},
+                "commands":{"type":"array","items":{"type":"object"}},
+                "truncated":{"type":"boolean"},"scan_truncated":{"type":"boolean"}}),
+            &[
+                "root",
+                "view",
+                "analysis_kind",
+                "visited_entries",
+                "truncated",
+                "scan_truncated",
+            ],
+        ),
+        "git_status" => output_obj(
+            json!({"repo_root":{"type":"string"},"scope":{"type":"string"},"status_sha256":{"type":"string"},
+                "total":{"type":"integer"},"cursor":{"type":"integer"},"next_cursor":output_nullable("integer"),
+                "entries":{"type":"array","items":{"type":"object"}},"staged":{"type":"integer"},
+                "unstaged":{"type":"integer"},"untracked":{"type":"integer"},"conflicted":{"type":"integer"},
+                "truncated":{"type":"boolean"}}),
+            &[
+                "repo_root",
+                "scope",
+                "status_sha256",
+                "total",
+                "cursor",
+                "next_cursor",
+                "entries",
+                "truncated",
+            ],
+        ),
+        "git_diff" => output_obj(
+            json!({"repo_root":{"type":"string"},"scope":{"type":"string"},"diff_mode":{"type":"string"},
+                "staged_diff":{"type":"string"},"unstaged_diff":{"type":"string"},"truncated":{"type":"boolean"},
+                "staged_truncated":{"type":"boolean"},"unstaged_truncated":{"type":"boolean"}}),
+            &[
+                "repo_root",
+                "scope",
+                "diff_mode",
+                "staged_diff",
+                "unstaged_diff",
+                "truncated",
+            ],
+        ),
+        "file_info" => output_obj(
+            json!({"path":{"type":"string"},"type":{"type":"string"},"size":output_nullable("integer"),
+                "modified_at":output_nullable("integer"),"created_at":output_nullable("integer"),
+                "readonly":{"type":"boolean"},"reparse":{"type":"boolean"},
+                "sha256":output_nullable("string"),"hash_bytes":{"type":"integer"}}),
+            &[
+                "path",
+                "type",
+                "size",
+                "modified_at",
+                "created_at",
+                "readonly",
+                "reparse",
+                "sha256",
+                "hash_bytes",
+            ],
+        ),
+        "workspace_doctor" => output_obj(
+            json!({"root":{"type":"string"},"read_allowed":{"type":"boolean"},"write_policy_allowed":{"type":"boolean"},
+                "instruction_digest":{"type":"string"},"instructions_found":{"type":"boolean"},
+                "git_on_path":{"type":"boolean"},"conpty_available":{"type":"boolean"},
+                "checks_are_read_only":{"type":"boolean"}}),
+            &[
+                "root",
+                "read_allowed",
+                "write_policy_allowed",
+                "instruction_digest",
+                "git_on_path",
+                "conpty_available",
+                "checks_are_read_only",
+            ],
+        ),
         "translation_batch" | "translation_review_batch" => workflow_output(),
         "write_text_file" => output_obj(
             json!({"path":{"type":"string"},"bytes_written":{"type":"integer"},"undo_id":output_nullable("string"),"undo_available":{"type":"boolean"}}),
@@ -1206,7 +1293,89 @@ fn nullable(ty: &str, default: Value) -> Value {
 }
 
 pub fn tool_count(mode: &str) -> usize {
-    if mode == "compact" { 16 } else { 27 }
+    if mode == "compact" { 16 } else { 35 }
+}
+
+const SPECIALIST_NAMES: [&str; 8] = [
+    "repo_map",
+    "repo_symbols",
+    "project_profile",
+    "detect_test_commands",
+    "git_status",
+    "git_diff",
+    "file_info",
+    "workspace_doctor",
+];
+
+fn specialist_properties(name: &str) -> Value {
+    let mut props = json!({"path":{"type":"string","minLength":1}});
+    match name {
+        "repo_map" | "repo_symbols" | "project_profile" | "detect_test_commands" => {
+            props["analysis_max_entries"] = json!({"type":"integer","minimum":1,"maximum":50000});
+            props["analysis_max_depth"] = json!({"type":"integer","minimum":1,"maximum":16});
+            props["analysis_include_generated"] = json!({"type":"boolean","default":false});
+            props["max_chars"] =
+                json!({"type":"integer","minimum":1000,"maximum":50000,"default":10000});
+            if name == "repo_symbols" {
+                props["analysis_max_symbols"] = json!({"type":"integer","minimum":1,"maximum":500});
+                props["analysis_symbol_query"] = json!({"type":"string","maxLength":128});
+                props["analysis_symbol_language"] = json!({"type":"string","maxLength":32});
+            }
+            if matches!(name, "project_profile" | "detect_test_commands") {
+                props["analysis_command_kind"] =
+                    json!({"type":"string","enum":["test","build","check","lint"]});
+            }
+        }
+        "git_status" => {
+            props["status_cursor"] = json!({"type":"integer","minimum":0,"default":0});
+            props["status_max_entries"] =
+                json!({"type":"integer","minimum":1,"maximum":1000,"default":100});
+            props["expected_status_sha256"] = json!({"type":"string","maxLength":64});
+            props["max_chars"] =
+                json!({"type":"integer","minimum":1000,"maximum":50000,"default":10000});
+        }
+        "git_diff" => {
+            props["diff_mode"] =
+                json!({"type":"string","enum":["staged","unstaged","both"],"default":"both"});
+            props["max_chars"] =
+                json!({"type":"integer","minimum":1000,"maximum":200000,"default":20000});
+        }
+        "file_info" => {
+            props["hash_sha256"] = json!({"type":"boolean","default":false,"description":"Stream SHA256 of a regular file up to 128 MiB; no content returned."});
+        }
+        _ => {}
+    }
+    props
+}
+
+fn specialist_description(name: &str) -> &'static str {
+    match name {
+        "repo_map" => {
+            "Bounded repository overview: language counts, manifest paths and file samples without reading source declarations. Skips generated folders and reparse points."
+        }
+        "repo_symbols" => {
+            "Find lexical declarations by optional case-insensitive name substring and language, with file/line. Bounded read; not a semantic AST or LSP."
+        }
+        "project_profile" => {
+            "Summarize project manifests, languages and fixed test/build/check/lint command candidates including nested projects. Does not execute commands."
+        }
+        "detect_test_commands" => {
+            "Return reviewable test/build/check/lint command candidates and relative working directories, optionally filtered by kind. Does not execute scripts."
+        }
+        "git_status" => {
+            "Return structured staged/unstaged/untracked/conflicted Git entries with rename sources and counts, limited to a literal path. For subsequent pages pass status_cursor and expected_status_sha256."
+        }
+        "git_diff" => {
+            "Read bounded staged, unstaged or both diffs for a literal repository path. Does not include untracked file contents; no external diff/textconv."
+        }
+        "file_info" => {
+            "Inspect file or directory metadata, with optional streaming SHA256 of a regular file up to 128 MiB. No file content returned."
+        }
+        "workspace_doctor" => {
+            "Check workspace path policy, applicable instruction digest, Git availability and ConPTY support without writing files or executing verification commands."
+        }
+        _ => unreachable!(),
+    }
 }
 
 pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) -> Vec<Value> {
@@ -1242,7 +1411,11 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
             "analysis_max_depth":{"type":"integer","minimum":1,"maximum":16},
             "analysis_max_symbols":{"type":"integer","minimum":0,"maximum":500},
             "analysis_max_chars":{"type":"integer","minimum":1000,"maximum":50000},
-            "analysis_include_generated":{"type":"boolean","default":false}
+            "analysis_include_generated":{"type":"boolean","default":false},
+            "analysis_symbol_query":{"type":"string","maxLength":128},
+            "analysis_symbol_language":{"type":"string","maxLength":32},
+            "analysis_include_commands":{"type":"boolean","default":false},
+            "analysis_command_kind":{"type":"string","enum":["test","build","check","lint"]}
         }), &["path"]),
         ro.clone(),
     ));
@@ -1256,10 +1429,24 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     add_read_options(&mut read_properties);
     all.push(descriptor("read_text_file","Read bounded text; default UTF-8 behavior is unchanged. Optional strict encoding, tail_lines and file hash for safe pagination. Continue with next_start_line and next_start_char.",obj(read_properties,&["path"]),ro.clone()));
     let mut mixed_properties = json!({"kind":{"type":"string","enum":["read","search","list","changes","instructions","project"],"default":"read"},"path":{"type":"string","minLength":1},"start_line":{"type":"integer","default":1,"minimum":1},"max_lines":{"type":"integer","default":500,"minimum":1,"maximum":10000},"max_chars":{"type":"integer","default":10000,"minimum":1000,"maximum":50000},"start_char":{"type":"integer","default":0,"minimum":0},"query":{"type":"string"},"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":100},"max_entries":{"type":"integer","default":50,"minimum":1,"maximum":1000},"cursor":nullable("string",Value::Null),"details":{"type":"boolean","default":false},"known_digest":nullable("string",Value::Null),"analysis_max_entries":{"type":"integer","minimum":1,"maximum":50000},"analysis_max_depth":{"type":"integer","minimum":1,"maximum":16},"analysis_max_symbols":{"type":"integer","minimum":0,"maximum":500},"analysis_include_generated":{"type":"boolean","default":false}});
+    for name in SPECIALIST_NAMES {
+        mixed_properties["kind"]["enum"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(name));
+        for (key, value) in specialist_properties(name).as_object().unwrap() {
+            mixed_properties
+                .as_object_mut()
+                .unwrap()
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+    mixed_properties["analysis_include_commands"] = json!({"type":"boolean","default":false});
     add_read_options(&mut mixed_properties);
     add_search_options(&mut mixed_properties);
     add_directory_options(&mut mixed_properties);
-    all.push(descriptor("read_text_files",&format!("Batch up to {} independent read-only operations in one call. Default kind=read; optional kind=search, list, changes, instructions, or project. Prefer a mixed batch over separate tool calls. One shared output budget; results remain in request order.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(mixed_properties,&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
+    all.push(descriptor("read_text_files",&format!("Batch up to {} independent read-only operations. Default kind=read; supports search/list/changes/instructions/project, repo_map/repo_symbols/project_profile/detect_test_commands, git_status/git_diff/file_info/workspace_doctor. Shared output budget; results remain in request order. Prefer one mixed batch for independent work.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(mixed_properties,&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
     all.push(descriptor(
         "workflow_inspect",
         "First pulse: snapshot declared target hashes and applicable instructions, gather bounded evidence, and choose language-aware verification commands. No project files are changed.",
@@ -1355,6 +1542,16 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
         ),
         write.clone(),
     ));
+    if full {
+        for name in SPECIALIST_NAMES {
+            all.push(descriptor(
+                name,
+                specialist_description(name),
+                obj(specialist_properties(name), &["path"]),
+                ro.clone(),
+            ));
+        }
+    }
     if !full {
         all.push(descriptor("path_operation","Create, copy, move or delete a path. For copy/move, transfer_action=start requires request_id; status/cancel/list inspect managed transfers. Optional security_mode=access preserves owner/group/DACL; audit also requests SACL without elevation.",obj(json!({"operation":{"type":"string","enum":["mkdir","copy","move","delete"]},"path":{"type":"string"},"destination":nullable("string",Value::Null),"overwrite":{"type":"boolean","default":false},"recursive":{"type":"boolean","default":false},"parents":{"type":"boolean","default":true},"confirm_path":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list","recovery_status","recover","acknowledge"]},"transfer_id":{"type":"string"},"recovery_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),destructive));
         all.push(descriptor("exec_command","Run PowerShell using command, or launch a .exe directly with program and literal arguments. For long work use background or background_after_seconds. Managed jobs support enable_stdin and max_runtime_seconds.",command_input(true,true),execute));
@@ -1731,6 +1928,20 @@ async fn persist_wave_diagnostics(
 }
 
 fn project_options(a: &Value, max_chars: usize) -> Result<crate::tools::project_analysis::Options> {
+    let bounded_string = |key, limit| -> Result<Option<String>> {
+        let value = checked_str(a, key)?;
+        if value.is_some_and(|v| v.chars().count() > limit) {
+            bail!("{key} exceeds maximum length");
+        }
+        Ok(value.map(str::to_string))
+    };
+    let command_kind = bounded_string("analysis_command_kind", 16)?;
+    if command_kind
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "test" | "build" | "check" | "lint"))
+    {
+        bail!("analysis_command_kind must be test, build, check or lint");
+    }
     Ok(crate::tools::project_analysis::Options {
         max_entries: checked_usize(a, "analysis_max_entries")?
             .unwrap_or(10000)
@@ -1743,7 +1954,60 @@ fn project_options(a: &Value, max_chars: usize) -> Result<crate::tools::project_
             .min(500),
         max_chars: max_chars.clamp(1000, 50000),
         include_generated: checked_bool(a, "analysis_include_generated")?,
+        symbol_query: bounded_string("analysis_symbol_query", 128)?,
+        symbol_language: bounded_string("analysis_symbol_language", 32)?,
+        include_commands: checked_bool(a, "analysis_include_commands")?,
+        command_kind,
+        view: crate::tools::project_analysis::View::Overview,
     })
+}
+
+fn specialist_sync(p: &crate::tools::Paths, name: &str, a: &Value, cap: usize) -> Result<Value> {
+    use crate::tools::{professional, project_analysis::View};
+    let path = s(a, "path")?;
+    match name {
+        "file_info" => professional::file_info(p, path, checked_bool(a, "hash_sha256")?),
+        "workspace_doctor" => professional::workspace_doctor(p, path),
+        "repo_map" | "repo_symbols" | "project_profile" | "detect_test_commands" => {
+            let mut options = project_options(a, cap)?;
+            options.view = match name {
+                "repo_map" => View::Map,
+                "repo_symbols" => View::Symbols,
+                "project_profile" => View::Profile,
+                _ => View::Commands,
+            };
+            p.inspect_project(path, options)
+        }
+        _ => bail!("unknown specialist tool"),
+    }
+}
+
+async fn specialist_git(
+    p: &crate::tools::Paths,
+    name: &str,
+    a: &Value,
+    cap: usize,
+) -> Result<Value> {
+    use crate::tools::professional;
+    let path = s(a, "path")?;
+    match name {
+        "git_status" => {
+            professional::git_status(
+                p,
+                path,
+                checked_usize(a, "status_cursor")?.unwrap_or(0),
+                checked_usize(a, "status_max_entries")?.unwrap_or(100),
+                cap,
+                checked_str(a, "expected_status_sha256")?,
+            )
+            .await
+        }
+        "git_diff" => {
+            professional::git_diff(p, path, checked_str(a, "diff_mode")?.unwrap_or("both"), cap)
+                .await
+        }
+        _ => bail!("unknown Git specialist tool"),
+    }
 }
 
 // The mixed batch is intentionally read-only and uses the same path policy
@@ -1776,7 +2040,17 @@ async fn inspect_one(
                 .await
         }
         "changes" => state.paths.git_changes(Some(path), cap).await,
-        "read" | "list" | "instructions" | "project" => {
+        "git_status" | "git_diff" => specialist_git(&state.paths, kind, &item, cap).await,
+        "read"
+        | "list"
+        | "instructions"
+        | "project"
+        | "repo_map"
+        | "repo_symbols"
+        | "project_profile"
+        | "detect_test_commands"
+        | "file_info"
+        | "workspace_doctor" => {
             let permit = SYNC_TOOL_SLOTS
                 .acquire()
                 .await
@@ -1809,6 +2083,12 @@ async fn inspect_one(
                     "project" => state
                         .paths
                         .inspect_project(path, project_options(&item, cap)?),
+                    name @ ("repo_map"
+                    | "repo_symbols"
+                    | "project_profile"
+                    | "detect_test_commands"
+                    | "file_info"
+                    | "workspace_doctor") => specialist_sync(&state.paths, name, &item, cap),
                     _ => unreachable!(),
                 }
             })
@@ -1817,7 +2097,7 @@ async fn inspect_one(
         }
         _ => Err(crate::tool_error::user(
             crate::tool_error::ToolErrorKind::InvalidInput,
-            "unknown inspection kind; supported: read, search, list, changes, instructions, project",
+            "unknown inspection kind; use an advertised read_text_files kind",
         )),
     }
 }
@@ -1864,6 +2144,8 @@ async fn mixed_inspect_batch(
                 "list" => "list",
                 "changes" => "changes",
                 "instructions" => "instructions",
+                "project" => "project",
+                name if SPECIALIST_NAMES.contains(&name) => name,
                 _ => "invalid",
             };
             let mut row = match result {
@@ -2385,6 +2667,19 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
             p.git_changes(opt(a, "path"), u(a, "max_output_chars", 100000) as usize)
                 .await
         }
+        "git_status" | "git_diff" => {
+            specialist_git(
+                p,
+                name,
+                a,
+                checked_usize(a, "max_chars")?.unwrap_or(if name == "git_status" {
+                    10000
+                } else {
+                    20000
+                }),
+            )
+            .await
+        }
         "exec_command" | "run_command" => {
             let cwd = p.resolve(opt(a, "cwd"))?;
             p.require_read(&cwd)?;
@@ -2590,6 +2885,14 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
     let p = &state.paths;
     match name {
         "list_roots" => Ok(json!({"roots":p.roots()})),
+        "repo_map"
+        | "repo_symbols"
+        | "project_profile"
+        | "detect_test_commands"
+        | "file_info"
+        | "workspace_doctor" => {
+            specialist_sync(p, name, a, checked_usize(a, "max_chars")?.unwrap_or(10000))
+        }
         "open_workspace" => {
             let entries = match a.get("first_page_entries") {
                 None | Some(Value::Null) => None,
@@ -2939,7 +3242,7 @@ mod tests {
 
     #[test]
     fn translation_tools_are_distinct_and_available_in_both_modes() {
-        for (mode, count) in [("compact", 16), ("full", 27)] {
+        for (mode, count) in [("compact", 16), ("full", 35)] {
             let tools = tool_descriptors(mode, WorkProfile::Balanced);
             assert_eq!(tools.len(), count);
             assert_eq!(tools.len(), tool_count(mode));

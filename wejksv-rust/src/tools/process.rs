@@ -93,8 +93,32 @@ pub(super) async fn command_limited(
     timeout: u64,
 ) -> Result<LimitedOutput> {
     let mut command = Command::new(program);
+    if program == "git" {
+        // These internal Git reads must not inherit another worktree/index
+        // selection or run a configured fsmonitor executable.
+        command.args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+        ]);
+        for (key, _) in env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                command.env_remove(key);
+            }
+        }
+        command
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+    }
     command
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
