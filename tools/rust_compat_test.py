@@ -517,6 +517,46 @@ async def exercise_compact(server: Server, expected_version: str) -> None:
                 assert not preview_target.exists()
                 print("Extended file options PASS: encoding, tail/hash, filtered listing, search, dry-run")
 
+                snap = await session.call_tool("list_directory", {
+                    "path": str(listing), "snapshot": True, "max_entries": 2,
+                })
+                assert not snap.is_error, snap
+                snapshot = snap.structured_content
+                extra = listing / "item-000-extra.txt"
+                extra.write_text("temporary", encoding="utf-8")
+                try:
+                    next_page = await session.call_tool("list_directory", {
+                        "snapshot_id": snapshot["snapshot_id"], "cursor": snapshot["next_cursor"],
+                        "max_entries": 2,
+                    })
+                    assert not next_page.is_error, next_page
+                    assert next_page.structured_content["entries"] == ["item-002.txt", "item-003.txt"]
+                    assert next_page.structured_content["total"] == 105
+                    assert next_page.structured_content["listing_sha256"] == snapshot["listing_sha256"]
+                finally:
+                    extra.unlink()
+                structured = await session.call_tool("search_files", {
+                    "path": str(source), "query": "alpha", "structured": True,
+                })
+                assert not structured.is_error, structured
+                match = structured.structured_content["structured_matches"][0]
+                assert match["line_number"] == 1 and match["spans"][0]["column_byte"] == 1, match
+                strict_target = project / "duplicate-patch-test.txt"
+                strict_target.write_bytes(b"same\nsame\n")
+                try:
+                    duplicate_patch = "\n".join([
+                        "*** Begin Patch", f"*** Update File: {strict_target}", "@@",
+                        "-same", "+changed", "*** End Patch",
+                    ])
+                    rejected = await session.call_tool("apply_patch", {
+                        "patch": duplicate_patch, "strict_context": True, "instructions_digest": digest,
+                    })
+                    assert rejected.is_error, rejected
+                    assert strict_target.read_bytes() == b"same\nsame\n"
+                finally:
+                    strict_target.unlink()
+                print("Snapshot, structured rg and strict patch PASS", flush=True)
+
                 for cursor in ("invalid", "-1", "999"):
                     rejected = await session.call_tool(
                         "list_directory", {"path": str(listing), "cursor": cursor}
@@ -935,6 +975,38 @@ async def exercise_compact(server: Server, expected_version: str) -> None:
                 })).is_error
                 print("Background promotion PASS: same PID, cursor output, bounded wait and invalid argument",flush=True)
 
+                input_job = await session.call_tool("exec_command", {
+                    "command": "[Console]::InputEncoding=[Text.Encoding]::UTF8; [Console]::OutputEncoding=[Text.Encoding]::UTF8; [Console]::Write([Console]::In.ReadToEnd())",
+                    "cwd": str(project), "instructions_digest": digest,
+                    "background": True, "enable_stdin": True,
+                })
+                assert not input_job.is_error, input_job
+                input_id = input_job.structured_content["process_id"]
+                assert input_job.structured_content["stdin_open"] is True
+                sent = await session.call_tool("process_control", {
+                    "action": "input", "process_id": input_id,
+                    "input": "compact 한글🙂", "close_stdin": True,
+                })
+                assert not sent.is_error, sent
+                assert sent.structured_content["stdin_write_complete"] is True
+                assert sent.structured_content["stdin_bytes_written"] == len("compact 한글🙂".encode("utf-8"))
+                deadline = anyio.current_time() + 10
+                while True:
+                    batch_status = await session.call_tool("process_control", {
+                        "action": "status_batch", "requests": [
+                            {"process_id": input_id}, {"process_id": "unknown-job"},
+                        ],
+                    })
+                    assert not batch_status.is_error, batch_status
+                    rows = batch_status.structured_content["results"]
+                    assert "error" in rows[1], rows
+                    if rows[0]["status"] != "running":
+                        assert rows[0]["status"] == "completed" and "compact 한글🙂" in rows[0]["output"], rows
+                        break
+                    assert anyio.current_time() < deadline
+                    await anyio.sleep(0.1)
+                print("Managed stdin and batch process status PASS", flush=True)
+
                 non_git = server.root / "not-a-git-repository"
                 non_git.mkdir()
                 rejected_changes = await session.call_tool(
@@ -999,6 +1071,29 @@ async def exercise_full(server: Server) -> None:
                 row = status.structured_content
                 output += row["output"]
             assert row["status"] == "completed" and "full-finish" in output, row
+            input_job = await session.call_tool("start_process", {
+                "command": "[Console]::Write([Console]::In.ReadToEnd())",
+                "cwd": str(server.root), "enable_stdin": True,
+            })
+            assert not input_job.is_error, input_job
+            input_id = input_job.structured_content["process_id"]
+            sent = await session.call_tool("process_status", {
+                "action": "input", "process_id": input_id, "input": "full-input", "close_stdin": True,
+            })
+            assert not sent.is_error, sent
+            assert sent.structured_content["stdin_write_complete"] is True
+            deadline = anyio.current_time() + 10
+            while True:
+                batch = await session.call_tool("process_status", {
+                    "action": "status_batch", "requests": [{"process_id": input_id}],
+                })
+                assert not batch.is_error, batch
+                status = batch.structured_content["results"][0]
+                if status["status"] != "running":
+                    assert status["status"] == "completed" and "full-input" in status["output"], status
+                    break
+                assert anyio.current_time() < deadline
+                await anyio.sleep(0.1)
 
 
 async def exercise_oauth(server: Server) -> None:

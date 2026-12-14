@@ -680,7 +680,11 @@ fn process_output(include_output: bool) -> Value {
         "status":{"type":"string","enum":["running","completed","failed","stopped"]},
         "return_code":output_nullable("integer"),
         "started_at":{"type":"integer"},
-        "ended_at":output_nullable("integer")
+        "ended_at":output_nullable("integer"),
+        "stdin_open":{"type":"boolean"},
+        "stdin_bytes_written":{"type":"integer"},
+        "stdin_write_complete":{"type":"boolean"},
+        "stdin_error":{"type":"string"}
     });
     let mut required = vec![
         "process_id",
@@ -878,6 +882,7 @@ fn tool_output_schema(name: &str) -> Value {
             "engine":{"type":"string","const":"rg"},
             "count":{"type":"integer"},
             "matches":{"type":"array","items":{"type":"string"}},
+            "structured_matches":{"type":"array","items":{"type":"object"}},
             "returned_chars":{"type":"integer"},
             "truncated":{"type":"boolean"},
             "skipped_windows_reserved":{"type":"boolean"},
@@ -973,6 +978,9 @@ fn tool_output_schema(name: &str) -> Value {
                 "entries":{"type":"array","items":{"oneOf":[{"type":"string"},directory_entry]}},
                 "entry_format":{"type":"string","enum":["names","full"]},
                 "listing_sha256":{"type":"string"},
+                "snapshot_id":{"type":"string"},
+                "snapshot_expires_in_seconds":{"type":"integer"},
+                "snapshot_metadata_live":{"type":"boolean"},
                 "returned":{"type":"integer"},
                 "total":{"type":"integer"},
                 "truncated":{"type":"boolean"},
@@ -1131,7 +1139,9 @@ fn tool_output_schema(name: &str) -> Value {
             json!({"type":"object","oneOf":[command_output(),process_output(false)]})
         }
         "start_process" | "stop_process" => process_output(false),
-        "process_status" => process_output(true),
+        "process_status" => {
+            json!({"type":"object","anyOf":[process_output(true),batch_process_output()]})
+        }
         "list_processes" => output_obj(
             json!({"processes":{"type":"array","items":process_output(true)}}),
             &["processes"],
@@ -1141,11 +1151,19 @@ fn tool_output_schema(name: &str) -> Value {
             "anyOf":[
                 output_obj(json!({"processes":{"type":"array","items":process_output(true)}}), &["processes"]),
                 process_output(true),
-                process_output(false)
+                process_output(false),
+                batch_process_output()
             ]
         }),
         _ => output_obj(json!({}), &[]),
     }
+}
+
+fn batch_process_output() -> Value {
+    output_obj(
+        json!({"results":{"type":"array","items":{"type":"object"}},"returned_chars":{"type":"integer"}}),
+        &["results", "returned_chars"],
+    )
 }
 
 fn descriptor(name: &str, description: &str, input: Value, annotations: Value) -> Value {
@@ -1235,9 +1253,9 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     ));
     all.push(descriptor(
         "apply_patch",
-        "Apply one validated multi-file patch for add, update, delete, and move operations. Set dry_run=true to validate and return planned changes and hashes without writing any files.",
+        "Apply one validated multi-file patch for add, update, delete, and move operations. dry_run validates without writes; strict_context rejects multiple matching hunk locations.",
         obj(
-            json!({"patch":{"type":"string"},"dry_run":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),
+            json!({"patch":{"type":"string"},"dry_run":{"type":"boolean","default":false},"strict_context":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),
             &["patch"],
         ),
         destructive.clone(),
@@ -1298,8 +1316,11 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     ));
     if !full {
         all.push(descriptor("path_operation","Create a directory, copy, move, or delete a local path.",obj(json!({"operation":{"type":"string","enum":["mkdir","copy","move","delete"]},"path":{"type":"string"},"destination":nullable("string",Value::Null),"overwrite":{"type":"boolean","default":false},"recursive":{"type":"boolean","default":false},"parents":{"type":"boolean","default":true},"confirm_path":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["operation","path"]),destructive));
-        all.push(descriptor("exec_command","Run PowerShell. For long work use background=true or background_after_seconds (1-20) to return a managed process ID without restarting the command.",obj(json!({"background_after_seconds":nullable("integer",Value::Null),"command":{"type":"string"},"cwd":nullable("string",Value::Null),"background":{"type":"boolean","default":false},"timeout_seconds":{"type":"integer","default":120},"max_output_chars":{"type":"integer","default":100000},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute));
-        all.push(descriptor("process_control","List, inspect, or stop background jobs created by exec_command. For status, pass the previous next_output_cursor to receive only new output; wait_seconds waits for new output or completion (up to 20s).",obj(json!({"action":{"type":"string","enum":["list","status","stop"]},"process_id":nullable("string",Value::Null),"tail_chars":{"type":"integer","default":20000},"output_cursor":nullable("integer",Value::Null),"wait_seconds":{"type":"integer","minimum":0,"maximum":20,"default":0}}),&["action"]),annotation(false,true,false)));
+        all.push(descriptor("exec_command","Run PowerShell. For long work use background=true or background_after_seconds (1-20). For a managed background process, enable_stdin=true opens a UTF-8 input pipe; not a terminal or interactive GUI.",obj(json!({"background_after_seconds":nullable("integer",Value::Null),"command":{"type":"string"},"cwd":nullable("string",Value::Null),"background":{"type":"boolean","default":false},"enable_stdin":{"type":"boolean","default":false},"timeout_seconds":{"type":"integer","default":120},"max_output_chars":{"type":"integer","default":100000},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute));
+        let mut control = process_status_properties();
+        control["action"] =
+            json!({"type":"string","enum":["list","status","stop","input","status_batch"]});
+        all.push(descriptor("process_control","Manage background jobs. status uses next_output_cursor; status_batch reads multiple jobs. input writes exact UTF-8 bytes to an enabled stdin pipe; close_stdin closes it. Do not retry uncertain writes.",obj(control,&["action"]),annotation(false,true,false)));
     } else {
         all.push(descriptor("write_text_file","Write one UTF-8 text file atomically.",obj(json!({"path":{"type":"string"},"content":{"type":"string"},"create_parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","content"]),write.clone()));
         all.push(descriptor("replace_text","Replace exact text atomically. Optional expected_occurrences rejects a different total match count before any write.",obj(json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"count":{"type":"integer","default":0},"expected_occurrences":{"type":"integer","minimum":0},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","old","new"]),write.clone()));
@@ -1307,9 +1328,9 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
         all.push(descriptor("move_path","Move a file or directory.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["source","destination"]),destructive.clone()));
         all.push(descriptor("copy_path","Copy a file or directory.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["source","destination"]),write.clone()));
         all.push(descriptor("delete_path","Delete a confirmed path.",obj(json!({"path":{"type":"string"},"recursive":{"type":"boolean","default":false},"confirm_path":{"type":"string"},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","confirm_path"]),destructive.clone()));
-        all.push(descriptor("run_command","Run a bounded PowerShell command. Optional background_after_seconds (1-20) returns the same managed process if it is still running.",obj(json!({"background_after_seconds":nullable("integer",Value::Null),"command":{"type":"string"},"cwd":nullable("string",Value::Null),"timeout_seconds":{"type":"integer","default":120},"max_output_chars":{"type":"integer","default":100000},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute.clone()));
-        all.push(descriptor("start_process","Start a background PowerShell process.",obj(json!({"command":{"type":"string"},"cwd":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute));
-        all.push(descriptor("process_status","Inspect a background process. Pass the previous next_output_cursor to receive only new output; wait_seconds waits for new output or completion (up to 20s).",obj(json!({"process_id":{"type":"string"},"tail_chars":{"type":"integer","default":20000},"output_cursor":nullable("integer",Value::Null),"wait_seconds":{"type":"integer","minimum":0,"maximum":20,"default":0}}),&["process_id"]),ro.clone()));
+        all.push(descriptor("run_command","Run a bounded PowerShell command. Optional background_after_seconds (1-20) returns the same managed process if it is still running; enable_stdin opens its input pipe.",obj(json!({"background_after_seconds":nullable("integer",Value::Null),"command":{"type":"string"},"cwd":nullable("string",Value::Null),"enable_stdin":{"type":"boolean","default":false},"timeout_seconds":{"type":"integer","default":120},"max_output_chars":{"type":"integer","default":100000},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute.clone()));
+        all.push(descriptor("start_process","Start a background PowerShell process; optionally enable its UTF-8 stdin pipe.",obj(json!({"command":{"type":"string"},"cwd":nullable("string",Value::Null),"enable_stdin":{"type":"boolean","default":false},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute));
+        all.push(descriptor("process_status","Inspect a background process, or opt in to input/status_batch actions. Input requires an enabled stdin pipe; no implicit newline.",obj(process_status_properties(),&[]),annotation(false,true,false)));
         all.push(descriptor(
             "list_processes",
             "List background processes.",
@@ -1381,6 +1402,72 @@ fn checked_bool(a: &Value, key: &str) -> Result<bool> {
     }
 }
 
+fn process_status_properties() -> Value {
+    json!({"action":{"type":"string","enum":["status","input","status_batch"],"default":"status"},
+        "process_id":nullable("string",Value::Null),"tail_chars":{"type":"integer","default":20000},
+        "output_cursor":nullable("integer",Value::Null),"wait_seconds":{"type":"integer","minimum":0,"maximum":20,"default":0},
+        "input":{"type":"string","description":"Exact UTF-8 input; add newline explicitly; maximum 65536 bytes."},
+        "close_stdin":{"type":"boolean","default":false},
+        "requests":{"type":"array","minItems":1,"maxItems":32,"items":obj(json!({"process_id":{"type":"string"},"output_cursor":nullable("integer",Value::Null)}),&["process_id"])}
+    })
+}
+
+async fn process_status_action(
+    state: &Arc<AppState>,
+    a: &Value,
+    owner: &str,
+    action: &str,
+) -> Result<Value> {
+    match action {
+        "status" => {
+            state
+                .processes
+                .status(
+                    Some(owner),
+                    s(a, "process_id")?,
+                    u(a, "tail_chars", 20000) as usize,
+                    checked_usize(a, "output_cursor")?,
+                    u(a, "wait_seconds", 0),
+                )
+                .await
+        }
+        "input" => {
+            let input = checked_str(a, "input")?.unwrap_or("");
+            let close = checked_bool(a, "close_stdin")?;
+            if input.is_empty() && !close {
+                return Err(option_type_error("input", "nonempty or close_stdin=true"));
+            }
+            state
+                .processes
+                .send_input(owner, s(a, "process_id")?, input, close)
+                .await
+        }
+        "status_batch" => {
+            let items = a
+                .get("requests")
+                .and_then(Value::as_array)
+                .ok_or_else(|| option_type_error("requests", "an array"))?;
+            if items.is_empty() || items.len() > 32 {
+                return Err(option_type_error("requests", "an array of 1 to 32 items"));
+            }
+            let requests = items
+                .iter()
+                .map(|v| {
+                    Ok((
+                        s(v, "process_id")?.to_owned(),
+                        checked_usize(v, "output_cursor")?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            state
+                .processes
+                .status_batch(owner, &requests, u(a, "tail_chars", 20000) as usize)
+                .await
+        }
+        x => bail!("unknown process action: {x}"),
+    }
+}
+
 fn add_read_options(properties: &mut Value) {
     properties["encoding"] = json!({"type":"string","enum":["legacy","auto","utf8","utf16le","utf16be","cp949"],"description":"Opt-in strict decoding; auto detects UTF-8 or UTF-16 BOM, not CP949."});
     properties["tail_lines"] = json!({"type":"integer","minimum":1,"maximum":10000,"description":"Read from the last N logical lines. Omit start_line/start_char."});
@@ -1405,6 +1492,7 @@ fn add_search_options(properties: &mut Value) {
     properties["max_depth"] = json!({"type":"integer","minimum":0,"maximum":128});
     properties["globs"] = json!({"type":"array","maxItems":32,"items":{"type":"string","maxLength":4096},"description":"Additional ripgrep include or !exclude glob patterns."});
     properties["column"] = json!({"type":"boolean","default":false,"description":"Include filename and 1-based byte column."});
+    properties["structured"] = json!({"type":"boolean","default":false,"description":"Include complete ripgrep JSON-derived records with path, line, byte offsets and match spans; counts both output representations against max_chars."});
 }
 
 fn search_options(a: &Value) -> Result<crate::tools::SearchOptions<'_>> {
@@ -1427,6 +1515,7 @@ fn search_options(a: &Value) -> Result<crate::tools::SearchOptions<'_>> {
         max_depth: checked_usize(a, "max_depth")?,
         globs,
         column: checked_bool(a, "column")?,
+        structured: checked_bool(a, "structured")?,
     })
 }
 
@@ -1437,15 +1526,23 @@ fn add_directory_options(properties: &mut Value) {
     properties["descending"] = json!({"type":"boolean","default":false,"description":"Reverse name ordering within directories and other entries."});
     properties["listing_hash"] = json!({"type":"boolean","default":false,"description":"Return hash of ordered names and types, not file contents."});
     properties["expected_listing_sha256"] = json!({"type":"string","description":"Reject a changed listing. Reuse identical filters and sorting."});
+    properties["snapshot"] = json!({"type":"boolean","default":false,"description":"Capture a bounded owner-scoped sorted name/type listing for 120 seconds. Start without a cursor."});
+    properties["snapshot_id"] = json!({"type":"string","description":"Continue a captured listing using next_cursor. Omit filters and sort; details metadata is live."});
 }
 
-fn directory_options(a: &Value) -> Result<crate::tools::DirectoryOptions<'_>> {
+fn directory_options<'a>(
+    a: &'a Value,
+    owner: &'a str,
+) -> Result<crate::tools::DirectoryOptions<'a>> {
     Ok(crate::tools::DirectoryOptions {
         entry_type: checked_str(a, "entry_type")?,
         name_contains: checked_str(a, "name_contains")?,
         descending: checked_bool(a, "descending")?,
         listing_hash: checked_bool(a, "listing_hash")?,
         expected_listing_sha256: checked_str(a, "expected_listing_sha256")?,
+        snapshot: checked_bool(a, "snapshot")?,
+        snapshot_id: checked_str(a, "snapshot_id")?,
+        owner: Some(owner),
     })
 }
 
@@ -1525,7 +1622,7 @@ async fn inspect_one(
                         u(&item, "max_entries", 50).clamp(1, 1000) as usize,
                         opt(&item, "cursor"),
                         b(&item, "details", false),
-                        directory_options(&item)?,
+                        directory_options(&item, &ctx.auth.owner)?,
                     ),
                     "instructions" => state
                         .paths
@@ -1921,8 +2018,11 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 opt(a, "instructions_digest"),
             )?;
             let command = s(a, "command")?;
+            let enable_stdin = checked_bool(a, "enable_stdin")?;
             if name == "exec_command" && b(a, "background", false) {
-                state.processes.start(&ctx.auth.owner, command, &cwd)
+                state
+                    .processes
+                    .start_with_input(&ctx.auth.owner, command, &cwd, enable_stdin)
             } else if let Some(wait) = a.get("background_after_seconds").filter(|v| !v.is_null()) {
                 let wait = wait
                     .as_u64()
@@ -1933,7 +2033,12 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                             "background_after_seconds must be between 1 and 20",
                         )
                     })?;
-                let started = state.processes.start(&ctx.auth.owner, command, &cwd)?;
+                let started = state.processes.start_with_input(
+                    &ctx.auth.owner,
+                    command,
+                    &cwd,
+                    enable_stdin,
+                )?;
                 let id = started["process_id"]
                     .as_str()
                     .context("background process missing ID")?;
@@ -1951,6 +2056,12 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 row["background_continues"] = json!(row["status"] == "running");
                 Ok(row)
             } else {
+                if enable_stdin {
+                    return Err(option_type_error(
+                        "enable_stdin",
+                        "used only with a managed background process",
+                    ));
+                }
                 state
                     .processes
                     .run(
@@ -1972,23 +2083,21 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 std::slice::from_ref(&cwd),
                 opt(a, "instructions_digest"),
             )?;
-            state
-                .processes
-                .start(&ctx.auth.owner, s(a, "command")?, &cwd)
+            state.processes.start_with_input(
+                &ctx.auth.owner,
+                s(a, "command")?,
+                &cwd,
+                checked_bool(a, "enable_stdin")?,
+            )
         }
         "process_status" => {
-            state
-                .processes
-                .status(
-                    Some(&ctx.auth.owner),
-                    s(a, "process_id")?,
-                    u(a, "tail_chars", 20000) as usize,
-                    a.get("output_cursor")
-                        .and_then(Value::as_u64)
-                        .map(|value| value as usize),
-                    u(a, "wait_seconds", 0),
-                )
-                .await
+            process_status_action(
+                state,
+                a,
+                &ctx.auth.owner,
+                checked_str(a, "action")?.unwrap_or("status"),
+            )
+            .await
         }
         "list_processes" => Ok(state.processes.list(Some(&ctx.auth.owner)).await),
         "stop_process" => {
@@ -1999,19 +2108,8 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
         }
         "process_control" => match s(a, "action")? {
             "list" => Ok(state.processes.list(Some(&ctx.auth.owner)).await),
-            "status" => {
-                state
-                    .processes
-                    .status(
-                        Some(&ctx.auth.owner),
-                        s(a, "process_id")?,
-                        u(a, "tail_chars", 20000) as usize,
-                        a.get("output_cursor")
-                            .and_then(Value::as_u64)
-                            .map(|value| value as usize),
-                        u(a, "wait_seconds", 0),
-                    )
-                    .await
+            action @ ("status" | "input" | "status_batch") => {
+                process_status_action(state, a, &ctx.auth.owner, action).await
             }
             "stop" => {
                 state
@@ -2085,7 +2183,7 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
             u(a, "max_entries", 100) as usize,
             opt(a, "cursor"),
             b(a, "details", false),
-            directory_options(a)?,
+            directory_options(a, &ctx.auth.owner)?,
         ),
         "read_text_file" => p.read_text_options(
             s(a, "path")?,
@@ -2096,16 +2194,24 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
             read_options(a)?,
         ),
         "apply_patch" => {
+            let strict_context = checked_bool(a, "strict_context")?;
             if checked_bool(a, "dry_run")? {
-                return crate::patch::preview(p, s(a, "patch")?, opt(a, "instructions_digest"));
+                return crate::patch::preview(
+                    p,
+                    s(a, "patch")?,
+                    opt(a, "instructions_digest"),
+                    strict_context,
+                );
             }
             state
                 .receipts
                 .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
-                    p.apply_patch(
+                    p.apply_patch_options(
                         &ctx.auth.owner,
                         s(a, "patch")?,
                         opt(a, "instructions_digest"),
+                        None,
+                        strict_context,
                     )
                 })
         }

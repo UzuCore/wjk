@@ -226,7 +226,12 @@ fn context_hint(lines: &[String], old: &[String], cursor: usize) -> String {
     "Reread the target and use its exact current lines before retrying.".into()
 }
 
-fn patch_payload(payload: &[u8], op: &Operation, path: &Path) -> Result<Vec<u8>> {
+fn patch_payload(
+    payload: &[u8],
+    op: &Operation,
+    path: &Path,
+    strict_context: bool,
+) -> Result<Vec<u8>> {
     if payload.len() > MAX_TEXT_BYTES {
         bail!(
             "File is larger than {MAX_TEXT_BYTES} bytes: {}",
@@ -247,16 +252,31 @@ fn patch_payload(payload: &[u8], op: &Operation, path: &Path) -> Result<Vec<u8>>
     }
     let mut cursor = 0;
     for (number, h) in op.hunks.iter().enumerate() {
-        let position = (cursor..=lines.len().saturating_sub(h.old.len()))
-            .find(|&idx| lines.get(idx..idx + h.old.len()) == Some(h.old.as_slice()))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Patch context was not found in {} (hunk {}). {}",
-                    path.display(),
-                    number + 1,
-                    context_hint(&lines, &h.old, cursor)
-                )
-            })?;
+        let mut candidates = (cursor..=lines.len().saturating_sub(h.old.len()))
+            .filter(|&idx| lines.get(idx..idx + h.old.len()) == Some(h.old.as_slice()))
+            .filter(|&idx| !strict_context || !h.eof || idx + h.old.len() == lines.len());
+        let position = candidates.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Patch context was not found in {} (hunk {}). {}",
+                path.display(),
+                number + 1,
+                context_hint(&lines, &h.old, cursor)
+            )
+        })?;
+        if strict_context {
+            if let Some(second) = candidates.next() {
+                return Err(crate::tool_error::user(
+                    crate::tool_error::ToolErrorKind::InvalidInput,
+                    format!(
+                        "Ambiguous patch context in {} (hunk {}): matches at lines {} and {}; add more exact context or an EOF anchor. No files changed.",
+                        path.display(),
+                        number + 1,
+                        position + 1,
+                        second + 1
+                    ),
+                ));
+            }
+        }
         if h.eof && position + h.old.len() != lines.len() {
             bail!(
                 "Patch hunk {} did not match the end of {}",
@@ -285,7 +305,7 @@ fn patch_payload(payload: &[u8], op: &Operation, path: &Path) -> Result<Vec<u8>>
     Ok(result.into_bytes())
 }
 
-fn plan(paths: &Paths, ops: &[Operation]) -> Result<Vec<Change>> {
+fn plan(paths: &Paths, ops: &[Operation], strict_context: bool) -> Result<Vec<Change>> {
     let mut reserved = HashSet::new();
     let mut planned = Vec::new();
     let mut total = 0;
@@ -372,7 +392,7 @@ fn plan(paths: &Paths, ops: &[Operation]) -> Result<Vec<Change>> {
                 let payload = if op.hunks.is_empty() {
                     original.clone()
                 } else {
-                    patch_payload(&original, op, &source)?
+                    patch_payload(&original, op, &source, strict_context)?
                 };
                 Change {
                     kind: if destination.is_some() {
@@ -420,7 +440,12 @@ pub type ExpectedFiles<'a> = (
 
 /// Plan with the same path rules, instruction context and patch parser as
 /// apply(), but never write files, journal entries, or undo records.
-pub(crate) fn preview(paths: &Paths, patch: &str, digest: Option<&str>) -> Result<Value> {
+pub(crate) fn preview(
+    paths: &Paths,
+    patch: &str,
+    digest: Option<&str>,
+    strict_context: bool,
+) -> Result<Value> {
     let ops = parse(patch)?;
     let affected = resolve_affected(paths, &ops)?;
     let references = ops
@@ -431,7 +456,7 @@ pub(crate) fn preview(paths: &Paths, patch: &str, digest: Option<&str>) -> Resul
         paths.require_write(path)?;
     }
     paths.require_context(&references, &affected, digest)?;
-    let changes: Vec<_> = plan(paths, &ops)?
+    let changes: Vec<_> = plan(paths, &ops, strict_context)?
         .into_iter()
         .filter(|c| c.destination.is_some() || c.original != c.payload)
         .collect();
@@ -478,6 +503,7 @@ pub fn apply(
     patch: &str,
     digest: Option<&str>,
     expected: Option<ExpectedFiles<'_>>,
+    strict_context: bool,
 ) -> Result<(Value, PatchHistory)> {
     let ops = parse(patch)?;
     let affected = resolve_affected(paths, &ops)?;
@@ -488,7 +514,7 @@ pub fn apply(
         })
         .collect::<Vec<_>>();
     paths.require_context(&references, &affected, digest)?;
-    let mut changes = plan(paths, &ops)?;
+    let mut changes = plan(paths, &ops, strict_context)?;
     if let Some((root, expected)) = expected {
         // Bind the actual patch plan, not a previous read, to inspected hashes.
         for c in &changes {
@@ -592,13 +618,14 @@ mod tests {
         let paths = Paths::new(root.clone(), &root, root.join("state"));
         let good = "*** Begin Patch\n*** Update File: a.txt\n@@\n-alpha\n+changed\n@@\n beta\n*** End Patch";
         let bad = good.replace(" beta", " stale");
-        assert!(apply(&paths, "", &bad, None, None).is_err());
+        assert!(apply(&paths, "", &bad, None, None, false).is_err());
         assert_eq!(fs::read(&path)?, b"alpha\nbeta\n");
-        apply(&paths, "", good, None, None)?;
+        apply(&paths, "", good, None, None, false)?;
         assert_eq!(fs::read(&path)?, b"changed\nbeta\n");
         let noop = "*** Begin Patch\n*** Update File: a.txt\n@@\n changed\n*** End Patch";
         assert!(
-            crate::tool_error::kind(&apply(&paths, "", noop, None, None).unwrap_err()).is_some()
+            crate::tool_error::kind(&apply(&paths, "", noop, None, None, false).unwrap_err())
+                .is_some()
         );
         fs::remove_dir_all(root)?;
         Ok(())
@@ -609,6 +636,37 @@ mod tests {
         let ops = parse("*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch").unwrap();
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].content, vec!["x"]);
+    }
+
+    #[test]
+    fn strict_context_rejects_duplicate_hunks_without_mutating_any_file() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("webjk-strict-patch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let paths = Paths::new(root.clone(), &root, root.join("state"));
+        let file = root.join("duplicate.txt");
+        fs::write(&file, b"same\nother\nsame\n")?;
+        let patch = "*** Begin Patch\n*** Add File: untouched.txt\n+new\n*** Update File: duplicate.txt\n@@\n-same\n+changed\n*** End Patch";
+        assert!(
+            preview(&paths, patch, None, true)
+                .unwrap_err()
+                .to_string()
+                .contains("Ambiguous")
+        );
+        assert!(
+            apply(&paths, "", patch, None, None, true)
+                .unwrap_err()
+                .to_string()
+                .contains("Ambiguous")
+        );
+        assert!(!root.join("untouched.txt").exists());
+        assert_eq!(fs::read(&file)?, b"same\nother\nsame\n");
+        let eof = patch.replace("*** End Patch", "*** End of File\n*** End Patch");
+        assert_eq!(preview(&paths, &eof, None, true)?["status"], "preview");
+        apply(&paths, "", &eof, None, None, true)?;
+        assert_eq!(fs::read(&file)?, b"same\nother\nchanged\n");
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -633,6 +691,7 @@ mod tests {
             "*** Begin Patch\n*** Update File: readonly.txt\n@@\n-before\n+after\n*** End Patch",
             None,
             None,
+            false,
         )
         .unwrap_err()
         .to_string();

@@ -13,12 +13,15 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
-    io::AsyncReadExt,
-    process::{Child, Command},
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, ChildStdin, Command},
 };
 use uuid::Uuid;
 
@@ -645,6 +648,8 @@ struct ProcessJob {
     cwd: String,
     started_at: u64,
     child: tokio::sync::Mutex<Child>,
+    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    stdin_open: AtomicBool,
     capture_tasks:
         tokio::sync::Mutex<Option<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)>>,
     output: Arc<Mutex<Capture>>,
@@ -722,7 +727,9 @@ impl Processes {
         let output_limit = max.clamp(1000, MAX_TOOL_OUTPUT);
         let started = Instant::now();
         let mut cmd = powershell(command, cwd);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let (mut child, job_object) = spawn_managed(&mut cmd)?;
         let process_isolation = if job_object.is_some() {
             "job_object"
@@ -789,7 +796,17 @@ impl Processes {
         }
         Ok(result)
     }
+    #[cfg(test)]
     pub fn start(&self, owner: &str, command: &str, cwd: &Path) -> Result<Value> {
+        self.start_with_input(owner, command, cwd, false)
+    }
+    pub fn start_with_input(
+        &self,
+        owner: &str,
+        command: &str,
+        cwd: &Path,
+        enable_stdin: bool,
+    ) -> Result<Value> {
         validate_command(command)?;
         if !cwd.is_dir() {
             bail!("{} is not a directory", cwd.display())
@@ -810,8 +827,15 @@ impl Processes {
             ));
         }
         let mut cmd = powershell(command, cwd);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdin(if enable_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         let (mut child, job_object) = spawn_managed(&mut cmd)?;
+        let stdin = child.stdin.take();
         let pid = child.id().unwrap_or(0);
         let id = Uuid::new_v4().simple().to_string();
         let changed = Arc::new(tokio::sync::Notify::new());
@@ -830,6 +854,8 @@ impl Processes {
             cwd: cwd.display().to_string(),
             started_at: now(),
             child: tokio::sync::Mutex::new(child),
+            stdin_open: AtomicBool::new(stdin.is_some()),
+            stdin: tokio::sync::Mutex::new(stdin),
             capture_tasks: tokio::sync::Mutex::new(Some((stdout_task, stderr_task))),
             output,
             ended_at: Mutex::new(None),
@@ -844,6 +870,117 @@ impl Processes {
         self.jobs.lock().get(id).filter(|job| owner.is_none_or(|owner| job.owner == owner)).cloned()
             .ok_or_else(|| crate::tool_error::user(crate::tool_error::ToolErrorKind::NotFound,
                 "unknown process_id; list your active/recent processes; IDs do not survive server restart"))
+    }
+    /// A separate lock keeps status and termination responsive even if the
+    /// child stops reading its pipe. Cancellation closes the pipe rather than
+    /// allowing a caller to unknowingly retry a partially written message.
+    pub async fn send_input(
+        &self,
+        owner: &str,
+        id: &str,
+        input: &str,
+        close: bool,
+    ) -> Result<Value> {
+        if input.len() > 64 * 1024 {
+            bail!("process input exceeds 65536 UTF-8 bytes");
+        }
+        let job = self.lookup(Some(owner), id)?;
+        {
+            let mut child = job.child.lock().await;
+            if poll_exit(&job, &mut child)?.is_some() {
+                bail!("process has already exited");
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut slot = tokio::time::timeout_at(deadline, job.stdin.lock())
+            .await
+            .context("process input is busy")?;
+        let Some(mut pipe) = slot.take() else {
+            return Err(crate::tool_error::user(
+                crate::tool_error::ToolErrorKind::InvalidInput,
+                "stdin is not enabled or has been closed",
+            ));
+        };
+        job.stdin_open.store(false, Ordering::Release);
+        let bytes = input.as_bytes();
+        let mut sent = 0usize;
+        let mut error = None;
+        while sent < bytes.len() {
+            match tokio::time::timeout_at(deadline, pipe.write(&bytes[sent..])).await {
+                Ok(Ok(n)) if n > 0 => sent += n,
+                Ok(Ok(_)) => {
+                    error = Some("stdin pipe closed".to_owned());
+                    break;
+                }
+                Ok(Err(e)) => {
+                    error = Some(format!("stdin write failed: {e}"));
+                    break;
+                }
+                Err(_) => {
+                    error = Some("stdin write timed out; pipe closed".into());
+                    break;
+                }
+            }
+        }
+        if error.is_none() {
+            match tokio::time::timeout_at(deadline, pipe.flush()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => error = Some(format!("stdin flush failed: {e}")),
+                Err(_) => {
+                    error = Some("stdin flush timed out; delivery is uncertain; pipe closed".into())
+                }
+            }
+        }
+        if error.is_none() && !close && job.ended_at.lock().is_none() {
+            *slot = Some(pipe);
+            job.stdin_open.store(true, Ordering::Release);
+        } else {
+            drop(pipe);
+        }
+        drop(slot);
+        job.changed.notify_waiters();
+        let mut result = self.status(Some(owner), id, 2000, None, 0).await?;
+        result["stdin_bytes_written"] = json!(sent);
+        result["stdin_write_complete"] = json!(error.is_none() && sent == bytes.len());
+        if let Some(error) = error {
+            result["stdin_error"] = json!(error);
+        }
+        Ok(result)
+    }
+
+    pub async fn status_batch(
+        &self,
+        owner: &str,
+        requests: &[(String, Option<usize>)],
+        tail: usize,
+    ) -> Result<Value> {
+        if requests.is_empty() || requests.len() > 32 {
+            bail!("process status batch must contain 1 to 32 requests");
+        }
+        let budget = tail.clamp(1000, MAX_TOOL_OUTPUT);
+        let mut remaining = budget;
+        let mut results = Vec::with_capacity(requests.len());
+        for (id, cursor) in requests {
+            let cap = (remaining / (requests.len() - results.len()))
+                .max(1000)
+                .min(remaining.max(1000));
+            let row = match self.status(Some(owner), id, cap, *cursor, 0).await {
+                Ok(mut row) => {
+                    let actual = row["output"].as_str().unwrap_or("").chars().count();
+                    // The legacy single status floor is 1000. Do not advance a
+                    // cursor if this batch cannot afford its complete chunk.
+                    if actual > remaining {
+                        row = json!({"process_id":id,"error":"batch output budget exhausted; retry with previous cursor","output_cursor":cursor});
+                    } else {
+                        remaining -= actual;
+                    }
+                    row
+                }
+                Err(e) => json!({"process_id":id,"error":e.to_string()}),
+            };
+            results.push(row);
+        }
+        Ok(json!({"results":results,"returned_chars":budget-remaining}))
     }
     pub async fn status(
         &self,
@@ -1009,6 +1146,10 @@ fn poll_exit(job: &ProcessJob, child: &mut Child) -> Result<Option<i32>> {
     let mut ended = job.ended_at.lock();
     if ended.is_none() {
         *ended = Some(now());
+        job.stdin_open.store(false, Ordering::Release);
+        if let Ok(mut pipe) = job.stdin.try_lock() {
+            pipe.take();
+        }
         job.changed.notify_waiters();
         if let Some(object) = &job.job_object {
             object.terminate();
@@ -1029,7 +1170,7 @@ async fn drain_job(job: &ProcessJob) {
 
 fn job_row(job: &ProcessJob, code: Option<i32>) -> Value {
     let stopped = *job.stopped.lock();
-    json!({"process_id":job.id,"command":job.command,"cwd":job.cwd,"pid":job.pid,"process_isolation":if job.job_object.is_some(){"job_object"}else{"process_tree_fallback"},"status":if stopped{"stopped"}else if code.is_none(){"running"}else if code==Some(0){"completed"}else{"failed"},"return_code":code,"started_at":job.started_at,"ended_at":*job.ended_at.lock()})
+    json!({"process_id":job.id,"command":job.command,"cwd":job.cwd,"pid":job.pid,"process_isolation":if job.job_object.is_some(){"job_object"}else{"process_tree_fallback"},"status":if stopped{"stopped"}else if code.is_none(){"running"}else if code==Some(0){"completed"}else{"failed"},"return_code":code,"started_at":job.started_at,"ended_at":*job.ended_at.lock(),"stdin_open":code.is_none()&&job.stdin_open.load(Ordering::Acquire)})
 }
 pub(super) fn spawn_capture<R>(
     stream: Option<R>,
@@ -1374,6 +1515,79 @@ mod tests {
         );
         processes.maintain().await;
         assert_eq!(processes.count(), 0);
+        drop(processes);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stdin_is_opt_in_owner_scoped_and_closes_at_eof() -> Result<()> {
+        let root = env::temp_dir().join(format!("webjk-input-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let processes = Processes::new(root.clone());
+        let started = processes.start_with_input("owner-a",
+            "[Console]::InputEncoding=[Text.Encoding]::UTF8; [Console]::OutputEncoding=[Text.Encoding]::UTF8; [Console]::Write('ready'); $text=[Console]::In.ReadToEnd(); [Console]::Write('received:'+ $text)", &root, true)?;
+        let id = started["process_id"].as_str().unwrap();
+        assert_eq!(started["stdin_open"], true);
+        assert!(
+            processes
+                .send_input("owner-b", id, "wrong", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            processes
+                .send_input("owner-a", id, &"x".repeat(65537), false)
+                .await
+                .is_err()
+        );
+        let first = processes.send_input("owner-a", id, "한글🙂", false).await?;
+        assert_eq!(first["stdin_bytes_written"], "한글🙂".len());
+        assert_eq!(first["stdin_write_complete"], true);
+        let second = processes.send_input("owner-a", id, "\nlast", true).await?;
+        assert_eq!(second["stdin_write_complete"], true);
+        assert_eq!(second["stdin_open"], false);
+        let end = processes
+            .wait_status(Some("owner-a"), id, 2000, None, 10, true)
+            .await?;
+        assert_eq!(end["status"], "completed", "{end}");
+        assert!(
+            end["output"]
+                .as_str()
+                .unwrap()
+                .contains("received:한글🙂\nlast"),
+            "{end}"
+        );
+        assert!(
+            processes
+                .send_input("owner-a", id, "again", false)
+                .await
+                .is_err()
+        );
+        let other = processes.start("owner-b", "Start-Sleep -Seconds 2", &root)?;
+        let other_id = other["process_id"].as_str().unwrap();
+        assert!(
+            processes
+                .send_input("owner-b", other_id, "no pipe", false)
+                .await
+                .is_err()
+        );
+        let batch = processes
+            .status_batch(
+                "owner-a",
+                &[
+                    (id.to_owned(), None),
+                    (other_id.to_owned(), None),
+                    ("missing".into(), None),
+                ],
+                3000,
+            )
+            .await?;
+        assert_eq!(batch["results"][0]["status"], "completed");
+        assert!(batch["results"][1]["error"].is_string());
+        assert!(batch["results"][2]["error"].is_string());
+        assert!(batch["returned_chars"].as_u64().unwrap() <= 3000);
+        processes.stop(Some("owner-b"), other_id).await?;
         drop(processes);
         fs::remove_dir_all(root)?;
         Ok(())

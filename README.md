@@ -1,6 +1,12 @@
 # 웹쫀쿠 (webjku / wejksv)
 
-### 현재 버전: 0.9.31
+### 현재 버전: 0.9.32
+
+- 디렉터리 snapshot=true는 정렬된 이름/종류 목록을 120초간 보존합니다. snapshot_id와 next_cursor로 이어서 조회하면 재탐색하지 않습니다. 최대 10만 항목/16MiB 추정 용량, 전체 8개 및 소유자별 4개 제한. 파일 크기와 수정일은 details=true 요청 시 현재 값으로 조회합니다. 재시작하면 스냅샷은 만료됩니다.
+- search_files 및 일괄 검색 structured=true는 ripgrep JSON 레코드 기반 경로, 행 번호, 텍스트, 0-based 바이트 범위와 1-based 바이트 열을 반환합니다. 기존 검색 결과는 유지하며 두 표현을 출력 예산에 포함합니다. 아직 장기 검색 세션이나 진행 중 스트리밍은 지원하지 않습니다.
+- apply_patch strict_context=true는 여러 위치에서 일치하는 문맥을 거부하고 명시적 EOF 앵커를 적용합니다. 기본 동작과 기존 workflow 호환성은 유지합니다.
+- exec_command(background=true 또는 background_after_seconds) 및 full 모드 start_process/run_command에서 enable_stdin=true로 명시적 UTF-8 stdin 파이프를 엽니다. process_control(또는 full 모드 process_status)의 action=input으로 정확한 입력을 전달하며 close_stdin=true로 EOF를 보냅니다. 한 번에 최대 64KiB, 제한시간 5초. 입력 실패 또는 불확실한 결과는 자동 재시도하지 않습니다. ConPTY 및 화면 기반 인터랙티브 셸은 아직 아닙니다.
+- action=status_batch는 최대 32개 소유자별 관리 프로세스의 상태 및 출력 커서를 한 번에 조회합니다. 오류는 각 항목에 반환되며 공유 출력 예산을 준수합니다.
 
 - 기본 텍스트 조회는 기존 응답 및 8MiB 한도를 유지하면서 필요한 줄만 디코딩하고 SIMD 기반 줄 수 계산을 사용합니다.
 - 선택 옵션: encoding(legacy/auto/utf8/utf16le/utf16be/cp949), tail_lines, file_hash, expected_file_sha256. auto는 UTF-8 및 UTF-16 BOM만 판별하며 CP949는 명시적으로 선택합니다. 인코딩 변환·원본 해시 옵션은 제한된 전체 읽기를 사용합니다.

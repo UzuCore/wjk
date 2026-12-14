@@ -1,4 +1,5 @@
 mod process;
+mod search_json;
 mod text_window;
 use crate::{
     config::PathRule,
@@ -28,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub(crate) use text_window::ReadOptions;
 use tokio::{io::AsyncReadExt, process::Command};
@@ -51,6 +52,7 @@ pub(crate) struct SearchOptions<'a> {
     pub max_depth: Option<usize>,
     pub globs: Vec<&'a str>,
     pub column: bool,
+    pub structured: bool,
 }
 
 #[derive(Default)]
@@ -60,6 +62,9 @@ pub(crate) struct DirectoryOptions<'a> {
     pub descending: bool,
     pub listing_hash: bool,
     pub expected_listing_sha256: Option<&'a str>,
+    pub snapshot: bool,
+    pub snapshot_id: Option<&'a str>,
+    pub owner: Option<&'a str>,
 }
 
 // Selection avoids sorting entries outside the requested page. The ordinal
@@ -91,6 +96,69 @@ struct DirectoryRow {
     folded: String,
     kind: &'static str,
     ordinal: usize,
+}
+
+const DIRECTORY_SNAPSHOT_TTL: u64 = 120;
+const DIRECTORY_SNAPSHOT_MAX_ROWS: usize = 100_000;
+const DIRECTORY_SNAPSHOT_MAX_BYTES: usize = 16 * 1024 * 1024;
+const DIRECTORY_SNAPSHOT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+struct DirectorySnapshot {
+    owner: String,
+    target: PathBuf,
+    canonical: PathBuf,
+    rows: Vec<DirectoryRow>,
+    hash: String,
+    created: Instant,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct DirectorySnapshots {
+    rows: Mutex<HashMap<String, Arc<DirectorySnapshot>>>,
+}
+
+impl DirectorySnapshots {
+    fn prune(rows: &mut HashMap<String, Arc<DirectorySnapshot>>) {
+        rows.retain(|_, snapshot| {
+            snapshot.created.elapsed() < Duration::from_secs(DIRECTORY_SNAPSHOT_TTL)
+        });
+    }
+    fn insert(&self, snapshot: DirectorySnapshot) -> Result<(String, Arc<DirectorySnapshot>)> {
+        let mut rows = self.rows.lock();
+        Self::prune(&mut rows);
+        let bytes = rows.values().map(|s| s.bytes).sum::<usize>();
+        if rows.len() >= 8
+            || rows.values().filter(|s| s.owner == snapshot.owner).count() >= 4
+            || bytes.saturating_add(snapshot.bytes) > DIRECTORY_SNAPSHOT_TOTAL_BYTES
+        {
+            bail!(
+                "directory snapshot capacity reached; retry after expiry or use regular pagination"
+            );
+        }
+        let id = Uuid::new_v4().simple().to_string();
+        let snapshot = Arc::new(snapshot);
+        rows.insert(id.clone(), snapshot.clone());
+        Ok((id, snapshot))
+    }
+    fn get(&self, owner: &str, id: &str) -> Result<Arc<DirectorySnapshot>> {
+        let mut rows = self.rows.lock();
+        Self::prune(&mut rows);
+        rows.get(id)
+            .filter(|s| s.owner == owner)
+            .cloned()
+            .ok_or_else(|| {
+                crate::tool_error::user(
+                    crate::tool_error::ToolErrorKind::NotFound,
+                    "unknown or expired directory snapshot; start a new listing",
+                )
+            })
+    }
+    fn revoke(&self, owner: &str) {
+        self.rows
+            .lock()
+            .retain(|_, snapshot| snapshot.owner != owner);
+    }
 }
 
 fn directory_order(a: &DirectoryRow, b: &DirectoryRow) -> Ordering {
@@ -165,6 +233,7 @@ pub struct Paths {
     edits: Arc<EditHistory>,
     pub(crate) recovery: Arc<crate::recovery::Recovery>,
     path_rules: Arc<Vec<PathRule>>,
+    directory_snapshots: Arc<DirectorySnapshots>,
 }
 
 impl Workspaces {
@@ -356,7 +425,12 @@ impl Paths {
                 state_dir.join("interrupted-edit.bin"),
             )),
             path_rules: Arc::new(path_rules),
+            directory_snapshots: Arc::new(DirectorySnapshots::default()),
         }
+    }
+
+    pub(crate) fn revoke_directory_snapshots(&self, owner: &str) {
+        self.directory_snapshots.revoke(owner);
     }
 
     pub(crate) fn policy_path(path: &Path) -> PathBuf {
@@ -724,7 +798,16 @@ impl Paths {
         details: bool,
         options: DirectoryOptions<'_>,
     ) -> Result<Value> {
-        let target = self.resolve(value)?;
+        let target = if let Some(id) = options.snapshot_id {
+            let owner = options.owner.context("snapshot owner missing")?;
+            let snapshot = self.directory_snapshots.get(owner, id)?;
+            if value.is_some() && self.resolve(value)? != snapshot.target {
+                bail!("snapshot path differs from captured directory");
+            }
+            snapshot.target.clone()
+        } else {
+            self.resolve(value)?
+        };
         let page = self.directory_page_options(&target, max, cursor, details, options)?;
         self.attach_context(page, value, &target)
     }
@@ -758,6 +841,51 @@ impl Paths {
             )
         })?;
         let limit = max.clamp(1, 1_000);
+        if let Some(id) = options.snapshot_id {
+            if options.snapshot
+                || options.entry_type.is_some()
+                || options.name_contains.is_some()
+                || options.descending
+                || options.expected_listing_sha256.is_some()
+            {
+                bail!(
+                    "snapshot continuation uses captured filters; omit snapshot, filters and expected hash"
+                );
+            }
+            let owner = options.owner.context("snapshot owner missing")?;
+            let snapshot = self.directory_snapshots.get(owner, id)?;
+            if snapshot.target != target || target.canonicalize()? != snapshot.canonical {
+                bail!("snapshot directory identity changed; start a new listing");
+            }
+            let total = snapshot.rows.len();
+            if offset > total {
+                bail!("cursor is past the end of the directory snapshot");
+            }
+            let end = offset.saturating_add(limit).min(total);
+            let mut result = Self::render_directory_slice(
+                target,
+                &snapshot.rows[offset..end],
+                total,
+                end,
+                details,
+            );
+            result["listing_sha256"] = json!(snapshot.hash);
+            result["snapshot_id"] = json!(id);
+            result["snapshot_expires_in_seconds"] =
+                json!(DIRECTORY_SNAPSHOT_TTL.saturating_sub(snapshot.created.elapsed().as_secs()));
+            result["snapshot_metadata_live"] = json!(details);
+            return Ok(result);
+        }
+        if options.snapshot && offset != 0 {
+            bail!("start a directory snapshot with cursor omitted");
+        }
+        let snapshot_identity = if options.snapshot {
+            let canonical = target.canonicalize()?;
+            self.require_read(&canonical)?;
+            Some(canonical)
+        } else {
+            None
+        };
         let filter_type = options.entry_type.unwrap_or("all");
         if !matches!(
             filter_type,
@@ -773,6 +901,7 @@ impl Paths {
         }
         let needle = options.name_contains.map(str::to_lowercase);
         let mut rows = Vec::new();
+        let mut snapshot_bytes = 0usize;
         for (ordinal, item) in fs::read_dir(target)?.enumerate() {
             let item = item?;
             let kind = item
@@ -796,6 +925,20 @@ impl Paths {
                 || needle.as_ref().is_some_and(|n| !folded.contains(n))
             {
                 continue;
+            }
+            if options.snapshot {
+                snapshot_bytes = snapshot_bytes.saturating_add(
+                    2 * std::mem::size_of::<DirectoryRow>()
+                        + name.as_encoded_bytes().len()
+                        + folded.len(),
+                );
+                if rows.len() >= DIRECTORY_SNAPSHOT_MAX_ROWS
+                    || snapshot_bytes > DIRECTORY_SNAPSHOT_MAX_BYTES
+                {
+                    bail!(
+                        "directory exceeds snapshot limit; use regular pagination or a name filter"
+                    );
+                }
             }
             rows.push(DirectoryRow {
                 name,
@@ -823,7 +966,10 @@ impl Paths {
             }
         };
         let mut listing_sha256 = None;
-        let page = if options.listing_hash || options.expected_listing_sha256.is_some() {
+        let page = if options.snapshot
+            || options.listing_hash
+            || options.expected_listing_sha256.is_some()
+        {
             use sha2::{Digest, Sha256};
             rows.sort_unstable_by(order);
             let mut hasher = Sha256::new();
@@ -848,6 +994,54 @@ impl Paths {
         } else {
             sorted_page(&mut rows, offset, end, order)
         };
+        if options.snapshot {
+            let owner = options.owner.context("snapshot owner missing")?;
+            let canonical = snapshot_identity.context("snapshot identity missing")?;
+            if target.canonicalize()? != canonical {
+                bail!("snapshot directory identity changed during capture; retry");
+            }
+            for row in &mut rows {
+                row.folded = String::new();
+            }
+            let hash = listing_sha256
+                .take()
+                .context("snapshot listing hash missing")?;
+            let (id, snapshot) = self.directory_snapshots.insert(DirectorySnapshot {
+                owner: owner.to_owned(),
+                target: target.to_path_buf(),
+                canonical,
+                rows,
+                hash,
+                created: Instant::now(),
+                bytes: snapshot_bytes,
+            })?;
+            let mut result = Self::render_directory_slice(
+                target,
+                &snapshot.rows[offset..end],
+                total,
+                end,
+                details,
+            );
+            result["listing_sha256"] = json!(snapshot.hash);
+            result["snapshot_id"] = json!(id);
+            result["snapshot_expires_in_seconds"] = json!(DIRECTORY_SNAPSHOT_TTL);
+            result["snapshot_metadata_live"] = json!(details);
+            return Ok(result);
+        }
+        let mut result = Self::render_directory_slice(target, page, total, end, details);
+        if let Some(hash) = listing_sha256 {
+            result["listing_sha256"] = json!(hash);
+        }
+        Ok(result)
+    }
+
+    fn render_directory_slice(
+        target: &Path,
+        page: &[DirectoryRow],
+        total: usize,
+        end: usize,
+        details: bool,
+    ) -> Value {
         let entries: Vec<Value> = if details {
             page.iter()
                 .map(|row| {
@@ -880,7 +1074,7 @@ impl Paths {
                 .collect()
         };
         let next_cursor = (end < total).then(|| end.to_string());
-        let mut result = json!({
+        json!({
             "path":target.display().to_string(),
             "entries":entries,
             "entry_format":if details { "full" } else { "names" },
@@ -888,11 +1082,7 @@ impl Paths {
             "total":total,
             "truncated":next_cursor.is_some(),
             "next_cursor":next_cursor
-        });
-        if let Some(hash) = listing_sha256 {
-            result["listing_sha256"] = json!(hash);
-        }
-        Ok(result)
+        })
     }
     pub fn read_text(
         &self,
@@ -1299,16 +1489,19 @@ impl Paths {
         }
         let (rg_targets, mut skipped_reserved) = ripgrep_targets(&target)?;
         if rg_targets.is_empty() {
-            return self.attach_context(
-                json!({"path":target.display().to_string(),"query":query,"engine":"rg","count":0,"matches":[],"returned_chars":0,"truncated":false,"skipped_windows_reserved":true}),
-                path,
-                &target,
-            );
+            let mut result = json!({"path":target.display().to_string(),"query":query,"engine":"rg","count":0,"matches":[],"returned_chars":0,"truncated":false,"skipped_windows_reserved":true});
+            if options.structured {
+                result["structured_matches"] = json!([]);
+            }
+            return self.attach_context(result, path, &target);
         }
         let rg = self.rg.as_ref().context("ripgrep is not available")?;
         let limit = max_results.clamp(1, 500);
         let char_limit = max_chars.clamp(1000, MAX_READ_CHARS);
         let mut cmd = Command::new(rg);
+        if options.structured {
+            cmd.arg("--json");
+        }
         cmd.args([
             "--line-number",
             "--no-heading",
@@ -1361,13 +1554,43 @@ impl Paths {
         let mut truncated = false;
         let mut lines = 0usize;
         let mut raw_chars = 0usize;
-        let read = async {
-            let mut buf = [0u8; 8192];
-            let mut decoder = Utf8StreamDecoder::default();
-            loop {
-                let n = stdout.read(&mut buf).await?;
-                if n == 0 {
-                    for ch in decoder.finish().chars() {
+        let mut records = search_json::SearchRecords::default();
+        let mut timed_out = if options.structured {
+            let timed_out = match tokio::time::timeout_at(
+                deadline,
+                records.read(&mut stdout, limit, char_limit),
+            )
+            .await
+            {
+                Ok(value) => {
+                    value?;
+                    false
+                }
+                Err(_) => true,
+            };
+            truncated = records.truncated;
+            timed_out
+        } else {
+            let read = async {
+                let mut buf = [0u8; 8192];
+                let mut decoder = Utf8StreamDecoder::default();
+                loop {
+                    let n = stdout.read(&mut buf).await?;
+                    if n == 0 {
+                        for ch in decoder.finish().chars() {
+                            if raw_chars >= char_limit || lines >= limit {
+                                truncated = true;
+                                return Ok::<(), std::io::Error>(());
+                            }
+                            raw.push(ch);
+                            raw_chars += 1;
+                            if ch == '\n' {
+                                lines += 1
+                            }
+                        }
+                        break;
+                    }
+                    for ch in decoder.push(&buf[..n]).chars() {
                         if raw_chars >= char_limit || lines >= limit {
                             truncated = true;
                             return Ok::<(), std::io::Error>(());
@@ -1378,28 +1601,16 @@ impl Paths {
                             lines += 1
                         }
                     }
-                    break;
                 }
-                for ch in decoder.push(&buf[..n]).chars() {
-                    if raw_chars >= char_limit || lines >= limit {
-                        truncated = true;
-                        return Ok::<(), std::io::Error>(());
-                    }
-                    raw.push(ch);
-                    raw_chars += 1;
-                    if ch == '\n' {
-                        lines += 1
-                    }
+                Ok::<(), std::io::Error>(())
+            };
+            match tokio::time::timeout_at(deadline, read).await {
+                Ok(value) => {
+                    value?;
+                    false
                 }
+                Err(_) => true,
             }
-            Ok::<(), std::io::Error>(())
-        };
-        let mut timed_out = match tokio::time::timeout_at(deadline, read).await {
-            Ok(value) => {
-                value?;
-                false
-            }
-            Err(_) => true,
         };
         let status = finish_limited_child(
             &mut child,
@@ -1437,10 +1648,18 @@ impl Paths {
                 )
             }
         }
-        let matches: Vec<String> = raw.lines().take(limit).map(str::to_string).collect();
-        let returned_chars = matches.iter().map(|v| v.chars().count()).sum::<usize>()
-            + matches.len().saturating_sub(1);
+        let (matches, returned_chars) = if options.structured {
+            (std::mem::take(&mut records.matches), records.returned_chars)
+        } else {
+            let matches: Vec<String> = raw.lines().take(limit).map(str::to_string).collect();
+            let chars = matches.iter().map(|v| v.chars().count()).sum::<usize>()
+                + matches.len().saturating_sub(1);
+            (matches, chars)
+        };
         let mut result = json!({"path":target.display().to_string(),"query":query,"engine":"rg","count":matches.len(),"matches":matches,"returned_chars":returned_chars,"truncated":truncated});
+        if options.structured {
+            result["structured_matches"] = json!(records.structured);
+        }
         if skipped_reserved {
             result
                 .as_object_mut()
@@ -1521,9 +1740,6 @@ impl Paths {
             json!({"repo_root":repo,"status":status,"stat":stat,"unstaged_diff":unstaged,"staged_diff":staged,"truncated":any}),
         )
     }
-    pub fn apply_patch(&self, owner: &str, patch: &str, digest: Option<&str>) -> Result<Value> {
-        self.apply_patch_expected(owner, patch, digest, None)
-    }
     pub(crate) fn apply_patch_expected(
         &self,
         owner: &str,
@@ -1531,12 +1747,23 @@ impl Paths {
         digest: Option<&str>,
         expected: Option<crate::patch::ExpectedFiles<'_>>,
     ) -> Result<Value> {
+        self.apply_patch_options(owner, patch, digest, expected, false)
+    }
+    pub(crate) fn apply_patch_options(
+        &self,
+        owner: &str,
+        patch: &str,
+        digest: Option<&str>,
+        expected: Option<crate::patch::ExpectedFiles<'_>>,
+        strict_context: bool,
+    ) -> Result<Value> {
         self.recovery.require_clear(owner)?;
         let affected = crate::patch::affected_paths(self, patch)?;
         for path in &affected {
             self.require_write(path)?;
         }
-        let (mut result, history) = crate::patch::apply(self, owner, patch, digest, expected)?;
+        let (mut result, history) =
+            crate::patch::apply(self, owner, patch, digest, expected, strict_context)?;
         let undo_id = self.edits.record(history);
         let undo_available = undo_id.is_some();
         let object = result.as_object_mut().unwrap();
@@ -2564,6 +2791,96 @@ mod tests {
     }
 
     #[test]
+    fn directory_snapshot_is_stable_bounded_and_owner_scoped() -> Result<()> {
+        let root = env::temp_dir().join(format!("webjk-directory-snapshot-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let state = root.with_extension("state");
+        let paths = Paths::new(root.clone(), &root, state.clone());
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(root.join(name), b"x")?;
+        }
+        let first = paths.list_directory_options(
+            None,
+            1,
+            None,
+            false,
+            DirectoryOptions {
+                snapshot: true,
+                owner: Some("owner-a"),
+                ..Default::default()
+            },
+        )?;
+        let id = first["snapshot_id"].as_str().unwrap();
+        assert_eq!(first["entries"], json!(["a.txt"]));
+        fs::remove_file(root.join("b.txt"))?;
+        fs::write(root.join("aa.txt"), b"x")?;
+        let next = paths.list_directory_options(
+            None,
+            2,
+            Some("1"),
+            false,
+            DirectoryOptions {
+                snapshot_id: Some(id),
+                owner: Some("owner-a"),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(next["entries"], json!(["b.txt", "c.txt"]));
+        assert_eq!(next["listing_sha256"], first["listing_sha256"]);
+        assert_eq!(next["next_cursor"], Value::Null);
+        assert!(
+            paths
+                .list_directory_options(
+                    None,
+                    2,
+                    Some("1"),
+                    false,
+                    DirectoryOptions {
+                        snapshot_id: Some(id),
+                        owner: Some("owner-b"),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            paths
+                .list_directory_options(
+                    None,
+                    2,
+                    Some("1"),
+                    false,
+                    DirectoryOptions {
+                        snapshot_id: Some(id),
+                        owner: Some("owner-a"),
+                        descending: true,
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        paths.revoke_directory_snapshots("owner-a");
+        assert!(
+            paths
+                .list_directory_options(
+                    None,
+                    2,
+                    Some("1"),
+                    false,
+                    DirectoryOptions {
+                        snapshot_id: Some(id),
+                        owner: Some("owner-a"),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        fs::remove_dir_all(root)?;
+        fs::remove_dir_all(state)?;
+        Ok(())
+    }
+
+    #[test]
     fn patch_preview_and_expected_replacement_count_never_write_on_rejection() -> Result<()> {
         let root = env::temp_dir().join(format!("webjk-preview-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&root)?;
@@ -2572,7 +2889,7 @@ mod tests {
         let file = root.join("note.txt");
         fs::write(&file, b"same\nsame\n")?;
         let patch = "*** Begin Patch\n*** Update File: note.txt\n@@\n-same\n+other\n*** Add File: new.txt\n+preview\n*** End Patch";
-        let result = crate::patch::preview(&paths, patch, None)?;
+        let result = crate::patch::preview(&paths, patch, None, false)?;
         assert_eq!(result["status"], "preview");
         assert_eq!(result["file_count"], 2);
         assert_eq!(result["undo_available"], false);
@@ -2652,6 +2969,28 @@ mod tests {
             matches
                 .iter()
                 .any(|v| v.as_str().unwrap().contains(":3:8:prefix needle"))
+        );
+        let structured = paths
+            .search_options(
+                "needle",
+                Some(&value),
+                None,
+                false,
+                20,
+                20_000,
+                SearchOptions {
+                    case: Some("insensitive"),
+                    whole_word: true,
+                    structured: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(structured["count"], 2, "{structured}");
+        assert_eq!(structured["structured_matches"][1]["line_number"], 3);
+        assert_eq!(
+            structured["structured_matches"][1]["spans"][0]["column_byte"],
+            8
         );
         fs::remove_dir_all(root)?;
         fs::remove_dir_all(state)?;
