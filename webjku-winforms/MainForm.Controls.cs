@@ -44,7 +44,7 @@ namespace WebJku
         {
             content.Dock = DockStyle.Fill;
             content.Margin = new Padding(0);
-            var frame = new FlatInputPanel(BorderColor, new Padding(4)) {
+            var frame = new FlatInputPanel(Color.Empty, new Padding(0)) {
                 BackColor = DashboardTheme.Surface, CornerRadius = 4,
                 Dock = DockStyle.Fill,
                 Margin = new Padding(0)
@@ -69,7 +69,7 @@ namespace WebJku
                 FlatStyle = FlatStyle.Flat,
                 BackColor = DashboardTheme.Surface,
                 ForeColor = TextColor,
-                Font = new Font("맑은 고딕", 9.5F, FontStyle.Regular),
+                Font = new Font("Segoe UI", 9.5F, FontStyle.Regular),
                 Cursor = Cursors.Hand,
                 UseVisualStyleBackColor = false
             };
@@ -80,13 +80,13 @@ namespace WebJku
 
         internal static int ButtonWidthFor(string text)
         {
-            using (var font = new Font("맑은 고딕", 9.5F, FontStyle.Regular))
+            using (var font = new Font("Segoe UI", 9.5F, FontStyle.Regular))
                 return Math.Max(85, TextRenderer.MeasureText(text ?? "", font).Width + 28);
         }
 
         private static DataGridView CreateGrid(string[] headings, int[] widths)
         {
-            var grid = new DataGridView
+            var grid = new FluentDataGridView
             {
                 Dock = DockStyle.Fill,
                 ReadOnly = true,
@@ -109,19 +109,19 @@ namespace WebJku
                 RowTemplate = { Height = 30 }
             };
             grid.ColumnHeadersDefaultCellStyle.BackColor = HeaderColor;
-            grid.ColumnHeadersDefaultCellStyle.ForeColor = TextColor;
-            grid.ColumnHeadersDefaultCellStyle.Font = new Font("맑은 고딕", 9F, FontStyle.Bold);
+            grid.ColumnHeadersDefaultCellStyle.ForeColor = Color.FromArgb(212, 223, 231);
+            grid.ColumnHeadersDefaultCellStyle.Font = new Font("Segoe UI Semibold", 9F, FontStyle.Regular);
             grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = HeaderColor;
             grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = TextColor;
             grid.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
-            grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(5, 0, 5, 0);
+            grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(9, 0, 5, 0);
             grid.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
             grid.DefaultCellStyle.BackColor = DashboardTheme.GridSurface;
             grid.DefaultCellStyle.ForeColor = TextColor;
             grid.DefaultCellStyle.SelectionBackColor = DashboardTheme.GridSelection;
             grid.AlternatingRowsDefaultCellStyle.BackColor = DashboardTheme.GridAlternate;
             grid.DefaultCellStyle.SelectionForeColor = DashboardTheme.Ink;
-            grid.DefaultCellStyle.Padding = new Padding(3, 0, 3, 0);
+            grid.DefaultCellStyle.Padding = new Padding(9, 0, 6, 0);
             grid.CellPainting += PaintGridHeader;
             grid.CellFormatting += FormatGridStatus;
             for (var index = 0; index < headings.Length; index++)
@@ -151,6 +151,22 @@ namespace WebJku
                 SortMode = DataGridViewColumnSortMode.NotSortable,
                 FlatStyle = FlatStyle.Standard
             });
+            grid.CellPainting += (sender, args) =>
+            {
+                if (args.RowIndex < 0 || args.ColumnIndex < 1 || SystemInformation.HighContrast) return;
+                args.PaintBackground(args.CellBounds, true);
+                bool isChecked = args.FormattedValue is bool && (bool)args.FormattedValue;
+                const int size = 17;
+                var box = new Rectangle(args.CellBounds.Left + (args.CellBounds.Width - size) / 2,
+                    args.CellBounds.Top + (args.CellBounds.Height - size) / 2, size, size);
+                DashboardTheme.PaintRounded(args.Graphics, box, 3, isChecked ? DashboardTheme.Accent : DashboardTheme.Field,
+                    isChecked ? DashboardTheme.Accent : DashboardTheme.Border);
+                if (isChecked)
+                    using (var pen = new Pen(DashboardTheme.AccentText, 1.7f))
+                        args.Graphics.DrawLines(pen, new[] { new Point(box.Left + 3, box.Top + 8), new Point(box.Left + 7, box.Bottom - 4), new Point(box.Right - 3, box.Top + 4) });
+                args.Paint(args.ClipBounds, DataGridViewPaintParts.Border | DataGridViewPaintParts.Focus);
+                args.Handled = true;
+            };
             grid.CurrentCellDirtyStateChanged += (sender, args) =>
             {
                 if (grid.IsCurrentCellDirty) grid.CommitEdit(DataGridViewDataErrorContexts.Commit);
@@ -163,13 +179,13 @@ namespace WebJku
             if (args.RowIndex != -1 || args.ColumnIndex < 0) return;
             args.PaintBackground(args.CellBounds, false);
             args.PaintContent(args.CellBounds);
-            using (var pen = new Pen(BorderColor))
+            using (var pen = new Pen(Color.FromArgb(71, 81, 91)))
             {
                 var right = args.CellBounds.Right - 1;
                 var bottom = args.CellBounds.Bottom - 1;
                 args.Graphics.DrawLine(pen, args.CellBounds.Left, bottom, right, bottom);
                 if (args.ColumnIndex < ((DataGridView)sender).Columns.Count - 1)
-                    args.Graphics.DrawLine(pen, right, args.CellBounds.Top + 5, right, bottom - 5);
+                    args.Graphics.DrawLine(pen, right, args.CellBounds.Top, right, bottom);
             }
             args.Handled = true;
         }

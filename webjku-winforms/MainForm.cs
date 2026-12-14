@@ -18,8 +18,8 @@ namespace WebJku
         private readonly Label _statusText = new Label();
         private readonly TextBox _endpoint = new TextBox();
         private readonly TextBox _ownerToken = new TextBox();
-        private readonly CheckBox _autostart = new CheckBox();
-        private readonly ComboBox _workProfile = new ComboBox();
+        private readonly CheckBox _autostart = new FluentCheckBox();
+        private readonly ComboBox _workProfile = new FluentComboBox();
         private readonly ToolTip _workProfileToolTip = new ToolTip();
         private readonly ToolTip _oauthRefreshToolTip = new ToolTip();
         private readonly Label _summary = new Label();
@@ -127,7 +127,7 @@ namespace WebJku
             MinimumSize = new Size(900, MinimumWindowHeight);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.None;
-            Font = new Font("맑은 고딕", 9F, FontStyle.Regular, GraphicsUnit.Point);
+            Font = new Font("Segoe UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             BackColor = WorkAreaColor;
             ForeColor = TextColor;
             try { Icon = Icon.ExtractAssociatedIcon(typeof(MainForm).Assembly.Location); } catch { }

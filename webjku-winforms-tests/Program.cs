@@ -349,6 +349,15 @@ namespace WebJku.Tests
                         var diagnostics = DashboardField<DataGridView>(form, "_diagnostics");
                         var rules = DashboardField<DataGridView>(form, "_pathRules");
                         Assert(pages.Length == 5 && nav.Count == 5, "exactly five original pages");
+                        Assert(DashboardTheme.Header == DashboardTheme.HeaderBrand &&
+                            DashboardTheme.SidebarActive.ToArgb() == System.Drawing.Color.FromArgb(43, 52, 62).ToArgb() &&
+                            DashboardTheme.GridAlternate == DashboardTheme.GridSurface,
+                            "Fluent reference palette and unified title bar");
+                        Assert(nav.All(b => b.Height == 44), "Fluent reference navigation height");
+                        Assert(DashboardField<ComboBox>(form, "_workProfile") is FluentComboBox &&
+                            DashboardField<CheckBox>(form, "_autostart") is FluentCheckBox &&
+                            new[] { sessions, connections, diagnostics, rules }.All(g => g is FluentDataGridView),
+                            "Fluent appearance preserves native input and grid controls");
                         Assert(form.BackColor == DashboardTheme.Canvas && form.ForeColor == DashboardTheme.Ink &&
                             endpoint.ForeColor == DashboardTheme.Ink && token.ForeColor == DashboardTheme.Ink,
                             "dark theme input foreground and background are explicit");

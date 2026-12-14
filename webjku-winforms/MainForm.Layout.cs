@@ -64,7 +64,7 @@ namespace WebJku
             _pageTitle.Dock = DockStyle.Fill;
             _pageTitle.Margin = new Padding(0);
             _pageTitle.ForeColor = TextColor;
-            _pageTitle.Font = new Font("맑은 고딕", 15F, FontStyle.Bold);
+            _pageTitle.Font = new Font("Segoe UI", 15.75F, FontStyle.Bold);
             _pageTitle.TextAlign = ContentAlignment.MiddleLeft;
             _pageDescription.Dock = DockStyle.Fill;
             _pageDescription.Margin = new Padding(0);
@@ -111,7 +111,7 @@ namespace WebJku
             _endpoint.ReadOnly = true;
             _endpoint.BackColor = DashboardTheme.Field;
             _endpoint.BorderStyle = BorderStyle.None;
-            _endpoint.Font = new Font("맑은 고딕", 9.5F, FontStyle.Regular);
+            _endpoint.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
             _endpoint.AutoSize = false;
             var endpointInput = FlatInputFor(_endpoint);
             endpointInput.Margin = new Padding(8, 0, 8, 0);
@@ -134,7 +134,7 @@ namespace WebJku
             _ownerToken.ReadOnly = true;
             _ownerToken.BackColor = DashboardTheme.Field;
             _ownerToken.BorderStyle = BorderStyle.None;
-            _ownerToken.Font = new Font("맑은 고딕", 9.5F, FontStyle.Regular);
+            _ownerToken.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
             _ownerToken.UseSystemPasswordChar = true;
             _ownerToken.AutoSize = false;
             var ownerInput = FlatInputFor(_ownerToken);
@@ -157,7 +157,7 @@ namespace WebJku
             _workProfile.FlatStyle = FlatStyle.Flat;
             _workProfile.BackColor = DashboardTheme.Field;
             _workProfile.ForeColor = TextColor;
-            _workProfile.Font = new Font("맑은 고딕", 9.5F, FontStyle.Regular);
+            _workProfile.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
             _workProfile.DrawMode = DrawMode.OwnerDrawFixed;
             _workProfile.ItemHeight = 24;
             _workProfile.Margin = new Padding(0);
@@ -258,7 +258,7 @@ namespace WebJku
             {
                 Dock = DockStyle.Fill, Margin = new Padding(0),
                 BackColor = DashboardTheme.Header,
-                Font = new Font("맑은 고딕", 9.5F, FontStyle.Bold)
+                Font = new Font("Segoe UI", 9.5F, FontStyle.Bold)
             };
             var controls = new FlowLayoutPanel
             {
@@ -284,8 +284,9 @@ namespace WebJku
             {
                 using (var brush = new SolidBrush(DashboardTheme.HeaderBrand))
                     args.Graphics.FillRectangle(brush, 0, 0, 190, titleBar.Height);
-                var titleBounds = new Rectangle(20, 0, Math.Max(0, titleBar.ClientSize.Width - 24 - controls.Width), titleBar.ClientSize.Height - 1);
-                TextRenderer.DrawText(args.Graphics, Text, titleBar.Font, titleBounds, DashboardTheme.Ink,
+                if (Icon != null) args.Graphics.DrawIcon(Icon, new Rectangle(18, (titleBar.Height - 18) / 2, 18, 18));
+                var titleBounds = new Rectangle(46, 0, Math.Max(0, titleBar.ClientSize.Width - 50 - controls.Width), titleBar.ClientSize.Height - 1);
+                TextRenderer.DrawText(args.Graphics, "웹쫀쿠 v" + typeof(MainForm).Assembly.GetName().Version.ToString(3), titleBar.Font, titleBounds, DashboardTheme.Ink,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
                 using (var pen = new Pen(DashboardTheme.HeaderBrand))
                     args.Graphics.DrawLine(pen, 0, titleBar.Height - 1, titleBar.Width, titleBar.Height - 1);
@@ -410,9 +411,9 @@ namespace WebJku
             brandLabels.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
             brandLabels.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             var brandText = new Label { Text = "웹쫀쿠", Dock = DockStyle.Fill, Margin = new Padding(0),
-                ForeColor = DashboardTheme.SidebarInk, Font = new Font("맑은 고딕", 13F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft };
+                ForeColor = DashboardTheme.SidebarInk, Font = new Font("Segoe UI Semibold", 14.25F, FontStyle.Regular), TextAlign = ContentAlignment.MiddleLeft };
             var brandCaption = new Label { Text = "로컬 MCP 관리", Dock = DockStyle.Fill, Margin = new Padding(0),
-                ForeColor = DashboardTheme.SidebarMuted, Font = new Font("맑은 고딕", 8F), TextAlign = ContentAlignment.TopLeft };
+                ForeColor = DashboardTheme.SidebarMuted, Font = new Font("Segoe UI", 8F), TextAlign = ContentAlignment.TopLeft };
             brandLabels.Controls.Add(brandText, 0, 0);
             brandLabels.Controls.Add(brandCaption, 0, 1);
             brand.Controls.Add(cookieIcon, 0, 0);
@@ -422,7 +423,7 @@ namespace WebJku
             brandText.MouseDown += DragWindow;
             layout.Controls.Add(brand, 0, 0);
             layout.Controls.Add(new Label { Text = "작업 공간", Dock = DockStyle.Fill, Margin = new Padding(10, 0, 0, 0),
-                ForeColor = DashboardTheme.SidebarMuted, Font = new Font("맑은 고딕", 8F, FontStyle.Bold),
+                ForeColor = DashboardTheme.SidebarMuted, Font = new Font("Segoe UI", 8F, FontStyle.Bold),
                 TextAlign = ContentAlignment.MiddleLeft }, 0, 1);
 
             var menu = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 6, ColumnCount = 1,
@@ -432,13 +433,13 @@ namespace WebJku
             for (var index = 0; index < titles.Length; index++)
             {
                 var pageIndex = index;
-                menu.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+                menu.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
                 var button = new DashboardButton
                 {
                     Text = titles[index], AccessibleName = titles[index], NavigationIcon = index,
-                    Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 3),
+                    Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 2),
                     BackColor = DashboardTheme.Sidebar, ForeColor = DashboardTheme.SidebarInk,
-                    Font = new Font("맑은 고딕", 10F, FontStyle.Regular), Cursor = Cursors.Hand
+                    Font = new Font("Segoe UI", 9.75F, FontStyle.Regular), Cursor = Cursors.Hand
                 };
                 button.Click += (sender, args) => SelectPage(pageIndex);
                 _navigationButtons.Add(button);
@@ -448,7 +449,7 @@ namespace WebJku
             layout.Controls.Add(menu, 0, 2);
 
             var statusCard = new RoundedSurface { Dock = DockStyle.Fill, Margin = new Padding(0, 5, 0, 0),
-                BackColor = DashboardTheme.SidebarActive, Padding = new Padding(8, 9, 8, 8), CornerRadius = 4, StrokeColor = DashboardTheme.SidebarLine };
+                BackColor = DashboardTheme.Canvas, Padding = new Padding(8, 9, 8, 8), CornerRadius = 4, StrokeColor = DashboardTheme.SidebarLine };
             var status = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0),
                 ColumnCount = 2, RowCount = 2, BackColor = DashboardTheme.SidebarActive };
             status.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 23));
@@ -456,7 +457,7 @@ namespace WebJku
             status.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
             status.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             var caption = new Label { Text = "서버 상태", Dock = DockStyle.Fill, Margin = new Padding(4, 0, 0, 0),
-                ForeColor = DashboardTheme.SidebarMuted, Font = new Font("맑은 고딕", 8.5F),
+                ForeColor = DashboardTheme.SidebarMuted, Font = new Font("Segoe UI", 8.5F),
                 TextAlign = ContentAlignment.MiddleLeft };
             status.Controls.Add(caption, 0, 0);
             status.SetColumnSpan(caption, 2);
@@ -471,7 +472,7 @@ namespace WebJku
             _statusText.Dock = DockStyle.Fill;
             _statusText.Margin = new Padding(2, 0, 0, 0);
             _statusText.ForeColor = DashboardTheme.SidebarInk;
-            _statusText.Font = new Font("맑은 고딕", 10F, FontStyle.Bold);
+            _statusText.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
             _statusText.TextAlign = ContentAlignment.MiddleLeft;
             status.Controls.Add(_statusDot, 0, 1);
             status.Controls.Add(_statusText, 1, 1);
@@ -483,13 +484,8 @@ namespace WebJku
         private static Label CardTitle(string title)
         {
             var label = new Label { Text = title, Dock = DockStyle.Fill, Margin = new Padding(2, 0, 0, 0),
-                Font = new Font("맑은 고딕", 10F, FontStyle.Bold), ForeColor = TextColor,
+                Font = new Font("Segoe UI", 10F, FontStyle.Bold), ForeColor = TextColor,
                 TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
-            label.Paint += (sender, args) =>
-            {
-                using (var pen = new Pen(DashboardTheme.Divider))
-                    args.Graphics.DrawLine(pen, 0, label.Height - 1, label.Width - 1, label.Height - 1);
-            };
             return label;
         }
 
@@ -503,28 +499,28 @@ namespace WebJku
             {
                 strip.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3));
                 var card = new RoundedSurface { Dock = DockStyle.Fill, Margin = new Padding(i == 0 ? 0 : 5, 0, i == 2 ? 0 : 5, 0),
-                    Padding = new Padding(12, 6, 12, 6), CornerRadius = 4 };
+                    Padding = new Padding(24, 6, 12, 6), CornerRadius = 4 };
                 int metric = i;
                 card.Paint += (sender, args) =>
                 {
                     Color line = metric == 1 ? DashboardTheme.Red :
                         metric == 2 ? DashboardTheme.Amber : DashboardTheme.Accent;
                     using (var brush = new SolidBrush(line))
-                        args.Graphics.FillRectangle(brush, 1, 9, 2, Math.Max(0, card.Height - 18));
+                        DashboardTheme.PaintRounded(args.Graphics, new Rectangle(12, 11, 4, Math.Max(0, card.Height - 22)), 2, line, Color.Empty);
                 };
                 var content = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0), ColumnCount = 1,
                     RowCount = 2, BackColor = DashboardTheme.Surface };
                 content.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
                 content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
                 content.Controls.Add(new Label { Text = captions[i], Dock = DockStyle.Fill, Margin = new Padding(0),
-                    ForeColor = DashboardTheme.Muted, Font = new Font("맑은 고딕", 8.5F),
+                    ForeColor = DashboardTheme.Muted, Font = new Font("Segoe UI", 8.5F),
                     TextAlign = ContentAlignment.MiddleLeft }, 0, 0);
                 var value = _metricValues[i];
                 value.Name = "metricValue" + i;
                 value.AccessibleName = captions[i];
                 value.Dock = DockStyle.Fill;
                 value.Margin = new Padding(0);
-                value.Font = new Font("맑은 고딕", 16F, FontStyle.Bold);
+                value.Font = new Font("Segoe UI Semibold", 16.5F, FontStyle.Regular);
                 value.ForeColor = TextColor;
                 value.TextAlign = ContentAlignment.MiddleLeft;
                 content.Controls.Add(value, 0, 1);
@@ -642,7 +638,7 @@ namespace WebJku
             {
                 Dock = DockStyle.Fill, Margin = new Padding(6, 4, 6, 4),
                 Text = "목록 밖의 경로는 항상 허용합니다. 새 항목은 읽기·쓰기가 모두 허용되며, 추가한 경로와 그 하위에서 제한할 권한의 체크를 끕니다. 둘 다 끄면 완전히 차단하고, 중첩 경로는 가장 구체적인 규칙이 우선합니다.",
-                ForeColor = DashboardTheme.Muted, BackColor = DashboardTheme.Field,
+                ForeColor = DashboardTheme.Muted, BackColor = DashboardTheme.Surface,
                 TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true
             };
             layout.Controls.Add(help, 0, 1);
@@ -721,7 +717,7 @@ namespace WebJku
             _authority.BackColor = DashboardTheme.Surface;
             _authority.ForeColor = TextColor;
             _authority.BorderStyle = BorderStyle.None;
-            _authority.Font = new Font("맑은 고딕", 10F);
+            _authority.Font = new Font("Segoe UI", 10F);
             var authorityFrame = new FlatInputPanel(BorderColor, new Padding(9))
             {
                 Dock = DockStyle.Fill,

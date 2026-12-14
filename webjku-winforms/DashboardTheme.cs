@@ -20,9 +20,9 @@ namespace WebJku
         internal static readonly Color AccentPressed = Color.FromArgb(75, 171, 202);
         internal static readonly Color Tint = Color.FromArgb(48, 65, 76);
         internal static readonly Color Header = Color.FromArgb(21, 30, 38);
-        internal static readonly Color HeaderBrand = Color.FromArgb(32, 39, 47);
+        internal static readonly Color HeaderBrand = Header;
         internal static readonly Color Sidebar = Color.FromArgb(21, 30, 38);
-        internal static readonly Color SidebarActive = Color.FromArgb(41, 57, 68);
+        internal static readonly Color SidebarActive = Color.FromArgb(43, 52, 62);
         internal static readonly Color SidebarInk = Ink;
         internal static readonly Color SidebarMuted = Muted;
         internal static readonly Color SidebarLine = Divider;
@@ -33,7 +33,7 @@ namespace WebJku
         internal static readonly Color Amber = Color.FromArgb(243, 206, 120);
         internal static readonly Color GridSurface = Color.FromArgb(38, 45, 52);
         internal static readonly Color GridHeader = Color.FromArgb(48, 57, 66);
-        internal static readonly Color GridAlternate = Color.FromArgb(43, 50, 58);
+        internal static readonly Color GridAlternate = Color.FromArgb(38, 45, 52);
         internal static readonly Color GridSelection = Color.FromArgb(48, 65, 76);
         internal static readonly Color ButtonHover = Color.FromArgb(65, 73, 83);
 
@@ -69,6 +69,20 @@ namespace WebJku
         // Small monochrome line icons, independent of installed icon fonts.
         internal static void DrawIcon(Graphics graphics, int icon, Rectangle box, Color color)
         {
+            var glyphs = new[] { "\uE8BD", "\uE8AB", "\uE7BA", "\uEA18", "\uE8A5" };
+            if (icon >= 0 && icon < glyphs.Length)
+            {
+                using (var font = new Font("Segoe Fluent Icons", 16f, FontStyle.Regular, GraphicsUnit.Pixel))
+
+                {
+                    if (font.FontFamily.Name == "Segoe Fluent Icons")
+                    {
+                        TextRenderer.DrawText(graphics, glyphs[icon], font, box, color,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                        return;
+                    }
+                }
+            }
             var state = graphics.Save();
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             graphics.TranslateTransform(box.X, box.Y);
@@ -110,7 +124,7 @@ namespace WebJku
     internal class RoundedSurface : Panel
     {
         internal int CornerRadius { get; set; } = 4;
-        internal Color StrokeColor { get; set; } = DashboardTheme.Border;
+        internal Color StrokeColor { get; set; } = Color.Empty;
 
         internal RoundedSurface()
         {
@@ -188,15 +202,15 @@ namespace WebJku
                 4, fill, navigation || strong ? Color.Empty : DashboardTheme.Border);
             if (active)
                 using (var brush = new SolidBrush(DashboardTheme.Accent))
-                    e.Graphics.FillRectangle(brush, 0, 2, 3, Math.Max(0, Height - 4));
+                    DashboardTheme.PaintRounded(e.Graphics, new Rectangle(0, 7, 3, Math.Max(0, Height - 14)), 2, DashboardTheme.Accent, Color.Empty);
             var textBounds = new Rectangle(7, 0, Math.Max(0, Width - 14), Height);
             var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
             if (navigation)
             {
                 var iconSize = Math.Min(18, Math.Max(12, Height - 12));
-                DashboardTheme.DrawIcon(e.Graphics, NavigationIcon, new Rectangle(Math.Max(0, Width - iconSize - 12), (Height - iconSize) / 2, iconSize, iconSize), active ? DashboardTheme.Accent : DashboardTheme.SidebarMuted);
-                textBounds = new Rectangle(12, 0, Math.Max(0, Width - iconSize - 30), Height);
+                DashboardTheme.DrawIcon(e.Graphics, NavigationIcon, new Rectangle(Math.Max(0, Width - iconSize - 12), (Height - iconSize) / 2, iconSize, iconSize), Color.FromArgb(172, 186, 198));
+                textBounds = new Rectangle(19, 0, Math.Max(0, Width - iconSize - 37), Height);
                 flags |= TextFormatFlags.Left;
             }
             else flags |= TextFormatFlags.HorizontalCenter;
