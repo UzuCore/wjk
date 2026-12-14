@@ -8,29 +8,34 @@ namespace WebJku
     // A single palette shared by forms, cards, buttons, and tooltips.
     internal static class DashboardTheme
     {
-        internal static readonly Color Canvas = Color.FromArgb(240, 240, 240);
-        internal static readonly Color Surface = Color.White;
-        internal static readonly Color Field = Color.FromArgb(248, 248, 248);
-        internal static readonly Color Ink = Color.FromArgb(55, 59, 64);
-        internal static readonly Color Muted = Color.FromArgb(106, 112, 118);
-        internal static readonly Color Border = Color.FromArgb(216, 218, 220);
-        internal static readonly Color Divider = Color.FromArgb(228, 229, 230);
-        internal static readonly Color Accent = Color.FromArgb(69, 200, 219);
-        internal static readonly Color AccentHover = Color.FromArgb(62, 180, 197);
-        internal static readonly Color AccentPressed = Color.FromArgb(51, 165, 182);
-        internal static readonly Color Tint = Color.FromArgb(218, 242, 245);
-        internal static readonly Color Header = Color.FromArgb(69, 200, 219);
-        internal static readonly Color HeaderBrand = Color.FromArgb(62, 180, 197);
-        internal static readonly Color Sidebar = Color.FromArgb(39, 42, 50);
-        internal static readonly Color SidebarActive = Color.FromArgb(28, 32, 40);
-        internal static readonly Color SidebarInk = Color.FromArgb(230, 234, 238);
-        internal static readonly Color SidebarMuted = Color.FromArgb(168, 177, 185);
-        internal static readonly Color SidebarLine = Color.FromArgb(60, 64, 74);
-        internal static readonly Color AccentText = Color.FromArgb(16, 66, 76);
-        internal static readonly Color AccentInk = Color.FromArgb(5, 111, 128);
-        internal static readonly Color Green = Color.FromArgb(32, 128, 88);
-        internal static readonly Color Red = Color.FromArgb(174, 58, 66);
-        internal static readonly Color Amber = Color.FromArgb(156, 103, 29);
+        internal static readonly Color Canvas = Color.FromArgb(32, 39, 47);
+        internal static readonly Color Surface = Color.FromArgb(41, 47, 55);
+        internal static readonly Color Field = Color.FromArgb(54, 61, 70);
+        internal static readonly Color Ink = Color.FromArgb(239, 243, 246);
+        internal static readonly Color Muted = Color.FromArgb(182, 193, 204);
+        internal static readonly Color Border = Color.FromArgb(76, 85, 95);
+        internal static readonly Color Divider = Color.FromArgb(58, 67, 77);
+        internal static readonly Color Accent = Color.FromArgb(98, 205, 238);
+        internal static readonly Color AccentHover = Color.FromArgb(128, 217, 243);
+        internal static readonly Color AccentPressed = Color.FromArgb(75, 171, 202);
+        internal static readonly Color Tint = Color.FromArgb(48, 65, 76);
+        internal static readonly Color Header = Color.FromArgb(21, 30, 38);
+        internal static readonly Color HeaderBrand = Color.FromArgb(32, 39, 47);
+        internal static readonly Color Sidebar = Color.FromArgb(21, 30, 38);
+        internal static readonly Color SidebarActive = Color.FromArgb(41, 57, 68);
+        internal static readonly Color SidebarInk = Ink;
+        internal static readonly Color SidebarMuted = Muted;
+        internal static readonly Color SidebarLine = Divider;
+        internal static readonly Color AccentText = Color.FromArgb(20, 35, 44);
+        internal static readonly Color AccentInk = Accent;
+        internal static readonly Color Green = Color.FromArgb(139, 217, 170);
+        internal static readonly Color Red = Color.FromArgb(241, 148, 148);
+        internal static readonly Color Amber = Color.FromArgb(243, 206, 120);
+        internal static readonly Color GridSurface = Color.FromArgb(38, 45, 52);
+        internal static readonly Color GridHeader = Color.FromArgb(48, 57, 66);
+        internal static readonly Color GridAlternate = Color.FromArgb(43, 50, 58);
+        internal static readonly Color GridSelection = Color.FromArgb(48, 65, 76);
+        internal static readonly Color ButtonHover = Color.FromArgb(65, 73, 83);
 
         internal static GraphicsPath RoundRect(Rectangle bounds, int radius)
         {
@@ -104,7 +109,7 @@ namespace WebJku
 
     internal class RoundedSurface : Panel
     {
-        internal int CornerRadius { get; set; } = 0;
+        internal int CornerRadius { get; set; } = 4;
         internal Color StrokeColor { get; set; } = DashboardTheme.Border;
 
         internal RoundedSurface()
@@ -174,13 +179,13 @@ namespace WebJku
                 ? (active || _hover ? DashboardTheme.SidebarActive : DashboardTheme.Sidebar)
                 : !Enabled ? DashboardTheme.Field
                 : strong ? (_pressed ? DashboardTheme.AccentPressed : _hover ? DashboardTheme.AccentHover : DashboardTheme.Accent)
-                : _pressed ? DashboardTheme.Tint : _hover ? DashboardTheme.Field : DashboardTheme.Surface;
+                : _pressed ? DashboardTheme.Tint : _hover ? DashboardTheme.ButtonHover : DashboardTheme.Field;
             Color ink = navigation ? (active ? Color.White : DashboardTheme.SidebarInk)
                 : !Enabled ? DashboardTheme.Muted : strong ? DashboardTheme.AccentText : DashboardTheme.Ink;
             var outside = Parent == null ? DashboardTheme.Canvas : Parent.BackColor;
             e.Graphics.Clear(outside);
             DashboardTheme.PaintRounded(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1),
-                1, fill, navigation || strong ? Color.Empty : DashboardTheme.Border);
+                4, fill, navigation || strong ? Color.Empty : DashboardTheme.Border);
             if (active)
                 using (var brush = new SolidBrush(DashboardTheme.Accent))
                     e.Graphics.FillRectangle(brush, 0, 2, 3, Math.Max(0, Height - 4));
@@ -190,7 +195,7 @@ namespace WebJku
             if (navigation)
             {
                 var iconSize = Math.Min(18, Math.Max(12, Height - 12));
-                DashboardTheme.DrawIcon(e.Graphics, NavigationIcon, new Rectangle(Math.Max(0, Width - iconSize - 12), (Height - iconSize) / 2, iconSize, iconSize), active ? DashboardTheme.Header : DashboardTheme.SidebarMuted);
+                DashboardTheme.DrawIcon(e.Graphics, NavigationIcon, new Rectangle(Math.Max(0, Width - iconSize - 12), (Height - iconSize) / 2, iconSize, iconSize), active ? DashboardTheme.Accent : DashboardTheme.SidebarMuted);
                 textBounds = new Rectangle(12, 0, Math.Max(0, Width - iconSize - 30), Height);
                 flags |= TextFormatFlags.Left;
             }

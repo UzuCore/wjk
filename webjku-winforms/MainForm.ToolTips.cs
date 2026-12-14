@@ -52,7 +52,8 @@ namespace WebJku
                 args.ToolTipSize = new Size(540, MeasureOAuthRefreshToolTipHeight(540));
             _oauthRefreshToolTip.Draw += (sender, args) =>
             {
-                args.Graphics.FillRectangle(Brushes.White, args.Bounds);
+                using (var background = new SolidBrush(DashboardTheme.Surface))
+                    args.Graphics.FillRectangle(background, args.Bounds);
                 using (var pen = new Pen(BorderColor))
                     args.Graphics.DrawRectangle(pen, 0, 0, Math.Max(0, args.Bounds.Width - 1), Math.Max(0, args.Bounds.Height - 1));
                 DrawOAuthRefreshToolTip(args.Graphics, args.Bounds);
@@ -165,7 +166,7 @@ namespace WebJku
             }
             using (var badgeFont = new Font("맑은 고딕", 8.5F, FontStyle.Bold))
                 TextRenderer.DrawText(graphics, number, badgeFont,
-                    new Rectangle(box.Left + 9, box.Top + 8, 22, 22), Color.White,
+                    new Rectangle(box.Left + 9, box.Top + 8, 22, 22), DashboardTheme.AccentText,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(graphics, title, headingFont,
                 new Rectangle(box.Left + 39, box.Top + 7, box.Width - 49, 21), TextColor,
@@ -192,7 +193,8 @@ namespace WebJku
             };
             _workProfileToolTip.Draw += (sender, args) =>
             {
-                args.Graphics.FillRectangle(Brushes.White, args.Bounds);
+                using (var background = new SolidBrush(DashboardTheme.Surface))
+                    args.Graphics.FillRectangle(background, args.Bounds);
                 using (var pen = new Pen(BorderColor))
                     args.Graphics.DrawRectangle(pen, 0, 0, Math.Max(0, args.Bounds.Width - 1), Math.Max(0, args.Bounds.Height - 1));
                 DrawWorkProfileToolTip(args.Graphics, args.Bounds);
@@ -268,7 +270,7 @@ namespace WebJku
                 var badge = new Rectangle(box.Left + 71, box.Top + 7, 42, 20);
                 using (var badgeBrush = new SolidBrush(DashboardTheme.Accent)) graphics.FillRectangle(badgeBrush, badge);
                 using (var badgeFont = new Font("맑은 고딕", 8F, FontStyle.Bold))
-                    TextRenderer.DrawText(graphics, "권장", badgeFont, badge, Color.White,
+                    TextRenderer.DrawText(graphics, "권장", badgeFont, badge, DashboardTheme.AccentText,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
             TextRenderer.DrawText(graphics, description, bodyFont,

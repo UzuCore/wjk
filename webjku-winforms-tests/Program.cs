@@ -349,6 +349,15 @@ namespace WebJku.Tests
                         var diagnostics = DashboardField<DataGridView>(form, "_diagnostics");
                         var rules = DashboardField<DataGridView>(form, "_pathRules");
                         Assert(pages.Length == 5 && nav.Count == 5, "exactly five original pages");
+                        Assert(form.BackColor == DashboardTheme.Canvas && form.ForeColor == DashboardTheme.Ink &&
+                            endpoint.ForeColor == DashboardTheme.Ink && token.ForeColor == DashboardTheme.Ink,
+                            "dark theme input foreground and background are explicit");
+                        Assert(new[] { sessions, connections, diagnostics, rules }.All(g =>
+                            g.BackgroundColor == DashboardTheme.GridSurface &&
+                            g.DefaultCellStyle.ForeColor == DashboardTheme.Ink &&
+                            g.DefaultCellStyle.SelectionForeColor == DashboardTheme.Ink &&
+                            g.DefaultCellStyle.SelectionBackColor == DashboardTheme.GridSelection),
+                            "dark theme tables and selected rows preserve legibility");
                         Assert(new[] { sessions, connections, diagnostics, rules }.All(g =>
                             g.ColumnHeadersVisible && g.Columns.Cast<DataGridViewColumn>().All(c => c.Visible)),
                             "original full tables are the default; no split detail view");

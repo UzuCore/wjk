@@ -56,7 +56,7 @@ namespace WebJku
         private static readonly Color SidebarSelectedColor = DashboardTheme.Accent;
         private static readonly Color WorkAreaColor = DashboardTheme.Canvas;
         private static readonly Color BorderColor = DashboardTheme.Border;
-        private static readonly Color HeaderColor = DashboardTheme.Field;
+        private static readonly Color HeaderColor = DashboardTheme.GridHeader;
         private static readonly Color TextColor = DashboardTheme.Ink;
         private readonly Label _pageDescription = new Label();
         private readonly Label[] _metricValues = { new Label(), new Label(), new Label() };
@@ -129,6 +129,7 @@ namespace WebJku
             FormBorderStyle = FormBorderStyle.None;
             Font = new Font("맑은 고딕", 9F, FontStyle.Regular, GraphicsUnit.Point);
             BackColor = WorkAreaColor;
+            ForeColor = TextColor;
             try { Icon = Icon.ExtractAssociatedIcon(typeof(MainForm).Assembly.Location); } catch { }
 
             BuildLayout();

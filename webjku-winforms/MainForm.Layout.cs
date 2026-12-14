@@ -285,7 +285,7 @@ namespace WebJku
                 using (var brush = new SolidBrush(DashboardTheme.HeaderBrand))
                     args.Graphics.FillRectangle(brush, 0, 0, 190, titleBar.Height);
                 var titleBounds = new Rectangle(20, 0, Math.Max(0, titleBar.ClientSize.Width - 24 - controls.Width), titleBar.ClientSize.Height - 1);
-                TextRenderer.DrawText(args.Graphics, Text, titleBar.Font, titleBounds, DashboardTheme.AccentText,
+                TextRenderer.DrawText(args.Graphics, Text, titleBar.Font, titleBounds, DashboardTheme.Ink,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
                 using (var pen = new Pen(DashboardTheme.HeaderBrand))
                     args.Graphics.DrawLine(pen, 0, titleBar.Height - 1, titleBar.Width, titleBar.Height - 1);
@@ -305,7 +305,7 @@ namespace WebJku
                 Padding = new Padding(0),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = DashboardTheme.Header,
-                ForeColor = DashboardTheme.AccentText,
+                ForeColor = DashboardTheme.Ink,
                 Font = new Font("Segoe MDL2 Assets", 9F, FontStyle.Regular),
                 TextAlign = ContentAlignment.MiddleCenter,
                 UseVisualStyleBackColor = false,
@@ -321,7 +321,7 @@ namespace WebJku
             if (closeButton)
             {
                 button.MouseEnter += (sender, args) => button.ForeColor = Color.White;
-                button.MouseLeave += (sender, args) => button.ForeColor = DashboardTheme.AccentText;
+                button.MouseLeave += (sender, args) => button.ForeColor = DashboardTheme.Ink;
             }
             button.Click += action;
             return button;
@@ -448,7 +448,7 @@ namespace WebJku
             layout.Controls.Add(menu, 0, 2);
 
             var statusCard = new RoundedSurface { Dock = DockStyle.Fill, Margin = new Padding(0, 5, 0, 0),
-                BackColor = DashboardTheme.SidebarActive, Padding = new Padding(8, 9, 8, 8), CornerRadius = 1, StrokeColor = DashboardTheme.SidebarLine };
+                BackColor = DashboardTheme.SidebarActive, Padding = new Padding(8, 9, 8, 8), CornerRadius = 4, StrokeColor = DashboardTheme.SidebarLine };
             var status = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0),
                 ColumnCount = 2, RowCount = 2, BackColor = DashboardTheme.SidebarActive };
             status.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 23));
@@ -503,7 +503,7 @@ namespace WebJku
             {
                 strip.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3));
                 var card = new RoundedSurface { Dock = DockStyle.Fill, Margin = new Padding(i == 0 ? 0 : 5, 0, i == 2 ? 0 : 5, 0),
-                    Padding = new Padding(12, 6, 12, 6), CornerRadius = 1 };
+                    Padding = new Padding(12, 6, 12, 6), CornerRadius = 4 };
                 int metric = i;
                 card.Paint += (sender, args) =>
                 {
@@ -719,6 +719,7 @@ namespace WebJku
             _authority.Dock = DockStyle.Fill;
             _authority.ReadOnly = true;
             _authority.BackColor = DashboardTheme.Surface;
+            _authority.ForeColor = TextColor;
             _authority.BorderStyle = BorderStyle.None;
             _authority.Font = new Font("맑은 고딕", 10F);
             var authorityFrame = new FlatInputPanel(BorderColor, new Padding(9))

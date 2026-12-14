@@ -15,7 +15,7 @@ namespace WebJku
         internal FlatInputPanel(Color borderColor, Padding padding)
         {
             StrokeColor = borderColor;
-            CornerRadius = 1;
+            CornerRadius = 4;
             BackColor = DashboardTheme.Field;
             _normalColor = BackColor;
             Padding = padding;
@@ -23,7 +23,7 @@ namespace WebJku
 
         protected override void OnEnabledChanged(EventArgs args)
         {
-            if (!Enabled) { _normalColor = BackColor; BackColor = SystemColors.Control; }
+            if (!Enabled) { _normalColor = BackColor; BackColor = DashboardTheme.Canvas; }
             else BackColor = _normalColor;
             base.OnEnabledChanged(args);
             Invalidate();

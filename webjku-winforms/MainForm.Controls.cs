@@ -18,15 +18,18 @@ namespace WebJku
         {
             var combo = sender as ComboBox;
             if (combo == null || args.Index < 0 || args.Index >= combo.Items.Count) return;
-            args.DrawBackground();
+            bool selected = (args.State & DrawItemState.Selected) != 0;
+            using (var brush = new SolidBrush(selected ? DashboardTheme.GridSelection : DashboardTheme.Field))
+                args.Graphics.FillRectangle(brush, args.Bounds);
             var bounds = new Rectangle(args.Bounds.X + 4, args.Bounds.Y, Math.Max(0, args.Bounds.Width - 8), args.Bounds.Height);
             TextRenderer.DrawText(args.Graphics, combo.Items[args.Index].ToString(), combo.Font, bounds,
-                args.ForeColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                DashboardTheme.Ink, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             args.DrawFocusRectangle();
         }
 
         private static Control FlatInputFor(TextBox input)
         {
+            input.ForeColor = TextColor;
             input.Dock = DockStyle.Fill;
             input.Margin = new Padding(0);
             var frame = new FlatInputPanel(BorderColor) { BackColor = DashboardTheme.Field,
@@ -42,7 +45,7 @@ namespace WebJku
             content.Dock = DockStyle.Fill;
             content.Margin = new Padding(0);
             var frame = new FlatInputPanel(BorderColor, new Padding(4)) {
-                BackColor = DashboardTheme.Surface, CornerRadius = 1,
+                BackColor = DashboardTheme.Surface, CornerRadius = 4,
                 Dock = DockStyle.Fill,
                 Margin = new Padding(0)
             };
@@ -95,7 +98,7 @@ namespace WebJku
                 MultiSelect = false,
                 AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None,
                 AutoGenerateColumns = false,
-                BackgroundColor = SystemColors.Window,
+                BackgroundColor = DashboardTheme.GridSurface,
                 BorderStyle = BorderStyle.None,
                 GridColor = DashboardTheme.Divider,
                 EnableHeadersVisualStyles = false,
@@ -109,14 +112,15 @@ namespace WebJku
             grid.ColumnHeadersDefaultCellStyle.ForeColor = TextColor;
             grid.ColumnHeadersDefaultCellStyle.Font = new Font("맑은 고딕", 9F, FontStyle.Bold);
             grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = HeaderColor;
+            grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = TextColor;
             grid.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
             grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(5, 0, 5, 0);
             grid.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
-            grid.DefaultCellStyle.BackColor = Color.White;
+            grid.DefaultCellStyle.BackColor = DashboardTheme.GridSurface;
             grid.DefaultCellStyle.ForeColor = TextColor;
-            grid.DefaultCellStyle.SelectionBackColor = DashboardTheme.Header;
-            grid.AlternatingRowsDefaultCellStyle.BackColor = DashboardTheme.Field;
-            grid.DefaultCellStyle.SelectionForeColor = DashboardTheme.AccentText;
+            grid.DefaultCellStyle.SelectionBackColor = DashboardTheme.GridSelection;
+            grid.AlternatingRowsDefaultCellStyle.BackColor = DashboardTheme.GridAlternate;
+            grid.DefaultCellStyle.SelectionForeColor = DashboardTheme.Ink;
             grid.DefaultCellStyle.Padding = new Padding(3, 0, 3, 0);
             grid.CellPainting += PaintGridHeader;
             grid.CellFormatting += FormatGridStatus;
