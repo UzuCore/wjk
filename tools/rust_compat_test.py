@@ -62,6 +62,9 @@ class Server:
                 ),
                 encoding="utf-8",
             )
+        return self.start()
+
+    def start(self) -> "Server":
         environment = dict(os.environ)
         environment["WEBJK_ROOT"] = str(self.root)
         environment["WEBJK_TOOL_MODE"] = self.mode
@@ -1263,7 +1266,98 @@ async def exercise_transfer_and_argv(session: ClientSession, root: Path, mode: s
         assert not status.is_error, status
         job = status.structured_content
     assert job["status"] == "timed_out" and job["timed_out"] is True, job
+    await exercise_terminal(session, root, mode, digest)
+    await exercise_project_analysis(session, root, mode)
     print(f"Phase04 {mode}: 128MiB transfer, SHA256/ADS/directory time, replay, direct argv, runtime deadline PASS", flush=True)
+
+
+async def exercise_project_analysis(session: ClientSession, root: Path, mode: str) -> None:
+    fixture = root / "analysis-fixture"
+    (fixture / "src").mkdir(parents=True, exist_ok=True)
+    (fixture / "target").mkdir(exist_ok=True)
+    (fixture / "Cargo.toml").write_text("[package]\nname='analysis-fixture'\n", encoding="utf-8")
+    (fixture / "src" / "lib.rs").write_text("pub struct Example;\npub async fn run() {}\n", encoding="utf-8")
+    (fixture / "src" / "main.py").write_text("class Example:\n    async def work(self): pass\n", encoding="utf-8")
+    (fixture / "target" / "generated.rs").write_text("fn generated() {}", encoding="utf-8")
+    result = await session.call_tool("open_workspace", {"path":str(fixture),"analyze_project":True,"analysis_max_symbols":100,"analysis_max_chars":10000})
+    assert not result.is_error, result
+    overview = result.structured_content["project_analysis"]
+    assert overview["languages"]["Rust"] == 1 and overview["languages"]["Python"] == 1, overview
+    assert {s["name"] for s in overview["symbols"]} == {"Example", "run", "work"}, overview
+    assert len(overview["symbols"]) == 4 and overview["skipped_generated"] == 1, overview
+    assert "Cargo.toml" in overview["manifests"], overview
+    batch = await session.call_tool("read_text_files", {"requests":[{"kind":"project","path":str(fixture),"analysis_max_symbols":1,"max_chars":3000}],"max_total_chars":5000})
+    assert not batch.is_error and batch.structured_content["succeeded"] == 1, batch
+    limited = batch.structured_content["results"][0]["result"]
+    assert len(limited["symbols"]) == 1 and limited["symbols_truncated"], limited
+    assert batch.structured_content["returned_chars"] <= 5000, batch
+    print(f"Project analysis {mode} PASS: manifests, languages, lexical declarations, generated exclusion, mixed batch bounds", flush=True)
+
+
+async def exercise_terminal(session: ClientSession, root: Path, mode: str, digest: str | None) -> None:
+    start_tool = "exec_command" if mode == "compact" else "start_process"
+    control = "process_control" if mode == "compact" else "process_status"
+    launch = {"program":sys.executable, "cwd":str(root), "terminal":True,
+              "columns":80, "rows":24, "max_runtime_seconds":25}
+    if mode == "compact":
+        launch["background"] = True
+    if digest:
+        launch["instructions_digest"] = digest
+    code = ("import os,sys; print('PTY_READY', flush=True); "
+            "print('PTY_TTY='+str(sys.stdin.isatty() and sys.stdout.isatty()), flush=True); "
+            "print('PTY_ENV='+str('OPENAI_API_KEY' not in os.environ), flush=True); "
+            "line=input(); print('PTY_INPUT='+line, flush=True)")
+    started = await session.call_tool(start_tool, dict(launch, arguments=["-u","-c",code]))
+    assert not started.is_error, started
+    row = started.structured_content
+    assert row["terminal"] is True and row["process_isolation"] == "job_object", row
+    pid = row["process_id"]
+    deadline = anyio.current_time() + 12
+    while True:
+        status = await session.call_tool(control, {"action":"status", "process_id":pid,"output_cursor":0})
+        assert not status.is_error, status
+        row = status.structured_content
+        if "PTY_ENV=True" in row["output"]:
+            assert "PTY_TTY=True" in row["output"], row
+            break
+        assert row["status"] == "running" and anyio.current_time() < deadline, row
+        await anyio.sleep(.05)
+    resized = await session.call_tool(control, {"action":"resize","process_id":pid,"columns":100,"rows":37})
+    assert not resized.is_error and resized.structured_content["columns"] == 100 and resized.structured_content["rows"] == 37, resized
+    sent = await session.call_tool(control, {"action":"input","process_id":pid,"input":"probe 한글\r"})
+    assert not sent.is_error and sent.structured_content["stdin_write_complete"], sent
+    deadline = anyio.current_time() + 10
+    while True:
+        status = await session.call_tool(control, {"action":"status","process_id":pid,"output_cursor":0})
+        assert not status.is_error, status
+        row = status.structured_content
+        if row["status"] != "running":
+            assert row["status"] == "completed" and "PTY_INPUT=probe 한글" in row["output"] and "\x1b" in row["output"], row
+            break
+        assert anyio.current_time() < deadline, row
+        await anyio.sleep(.05)
+    timed = await session.call_tool(start_tool, dict(launch, arguments=["-c","import time; time.sleep(30)"], max_runtime_seconds=1))
+    assert not timed.is_error, timed
+    pid = timed.structured_content["process_id"]
+    deadline = anyio.current_time() + 10
+    while True:
+        status = await session.call_tool(control, {"action":"status","process_id":pid})
+        assert not status.is_error, status
+        row = status.structured_content
+        if row["status"] != "running":
+            assert row["status"] == "timed_out" and row["stdin_open"] is False, row
+            break
+        assert anyio.current_time() < deadline, row
+        await anyio.sleep(.1)
+    started = await session.call_tool(start_tool, dict(launch, arguments=["-c","import time; time.sleep(30)"]))
+    assert not started.is_error, started
+    pid = started.structured_content["process_id"]
+    stop_args = {"process_id":pid}
+    if mode == "compact":
+        stop_args["action"] = "stop"
+    stopped = await session.call_tool("process_control" if mode == "compact" else "stop_process", stop_args)
+    assert not stopped.is_error and stopped.structured_content["status"] == "stopped", stopped
+    print(f"ConPTY {mode} PASS: actual console, sanitized environment, Unicode input, VT, resize, timeout, stop", flush=True)
 
 
 async def exercise_full(server: Server) -> None:
@@ -1652,6 +1746,60 @@ async def exercise_graceful_shutdown(server: Server) -> None:
     assert not (server.data / "wejksv.pid").exists()
 
 
+async def exercise_transfer_recovery(server: Server) -> None:
+    source = server.root / "crash-source"
+    source.mkdir()
+    destination = server.root / "crash-destination"
+    destination.write_bytes(b"previous destination")
+    # Many files keep the real staging operation active without allocating
+    # gigabytes or relying on a production crash-injection switch.
+    for index in range(5000):
+        (source / f"{index:05}.bin").write_bytes(b"x" * 1024)
+    async with httpx2.AsyncClient(timeout=30) as http:
+        async with streamable_http_client(f"{server.base}/wjk", http_client=http, terminate_on_close=False) as (r, w):
+            async with ClientSession(r, w) as session:
+                await session.initialize()
+                result = await session.call_tool("path_operation", {
+                    "operation": "copy", "path": str(source), "destination": str(destination),
+                    "overwrite": True, "transfer_action": "start", "request_id": "phase05b-real-crash"
+                })
+                assert not result.is_error, result
+    deadline = anyio.current_time() + 15
+    while not list(server.root.glob(".webjk-copy-*")):
+        assert anyio.current_time() < deadline, "real copy never entered staging"
+        await anyio.sleep(.005)
+    assert server.process is not None
+    server.process.kill()
+    await anyio.to_thread.run_sync(server.process.wait, 8)
+    assert destination.read_bytes() == b"previous destination"
+    assert len(list(source.iterdir())) == 5000
+    server.start()
+    async with httpx2.AsyncClient(timeout=30) as http:
+        health = (await http.get(f"{server.base}/healthz")).json()
+        assert health["interrupted_transfer"]["pending"] is True, health
+        assert "record" not in health["interrupted_transfer"], health
+        async with streamable_http_client(f"{server.base}/wjk", http_client=http, terminate_on_close=False) as (r, w):
+            async with ClientSession(r, w) as session:
+                await session.initialize()
+                status = await session.call_tool("path_operation", {"transfer_action":"recovery_status"})
+                assert not status.is_error and status.structured_content["pending"], status
+                record = status.structured_content["record"]
+                assert record["phase"] == "preparing", record
+                denied = await session.call_tool("path_operation", {"operation":"mkdir", "path":str(server.root / "blocked")})
+                assert denied.is_error and not (server.root / "blocked").exists(), denied
+                recovered = await session.call_tool("path_operation", {"transfer_action":"recover", "recovery_id":record["recovery_id"]})
+                assert not recovered.is_error and recovered.structured_content["pending"], recovered
+                retained = recovered.structured_content["retained_artifacts"]
+                assert record["stage_path"] in retained, recovered
+                ack = await session.call_tool("path_operation", {"transfer_action":"acknowledge","recovery_id":record["recovery_id"]})
+                assert not ack.is_error and not ack.structured_content["pending"], ack
+                assert all(Path(p).exists() for p in retained)
+                assert destination.read_bytes() == b"previous destination"
+                permitted = await session.call_tool("path_operation", {"operation":"mkdir", "path":str(server.root / "unblocked")})
+                assert not permitted.is_error, permitted
+    print("Transfer recovery PASS: real server killed during staging, restart, mutation gate, explicit acknowledgment and original preservation")
+
+
 async def run(executable: Path, expected_version: str) -> None:
     with tempfile.TemporaryDirectory(prefix="webjk-rust-compat-") as temporary:
         base = Path(temporary)
@@ -1663,6 +1811,8 @@ async def run(executable: Path, expected_version: str) -> None:
             await exercise_full(server)
         with Server(executable, base / "oauth", oauth=True) as server:
             await exercise_oauth(server)
+        with Server(executable, base / "transfer-recovery") as server:
+            await exercise_transfer_recovery(server)
         with Server(executable, base / "shutdown") as server:
             await exercise_sse_resume(server)
             await exercise_cancel_and_idle_shutdown(server)

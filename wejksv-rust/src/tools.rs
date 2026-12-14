@@ -1,8 +1,10 @@
 mod process;
+pub(crate) mod project_analysis;
 mod search_json;
 mod search_sessions;
 pub(crate) mod security;
 mod text_window;
+pub(crate) mod transfer_recovery;
 pub(crate) mod transfers;
 use crate::{
     config::PathRule,
@@ -15,6 +17,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use parking_lot::Mutex;
 use path_clean::PathClean;
 pub(crate) use process::Launch;
+pub(crate) use process::terminal_available;
 use process::{
     Capture, NoWindow, Utf8StreamDecoder, command_limited, drain_capture, finish_limited_child,
     git_piece, sanitize_env, spawn_capture, spawn_managed,
@@ -236,6 +239,7 @@ pub struct Paths {
     workspaces: Arc<Workspaces>,
     edits: Arc<EditHistory>,
     pub(crate) recovery: Arc<crate::recovery::Recovery>,
+    pub(crate) transfer_recovery: Arc<transfer_recovery::Recovery>,
     path_rules: Arc<Vec<PathRule>>,
     directory_snapshots: Arc<DirectorySnapshots>,
     search_sessions: Arc<search_sessions::SearchSessions>,
@@ -430,6 +434,9 @@ impl Paths {
             recovery: Arc::new(crate::recovery::Recovery::load(
                 state_dir.join("interrupted-edit.bin"),
             )),
+            transfer_recovery: Arc::new(transfer_recovery::Recovery::load(
+                state_dir.join("interrupted-transfer.json"),
+            )),
             path_rules: Arc::new(path_rules),
             directory_snapshots: Arc::new(DirectorySnapshots::default()),
             search_sessions: Arc::new(search_sessions::SearchSessions::default()),
@@ -555,6 +562,7 @@ impl Paths {
 
     pub fn require_write(&self, path: &Path) -> Result<()> {
         self.recovery.require_not_reserved(path)?;
+        self.transfer_recovery.require_not_reserved(path)?;
         if self.allowed(path, true) {
             return Ok(());
         }
@@ -567,6 +575,7 @@ impl Paths {
     fn require_subtree(&self, root: &Path, write: bool) -> Result<()> {
         if write {
             self.require_write(root)?;
+            self.transfer_recovery.require_subtree_not_reserved(root)?;
         } else {
             self.require_read(root)?;
         }
@@ -701,6 +710,14 @@ impl Paths {
         })
     }
     pub fn open_workspace(&self, value: &str, first_page_entries: Option<usize>) -> Result<Value> {
+        self.open_workspace_options(value, first_page_entries, None)
+    }
+    pub fn open_workspace_options(
+        &self,
+        value: &str,
+        first_page_entries: Option<usize>,
+        analysis: Option<project_analysis::Options>,
+    ) -> Result<Value> {
         if !self.workspaces.store.available() {
             bail!("workspace storage unavailable; existing state preserved")
         }
@@ -754,7 +771,17 @@ impl Paths {
         if let Some(page) = first_page {
             workspace["first_page"] = page;
         }
+        if let Some(options) = analysis {
+            workspace["project_analysis"] = project_analysis::inspect(self, value, options)?;
+        }
         Ok(workspace)
+    }
+    pub(crate) fn inspect_project(
+        &self,
+        value: &str,
+        options: project_analysis::Options,
+    ) -> Result<Value> {
+        project_analysis::inspect(self, value, options)
     }
     fn workspace_for(&self, value: Option<&str>) -> Option<WorkspaceRecord> {
         if !self.workspaces.store.available() {
@@ -1385,7 +1412,15 @@ impl Paths {
         overwrite: bool,
         digest: Option<&str>,
     ) -> Result<Value> {
-        self.copy_with_progress(src, dst, overwrite, digest, None, security::Mode::Inherit)
+        self.copy_with_progress(
+            src,
+            dst,
+            overwrite,
+            digest,
+            None,
+            security::Mode::Inherit,
+            "test-owner",
+        )
     }
     pub(crate) fn copy_with_progress(
         &self,
@@ -1395,6 +1430,7 @@ impl Paths {
         digest: Option<&str>,
         progress: Option<&transfers::Transfer>,
         security_mode: security::Mode,
+        owner: &str,
     ) -> Result<Value> {
         if let Some(job) = progress {
             job.phase("scanning")?;
@@ -1421,45 +1457,53 @@ impl Paths {
         if let Some(p) = destination.parent() {
             fs::create_dir_all(p)?
         }
-        let stage = CopyStage::with_progress(&source, &destination, progress)?;
-        security::copy_tree(&source, &stage.payload, security_mode, progress)?;
-        self.require_read(&source)?;
-        self.require_write(&destination)?;
-        self.require_nonoverlapping_paths(&source, &destination)?;
-        self.require_context(&[src, dst], &[source.clone(), destination.clone()], digest)?;
-        if source.is_dir() {
-            self.require_subtree(&source, false)?;
-            self.require_subtree(&destination, true)?;
-        }
-        if destination.is_dir() {
-            self.require_subtree(&destination, true)?;
-        }
-        security::verify_tree(&source, &stage.payload, security_mode, progress)?;
-        if let Some(job) = progress {
-            job.begin_publish()?;
-        }
-        let backup = backup_existing(&destination, overwrite)?;
-        if let Err(error) = publish_new_path(&stage.payload, &destination) {
-            restore_backup(&destination, backup.as_deref())?;
-            return Err(error.into());
-        }
-        let mut result = json!({"source":source.display().to_string(),"destination":destination.display().to_string(),"copied":true});
-        if security_mode != security::Mode::Inherit {
-            result["security_mode"] = json!(security_mode.name());
-            if let Err(error) = security::verify_tree(&source, &destination, security_mode, None) {
-                result["security_verified"] = json!(false);
-                result["warning"] = json!(format!(
-                    "copy published; security verification failed: {error}"
-                ));
-                if let Some(backup) = backup {
-                    result["preserved_backup"] = json!(backup);
-                }
-                return Ok(result);
+        let mut transaction =
+            self.transfer_recovery
+                .begin(self, owner, "copy", &source, &destination)?;
+        let result = (|| -> Result<Value> {
+            let stage = CopyStage::with_root(&source, transaction.stage(), progress)?;
+            security::copy_tree(&source, &stage.payload, security_mode, progress)?;
+            self.require_read(&source)?;
+            self.require_write(&destination)?;
+            self.require_nonoverlapping_paths(&source, &destination)?;
+            self.require_context(&[src, dst], &[source.clone(), destination.clone()], digest)?;
+            if source.is_dir() {
+                self.require_subtree(&source, false)?;
+                self.require_subtree(&destination, true)?;
             }
-            result["security_verified"] = json!(true);
-        }
-        finish_backup(&mut result, backup.as_deref());
-        Ok(result)
+            if destination.is_dir() {
+                self.require_subtree(&destination, true)?;
+            }
+            security::verify_tree(&source, &stage.payload, security_mode, progress)?;
+            if let Some(job) = progress {
+                job.begin_publish()?;
+            }
+            let backup = transaction.prepare_publish(&stage.payload, overwrite)?;
+            if let Err(error) = transaction.publish(&stage.payload) {
+                transaction.restore_backup(backup.as_deref())?;
+                return Err(error);
+            }
+            let mut result = json!({"source":source.display().to_string(),"destination":destination.display().to_string(),"copied":true});
+            if security_mode != security::Mode::Inherit {
+                result["security_mode"] = json!(security_mode.name());
+                if let Err(error) =
+                    security::verify_tree(&source, &destination, security_mode, None)
+                {
+                    result["security_verified"] = json!(false);
+                    result["warning"] = json!(format!(
+                        "copy published; security verification failed: {error}"
+                    ));
+                    if let Some(backup) = backup {
+                        result["preserved_backup"] = json!(backup);
+                    }
+                    return Ok(result);
+                }
+                result["security_verified"] = json!(true);
+            }
+            transaction.finish_backup(&mut result, backup.as_deref());
+            Ok(result)
+        })();
+        transaction.finish(result)
     }
     #[cfg(test)]
     pub fn move_path(
@@ -1469,7 +1513,15 @@ impl Paths {
         overwrite: bool,
         digest: Option<&str>,
     ) -> Result<Value> {
-        self.move_with_progress(src, dst, overwrite, digest, None, security::Mode::Inherit)
+        self.move_with_progress(
+            src,
+            dst,
+            overwrite,
+            digest,
+            None,
+            security::Mode::Inherit,
+            "test-owner",
+        )
     }
     pub(crate) fn move_with_progress(
         &self,
@@ -1479,6 +1531,7 @@ impl Paths {
         digest: Option<&str>,
         progress: Option<&transfers::Transfer>,
         security_mode: security::Mode,
+        owner: &str,
     ) -> Result<Value> {
         if let Some(job) = progress {
             job.phase("scanning")?;
@@ -1507,107 +1560,124 @@ impl Paths {
         if let Some(p) = destination.parent() {
             fs::create_dir_all(p)?
         }
-        let mut result = json!({"source":source.display().to_string(),"destination":destination.display().to_string(),"moved":true});
-        #[cfg(windows)]
-        let cross_volume = !same_volume(
-            &source,
-            destination.parent().context("missing destination parent")?,
-        )?;
-        #[cfg(not(windows))]
-        let cross_volume = false;
-        if !cross_volume {
-            if let Some(job) = progress {
-                job.begin_publish()?;
-            }
-            let backup = backup_existing(&destination, overwrite)?;
-            match publish_new_path(&source, &destination) {
-                Ok(()) => {
-                    if security_mode != security::Mode::Inherit {
-                        result["security_mode"] = json!(security_mode.name());
-                        result["security_method"] = json!("native_rename");
-                    }
-                    finish_backup(&mut result, backup.as_deref());
-                    return Ok(result);
+        let mut transaction =
+            self.transfer_recovery
+                .begin(self, owner, "move", &source, &destination)?;
+        let result = (|| -> Result<Value> {
+            let mut result = json!({"source":source.display().to_string(),"destination":destination.display().to_string(),"moved":true});
+            #[cfg(windows)]
+            let cross_volume = !same_volume(
+                &source,
+                destination.parent().context("missing destination parent")?,
+            )?;
+            #[cfg(not(windows))]
+            let cross_volume = false;
+            if !cross_volume {
+                if let Some(job) = progress {
+                    job.begin_publish()?;
                 }
-                Err(error) => {
-                    restore_backup(&destination, backup.as_deref())?;
-                    #[cfg(windows)]
-                    if error.raw_os_error() == Some(17) {
-                        // A mount boundary changed after detection. Restore the
-                        // destination before starting a potentially long copy.
-                        if let Some(job) = progress {
-                            job.resume_copy()?;
+                let backup = transaction.prepare_publish(&source, overwrite)?;
+                match transaction.publish(&source) {
+                    Ok(()) => {
+                        if security_mode != security::Mode::Inherit {
+                            result["security_mode"] = json!(security_mode.name());
+                            result["security_method"] = json!("native_rename");
                         }
-                    } else {
-                        return Err(error.into());
+                        transaction.finish_backup(&mut result, backup.as_deref());
+                        return Ok(result);
                     }
-                    #[cfg(not(windows))]
-                    return Err(error.into());
-                }
-            }
-        }
-        #[cfg(windows)]
-        {
-            let stage = CopyStage::with_progress(&source, &destination, progress)?;
-            security::copy_tree(&source, &stage.payload, security_mode, progress)?;
-            if let Some(job) = progress {
-                job.phase("verifying")?;
-            }
-            let manifest = tree_manifest_checked(&stage.payload, progress, security_mode)?;
-            if tree_manifest_checked(&source, progress, security_mode)? != manifest {
-                bail!("source changed while copying across volumes");
-            }
-            // Do not move the previous destination away until all slow I/O and
-            // validation have succeeded. Recheck the authorization boundary.
-            self.require_read(&source)?;
-            self.require_write(&source)?;
-            self.require_write(&destination)?;
-            self.require_nonoverlapping_paths(&source, &destination)?;
-            self.require_context(&[src, dst], &[source.clone(), destination.clone()], digest)?;
-            if source.is_dir() {
-                self.require_subtree(&source, false)?;
-                self.require_subtree(&source, true)?;
-                self.require_subtree(&destination, true)?;
-            }
-            if destination.is_dir() {
-                self.require_subtree(&destination, true)?;
-            }
-            if let Some(job) = progress {
-                job.begin_publish()?;
-            }
-            let backup = backup_existing(&destination, overwrite)?;
-            if let Err(error) = publish_new_path(&stage.payload, &destination) {
-                restore_backup(&destination, backup.as_deref())?;
-                return Err(error.into());
-            }
-            if security_mode != security::Mode::Inherit {
-                result["security_mode"] = json!(security_mode.name());
-            }
-            match finish_cross_volume_move(&source, &destination, &manifest, security_mode) {
-                Ok(()) => {
-                    if security_mode != security::Mode::Inherit {
-                        result["security_verified"] = json!(true);
-                    }
-                    finish_backup(&mut result, backup.as_deref());
-                }
-                Err(error) => {
-                    result["moved"] = json!(false);
-                    result["copied"] = json!(true);
-                    if security_mode != security::Mode::Inherit {
-                        result["security_verified"] = json!(false);
-                    }
-                    result["warning"] = json!(format!(
-                        "copy completed; source cleanup deferred: {error}; destination kept"
-                    ));
-                    if let Some(backup) = backup {
-                        result["preserved_backup"] = json!(backup);
+                    Err(error) => {
+                        transaction.restore_backup(backup.as_deref())?;
+                        #[cfg(windows)]
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .and_then(std::io::Error::raw_os_error)
+                            == Some(17)
+                        {
+                            // A mount boundary changed after detection. Restore the
+                            // destination before starting a potentially long copy.
+                            if let Some(job) = progress {
+                                job.resume_copy()?;
+                            }
+                            transaction.reset()?;
+                        } else {
+                            return Err(error);
+                        }
+                        #[cfg(not(windows))]
+                        return Err(error);
                     }
                 }
             }
-            Ok(result)
-        }
-        #[cfg(not(windows))]
-        bail!("cross-volume move unsupported")
+            #[cfg(windows)]
+            {
+                let stage = CopyStage::with_root(&source, transaction.stage(), progress)?;
+                security::copy_tree(&source, &stage.payload, security_mode, progress)?;
+                if let Some(job) = progress {
+                    job.phase("verifying")?;
+                }
+                let manifest = tree_manifest_checked(&stage.payload, progress, security_mode)?;
+                if tree_manifest_checked(&source, progress, security_mode)? != manifest {
+                    bail!("source changed while copying across volumes");
+                }
+                // Do not move the previous destination away until all slow I/O and
+                // validation have succeeded. Recheck the authorization boundary.
+                self.require_read(&source)?;
+                self.require_write(&source)?;
+                self.require_write(&destination)?;
+                self.require_nonoverlapping_paths(&source, &destination)?;
+                self.require_context(&[src, dst], &[source.clone(), destination.clone()], digest)?;
+                if source.is_dir() {
+                    self.require_subtree(&source, false)?;
+                    self.require_subtree(&source, true)?;
+                    self.require_subtree(&destination, true)?;
+                }
+                if destination.is_dir() {
+                    self.require_subtree(&destination, true)?;
+                }
+                if let Some(job) = progress {
+                    job.begin_publish()?;
+                }
+                let backup = transaction.prepare_publish(&stage.payload, overwrite)?;
+                if let Err(error) = transaction.publish(&stage.payload) {
+                    transaction.restore_backup(backup.as_deref())?;
+                    return Err(error);
+                }
+                if security_mode != security::Mode::Inherit {
+                    result["security_mode"] = json!(security_mode.name());
+                }
+                match finish_cross_volume_move(
+                    &source,
+                    &destination,
+                    &manifest,
+                    security_mode,
+                    Some(&mut transaction),
+                ) {
+                    Ok(()) => {
+                        if security_mode != security::Mode::Inherit {
+                            result["security_verified"] = json!(true);
+                        }
+                        transaction.finish_backup(&mut result, backup.as_deref());
+                    }
+                    Err(error) => {
+                        result["moved"] = json!(false);
+                        result["copied"] = json!(true);
+                        if security_mode != security::Mode::Inherit {
+                            result["security_verified"] = json!(false);
+                        }
+                        result["warning"] = json!(format!(
+                            "copy completed; source cleanup deferred: {error}; destination kept"
+                        ));
+                        if let Some(backup) = backup {
+                            result["preserved_backup"] = json!(backup);
+                        }
+                    }
+                }
+                Ok(result)
+            }
+            #[cfg(not(windows))]
+            bail!("cross-volume move unsupported")
+        })();
+        transaction.finish(result)
     }
     pub fn delete(
         &self,
@@ -2029,6 +2099,7 @@ impl Paths {
         edit_id: Option<&str>,
         digest: Option<&str>,
     ) -> Result<Value> {
+        self.transfer_recovery.require_clear()?;
         if let Some(id) = edit_id.filter(|id| id.starts_with("recovery-")) {
             return self.recovery.recover(self, owner, id, digest);
         }
@@ -2449,6 +2520,7 @@ fn publish_new_path(source: &Path, destination: &Path) -> std::io::Result<()> {
         fs::rename(source, destination)
     }
 }
+#[cfg(test)]
 fn backup_existing(path: &Path, overwrite: bool) -> Result<Option<PathBuf>> {
     if !path_lexists(path) {
         return Ok(None);
@@ -2464,6 +2536,7 @@ fn backup_existing(path: &Path, overwrite: bool) -> Result<Option<PathBuf>> {
     publish_new_path(path, &backup)?;
     Ok(Some(backup))
 }
+#[cfg(test)]
 fn restore_backup(path: &Path, backup: Option<&Path>) -> Result<()> {
     if let Some(backup) = backup {
         publish_new_path(backup, path).with_context(|| {
@@ -2475,47 +2548,49 @@ fn restore_backup(path: &Path, backup: Option<&Path>) -> Result<()> {
     }
     Ok(())
 }
-fn finish_backup(result: &mut Value, backup: Option<&Path>) {
-    if let Some(backup) = backup
-        && let Err(error) = remove_path_if_exists(backup)
-    {
-        result["warning"] = json!(format!(
-            "operation completed; backup cleanup failed: {error}"
-        ));
-        result["preserved_backup"] = json!(backup);
-    }
-}
-
 struct CopyStage {
     root: PathBuf,
     payload: PathBuf,
+    identity: transfer_recovery::Identity,
 }
 impl CopyStage {
     #[cfg(test)]
     fn new(source: &Path, destination: &Path) -> Result<Self> {
-        Self::with_progress(source, destination, None)
+        let root = destination.with_file_name(format!(".webjk-copy-{}", Uuid::new_v4().simple()));
+        Self::with_root(source, root, None)
     }
-    fn with_progress(
+    fn with_root(
         source: &Path,
-        destination: &Path,
+        root: PathBuf,
         progress: Option<&transfers::Transfer>,
     ) -> Result<Self> {
         validate_copy_tree(source, progress)?;
         if let Some(job) = progress {
             job.phase("copying")?;
         }
-        let root = destination.with_file_name(format!(".webjk-copy-{}", Uuid::new_v4().simple()));
         fs::create_dir(&root)?;
         let stage = Self {
             payload: root.join("payload"),
+            identity: transfer_recovery::identity(&root)?
+                .context("staging directory disappeared")?,
             root,
         };
+        #[cfg(test)]
+        transfer_recovery::fault("after_stage_created");
         copy_path_data_checked(source, &stage.payload, progress)?;
         Ok(stage)
     }
 }
 impl Drop for CopyStage {
     fn drop(&mut self) {
+        if !matches!(transfer_recovery::identity(&self.root), Ok(Some(ref identity)) if identity == &self.identity)
+        {
+            eprintln!(
+                "warning: staging identity changed; cleanup skipped at {}",
+                self.root.display()
+            );
+            return;
+        }
         if let Err(error) = fs::remove_dir_all(&self.root) {
             // The staging tree is private to this copy. Preserve the source's
             // read-only attribute, but clear it on abandoned staged entries
@@ -2704,14 +2779,22 @@ fn finish_cross_volume_move(
     destination: &Path,
     expected: &TreeManifest,
     security_mode: security::Mode,
+    mut transaction: Option<&mut transfer_recovery::Transaction<'_>>,
 ) -> Result<()> {
     if &tree_manifest_checked(source, None, security_mode)? != expected
         || &tree_manifest_checked(destination, None, security_mode)? != expected
     {
         bail!("source or destination changed; original source retained");
     }
-    let quarantine = source.with_file_name(format!(".webjk-move-{}", Uuid::new_v4().simple()));
+    let quarantine = if let Some(txn) = transaction.as_deref_mut() {
+        txn.before_quarantine()?;
+        txn.quarantine()
+    } else {
+        source.with_file_name(format!(".webjk-move-{}", Uuid::new_v4().simple()))
+    };
     publish_new_path(source, &quarantine)?;
+    #[cfg(test)]
+    transfer_recovery::fault("after_quarantine");
     let verified = (|| -> Result<()> {
         if &tree_manifest_checked(&quarantine, None, security_mode)? != expected
             || &tree_manifest_checked(destination, None, security_mode)? != expected
@@ -2730,6 +2813,9 @@ fn finish_cross_volume_move(
                 quarantine.display()
             ),
         }
+    }
+    if let Some(txn) = transaction.as_deref_mut() {
+        txn.before_source_cleanup()?;
     }
     remove_path(&quarantine).with_context(|| {
         format!(
@@ -3807,17 +3893,19 @@ mod tests {
         let expected = tree_manifest(&dest)?;
         fs::write(source.join("file"), b"external")?;
         assert!(
-            finish_cross_volume_move(&source, &dest, &expected, security::Mode::Inherit).is_err()
+            finish_cross_volume_move(&source, &dest, &expected, security::Mode::Inherit, None)
+                .is_err()
         );
         assert_eq!(fs::read(source.join("file"))?, b"external");
         fs::write(source.join("file"), b"before")?;
         fs::write(dest.join("file"), b"external")?;
         assert!(
-            finish_cross_volume_move(&source, &dest, &expected, security::Mode::Inherit).is_err()
+            finish_cross_volume_move(&source, &dest, &expected, security::Mode::Inherit, None)
+                .is_err()
         );
         assert!(source.exists());
         fs::write(dest.join("file"), b"before")?;
-        finish_cross_volume_move(&source, &dest, &expected, security::Mode::Inherit)?;
+        finish_cross_volume_move(&source, &dest, &expected, security::Mode::Inherit, None)?;
         assert!(!source.exists());
         assert_eq!(fs::read(dest.join("file"))?, b"before");
         fs::remove_dir_all(root)?;

@@ -234,6 +234,7 @@ impl AppState {
             "session_pressure": session_pressure,
             "mutation_receipts": self.receipts.stats(),
             "interrupted_edit": self.paths.recovery.status(None),
+            "interrupted_transfer": self.paths.transfer_recovery.status(None),
             "limits": {
                 "max_text_bytes": tools::MAX_TEXT_BYTES,
                 "max_tool_output_chars": tools::MAX_TOOL_OUTPUT,
@@ -254,6 +255,7 @@ impl AppState {
                 "undo_ttl_seconds": tools::UNDO_TTL_SECONDS
             },
             "process_isolation": tools::process_isolation_mode(),
+            "conpty_available": tools::terminal_available(),
             "child_environment": "sanitized",
             "running_processes": self.processes.count() + self.paths.active_searches() + self.paths.transfers.count(),
             "active_searches": self.paths.active_searches(),

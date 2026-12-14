@@ -1,12 +1,17 @@
 # 웹쫀쿠 (webjku / wejksv)
 
-### 현재 버전: 0.9.35
+### 현재 버전: 0.9.36
+
+- 파일 전송 영속 저널: transfer_action=recovery_status로 중단 기록을 조회하고 recovery_id로 recover 또는 acknowledge를 명시적으로 요청합니다. recover는 동일한 파일 및 부모 디렉터리 식별자가 확인된 누락 경로에만 보존본을 복원하며 기존 경로를 덮어쓰거나 파일을 삭제하지 않습니다. acknowledge는 보존된 파일을 확인한 뒤 기록을 해제합니다. 미해결 기록은 내부 파일 변경을 차단합니다. 자동 이어받기나 모든 전원 장애 복구는 보장하지 않습니다.
+- 실제 Windows ConPTY: Compact exec_command(background=true) 또는 Full start_process에 program, arguments, terminal=true, columns/rows를 지정합니다. 기존 input/status/stop과 출력 커서, action=resize, Job Object, 제한시간을 사용합니다. 원시 UTF-8/VT 출력이며 화면 렌더러 및 재시작 세션 복원은 아닙니다.
+- 프로젝트 개요: open_workspace(analyze_project=true) 또는 read_text_files(kind=project)로 언어 분포, manifest 및 선언 위치를 조회합니다. 경로 권한, 생성 디렉터리 제외, 탐색/출력 한도를 적용합니다. 선언은 어휘 패턴 기반이며 AST/LSP 의미 분석은 아닙니다.
+
 
 - 복사 및 다른 볼륨 이동의 `security_mode=access`는 원본 소유자, 그룹, DACL 및 상속 보호를 보존하고 ACE 단위로 검증합니다. `audit`는 SACL도 요청하며 필요한 기존 권한이 없으면 거절합니다(권한 상승 없음). 기본 `inherit`는 이전 정책과 동일합니다. 동일 볼륨 이동은 네이티브 이름 변경으로 처리합니다. 게시 후 권한 검증이 실패하면 경고 및 기존 대상 백업 경로를 반환하고 다른 볼륨 이동에서는 원본을 삭제하지 않습니다. 자동 상속 이력 플래그, 특수 보안 속성, 모든 전원 장애 복구는 보장하지 않습니다.
 
 - 대용량 복사/이동: Compact path_operation 또는 Full copy_path/move_path의 transfer_action=start와 고유 request_id로 시작합니다. transfer_action=status/cancel에 transfer_id를 전달하고 list로 작업을 확인합니다. 취소는 게시 직전까지 가능하며 진행률은 일반 데이터 바이트 기준입니다. 진행 상태는 메모리에 보관되므로 재시작 후에는 기존 mutation receipt를 확인합니다.
 - Windows 파일 편집은 기존 보호 DACL, 생성 시각, 일반 속성 및 NTFS ADS 병합을 유지하고 읽기 전용 대상은 거절합니다. 기본 복사 대상의 ACL은 기존 목적지 상속 정책을 따릅니다. 디렉터리의 이름 있는 스트림, 특수 파일 시스템 속성 및 완전한 장애 복구는 별도 개선 대상입니다.
-- 직접 실행은 command 대신 program(.exe) 및 arguments 배열을 사용합니다. 관리 작업에는 max_runtime_seconds(1~86400)를 선택 지정할 수 있습니다. 기존 PowerShell, stdin, Job Object 격리 및 출력 커서는 유지합니다. 대화형 ConPTY는 아직 제공하지 않습니다.
+- 직접 실행은 command 대신 program(.exe) 및 arguments 배열을 사용합니다. 관리 작업에는 max_runtime_seconds(1~86400)를 선택 지정할 수 있습니다. 기존 PowerShell, stdin, Job Object 격리 및 출력 커서는 유지합니다. ConPTY는 아래 별도 terminal 옵션으로 선택합니다.
 
 - search_files의 action=start는 소유자별 실시간 검색 세션을 시작합니다. status에서 search_id와 next_cursor를 사용해 이미 수집된 구조화 결과를 순서대로 읽습니다. wait_seconds는 최대 10초, 검색 자체 제한시간은 60초입니다. cancel은 검색 종료를 요청하고 수집된 결과를 보존하며, list는 소유 세션을 조회하고 close는 결과를 해제합니다. 최대 5000개/100만 출력 문자, 동시 검색 4개, 전체 보존 8개, 소유자별 동시 2개/보존 4개입니다. 완료 후 300초 또는 서버 재시작 시 만료됩니다. 기존 동기 및 혼합 배치 검색은 유지됩니다.
 - 패치 적용 시 UTF-8 BOM과 원래 줄별 CRLF/LF/CR 개행, 마지막 개행 유무를 보존합니다. 새 줄은 주변 문맥의 개행을 따르며 기존 해시/롤백 검증을 유지합니다. UTF-16/CP949 쓰기와 파일 속성 전반의 보존은 아직 별도 개선 대상입니다.
@@ -15,7 +20,7 @@
 - 디렉터리 snapshot=true는 정렬된 이름/종류 목록을 120초간 보존합니다. snapshot_id와 next_cursor로 이어서 조회하면 재탐색하지 않습니다. 최대 10만 항목/16MiB 추정 용량, 전체 8개 및 소유자별 4개 제한. 파일 크기와 수정일은 details=true 요청 시 현재 값으로 조회합니다. 재시작하면 스냅샷은 만료됩니다.
 - search_files 및 일괄 검색 structured=true는 ripgrep JSON 레코드 기반 경로, 행 번호, 텍스트, 0-based 바이트 범위와 1-based 바이트 열을 반환합니다. 기존 검색 결과는 유지하며 두 표현을 출력 예산에 포함합니다. 아직 장기 검색 세션이나 진행 중 스트리밍은 지원하지 않습니다.
 - apply_patch strict_context=true는 여러 위치에서 일치하는 문맥을 거부하고 명시적 EOF 앵커를 적용합니다. 기본 동작과 기존 workflow 호환성은 유지합니다.
-- exec_command(background=true 또는 background_after_seconds) 및 full 모드 start_process/run_command에서 enable_stdin=true로 명시적 UTF-8 stdin 파이프를 엽니다. process_control(또는 full 모드 process_status)의 action=input으로 정확한 입력을 전달하며 close_stdin=true로 EOF를 보냅니다. 한 번에 최대 64KiB, 제한시간 5초. 입력 실패 또는 불확실한 결과는 자동 재시도하지 않습니다. ConPTY 및 화면 기반 인터랙티브 셸은 아직 아닙니다.
+- exec_command(background=true 또는 background_after_seconds) 및 full 모드 start_process/run_command에서 enable_stdin=true로 명시적 UTF-8 stdin 파이프를 엽니다. process_control(또는 full 모드 process_status)의 action=input으로 정확한 입력을 전달하며 close_stdin=true로 EOF를 보냅니다. 한 번에 최대 64KiB, 제한시간 5초. 입력 실패 또는 불확실한 결과는 자동 재시도하지 않습니다. 일반 stdin 파이프 모드는 ConPTY와 구분됩니다.
 - action=status_batch는 최대 32개 소유자별 관리 프로세스의 상태 및 출력 커서를 한 번에 조회합니다. 오류는 각 항목에 반환되며 공유 출력 예산을 준수합니다.
 
 - 기본 텍스트 조회는 기존 응답 및 8MiB 한도를 유지하면서 필요한 줄만 디코딩하고 SIMD 기반 줄 수 계산을 사용합니다.

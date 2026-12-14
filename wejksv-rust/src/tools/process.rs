@@ -1,4 +1,6 @@
 //! Child-process supervision, output capture, and environment filtering.
+#[cfg(windows)]
+mod terminal;
 use super::MAX_TOOL_OUTPUT;
 use crate::state::now;
 use anyhow::{Context, Result, bail};
@@ -496,14 +498,17 @@ pub(super) struct ProcessJobObject {
 #[cfg(windows)]
 impl ProcessJobObject {
     fn attach(child: &Child) -> Result<Self> {
+        let process = child
+            .raw_handle()
+            .context("child process handle unavailable")?;
+        Self::attach_handle(process as _)
+    }
+    fn attach_handle(process: windows_sys::Win32::Foundation::HANDLE) -> Result<Self> {
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         };
-        let process = child
-            .raw_handle()
-            .context("child process handle unavailable")?;
         let raw_job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if raw_job.is_null() {
             return Err(std::io::Error::last_os_error().into());
@@ -523,8 +528,7 @@ impl ProcessJobObject {
             return Err(std::io::Error::last_os_error().into());
         }
         // The child handle is owned by Tokio, so the PID cannot be substituted.
-        let assigned =
-            unsafe { AssignProcessToJobObject(handle.as_raw_handle() as _, process as _) };
+        let assigned = unsafe { AssignProcessToJobObject(handle.as_raw_handle() as _, process) };
         if assigned == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -640,6 +644,72 @@ fn resume_primary_thread(pid: u32) -> Result<()> {
     Ok(())
 }
 
+enum ManagedChild {
+    Pipe(Child),
+    #[cfg(windows)]
+    Terminal(terminal::Child),
+}
+impl ManagedChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Pipe(child) => child.try_wait(),
+            #[cfg(windows)]
+            Self::Terminal(child) => child.try_wait(),
+        }
+    }
+    fn close_terminal(&mut self) {
+        #[cfg(windows)]
+        if let Self::Terminal(child) = self {
+            child.close_console();
+        }
+    }
+    async fn stop(&mut self, job: Option<&ProcessJobObject>) -> Result<std::process::ExitStatus> {
+        match self {
+            Self::Pipe(child) => stop_child(child, job).await,
+            #[cfg(windows)]
+            Self::Terminal(child) => {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+                if !job.is_some_and(ProcessJobObject::terminate) {
+                    child.terminate()?;
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Some(status) = child.try_wait()? {
+                        return Ok(status);
+                    }
+                    if Instant::now() >= deadline {
+                        bail!("terminal did not exit after termination");
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+}
+enum ManagedInput {
+    Pipe(ChildStdin),
+    #[cfg(windows)]
+    Terminal(tokio::net::windows::named_pipe::NamedPipeServer),
+}
+impl ManagedInput {
+    async fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Pipe(pipe) => pipe.write(bytes).await,
+            #[cfg(windows)]
+            Self::Terminal(pipe) => pipe.write(bytes).await,
+        }
+    }
+    async fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Pipe(pipe) => pipe.flush().await,
+            #[cfg(windows)]
+            Self::Terminal(pipe) => pipe.flush().await,
+        }
+    }
+}
+
 struct ProcessJob {
     id: String,
     owner: String,
@@ -650,8 +720,9 @@ struct ProcessJob {
     deadline: Option<Instant>,
     timed_out: AtomicBool,
     direct: bool,
-    child: tokio::sync::Mutex<Child>,
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    child: tokio::sync::Mutex<ManagedChild>,
+    stdin: tokio::sync::Mutex<Option<ManagedInput>>,
+    terminal_size: Mutex<Option<(u16, u16)>>,
     stdin_open: AtomicBool,
     capture_tasks:
         tokio::sync::Mutex<Option<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)>>,
@@ -882,9 +953,10 @@ impl Processes {
                 .map(|seconds| Instant::now() + Duration::from_secs(seconds)),
             timed_out: AtomicBool::new(false),
             direct,
-            child: tokio::sync::Mutex::new(child),
+            child: tokio::sync::Mutex::new(ManagedChild::Pipe(child)),
             stdin_open: AtomicBool::new(stdin.is_some()),
-            stdin: tokio::sync::Mutex::new(stdin),
+            stdin: tokio::sync::Mutex::new(stdin.map(ManagedInput::Pipe)),
+            terminal_size: Mutex::new(None),
             capture_tasks: tokio::sync::Mutex::new(Some((stdout_task, stderr_task))),
             output,
             ended_at: Mutex::new(None),
@@ -894,6 +966,131 @@ impl Processes {
         });
         jobs.insert(id.clone(), job.clone());
         Ok(job_row(&job, None))
+    }
+    pub(crate) async fn start_terminal(
+        &self,
+        owner: &str,
+        launch: Launch<'_>,
+        cwd: &Path,
+        max_runtime_seconds: Option<u64>,
+        columns: u16,
+        rows: u16,
+    ) -> Result<Value> {
+        validate_terminal_size(columns, rows)?;
+        #[cfg(not(windows))]
+        {
+            let _ = (owner, launch, cwd, max_runtime_seconds);
+            bail!("ConPTY requires Windows")
+        }
+        #[cfg(windows)]
+        {
+            if !terminal::available() {
+                bail!("ConPTY requires Windows 10 version 1809 or later");
+            }
+            if !cwd.is_dir() {
+                bail!("{} is not a directory", cwd.display());
+            }
+            let (_, command, direct) = launch.build(cwd)?;
+            let Launch::Direct { program, arguments } = launch else {
+                return Err(crate::tool_error::user(
+                    crate::tool_error::ToolErrorKind::InvalidInput,
+                    "terminal mode requires direct program and arguments",
+                ));
+            };
+            let executable = if program.contains(['/', '\\', ':']) {
+                cwd.join(program)
+            } else {
+                super::find_in_path(program).context("terminal executable not found on PATH")?
+            }
+            .canonicalize()?;
+            let (input, output_pipe, child_input, child_output) =
+                terminal::Pipes::connect().await?.split();
+            self.cleanup_stale();
+            let mut jobs = self.jobs.lock();
+            if jobs
+                .values()
+                .filter(|job| job.ended_at.lock().is_none())
+                .count()
+                >= MAX_BACKGROUND_JOBS
+            {
+                return Err(crate::tool_error::user(
+                    crate::tool_error::ToolErrorKind::InvalidInput,
+                    "background process capacity reached; wait for or stop an existing process",
+                ));
+            }
+            let id = Uuid::new_v4().simple().to_string();
+            let changed = Arc::new(tokio::sync::Notify::new());
+            let output = Arc::new(Mutex::new(
+                Capture::new(0, PROCESS_TAIL_LIMIT)
+                    .with_spill(self.artifact(&id, "combined"), PROCESS_TAIL_LIMIT)
+                    .with_notification(changed.clone()),
+            ));
+            let stdout_task = spawn_capture(Some(output_pipe), output.clone(), "");
+            let stderr_task = tokio::spawn(async {});
+            let (child, job_object) = terminal::Child::spawn(
+                &executable,
+                arguments,
+                cwd,
+                columns,
+                rows,
+                child_input,
+                child_output,
+            )?;
+            let pid = child.pid;
+            let job = Arc::new(ProcessJob {
+                id: id.clone(),
+                owner: owner.to_owned(),
+                pid,
+                command,
+                cwd: cwd.display().to_string(),
+                started_at: now(),
+                deadline: max_runtime_seconds
+                    .map(|seconds| Instant::now() + Duration::from_secs(seconds)),
+                timed_out: AtomicBool::new(false),
+                direct,
+                child: tokio::sync::Mutex::new(ManagedChild::Terminal(child)),
+                stdin: tokio::sync::Mutex::new(Some(ManagedInput::Terminal(input))),
+                stdin_open: AtomicBool::new(true),
+                terminal_size: Mutex::new(Some((columns, rows))),
+                capture_tasks: tokio::sync::Mutex::new(Some((stdout_task, stderr_task))),
+                output,
+                ended_at: Mutex::new(None),
+                stopped: Mutex::new(false),
+                changed,
+                job_object: Some(job_object),
+            });
+            jobs.insert(id, job.clone());
+            Ok(job_row(&job, None))
+        }
+    }
+    pub async fn resize_terminal(
+        &self,
+        owner: &str,
+        id: &str,
+        columns: u16,
+        rows: u16,
+    ) -> Result<Value> {
+        validate_terminal_size(columns, rows)?;
+        let job = self.lookup(Some(owner), id)?;
+        {
+            let mut child = job.child.lock().await;
+            if poll_exit(&job, &mut child)?.is_some() {
+                bail!("process has already exited");
+            }
+            #[cfg(windows)]
+            if let ManagedChild::Terminal(terminal) = &*child {
+                terminal.resize(columns, rows)?;
+                *job.terminal_size.lock() = Some((columns, rows));
+            } else {
+                return Err(crate::tool_error::user(
+                    crate::tool_error::ToolErrorKind::InvalidInput,
+                    "process is not a ConPTY terminal",
+                ));
+            }
+            #[cfg(not(windows))]
+            bail!("ConPTY requires Windows");
+        }
+        self.status(Some(owner), id, 2000, None, 0).await
     }
     fn lookup(&self, owner: Option<&str>, id: &str) -> Result<Arc<ProcessJob>> {
         self.jobs.lock().get(id).filter(|job| owner.is_none_or(|owner| job.owner == owner)).cloned()
@@ -1096,7 +1293,7 @@ impl Processes {
         let job = self.lookup(owner, id)?;
         let mut child = job.child.lock().await;
         if poll_exit(&job, &mut child)?.is_none() {
-            stop_child(&mut child, job.job_object.as_ref()).await?;
+            child.stop(job.job_object.as_ref()).await?;
             *job.stopped.lock() = true;
         }
         let code = poll_exit(&job, &mut child)?;
@@ -1120,8 +1317,9 @@ impl Processes {
         for job in jobs {
             let mut child = job.child.lock().await;
             if child.try_wait().ok().flatten().is_none() {
-                let _ = stop_child(&mut child, job.job_object.as_ref()).await;
+                let _ = child.stop(job.job_object.as_ref()).await;
             }
+            let _ = poll_exit(&job, &mut child);
         }
     }
     pub async fn maintain(&self) {
@@ -1141,7 +1339,7 @@ impl Processes {
         for job in expired {
             let mut child = job.child.lock().await;
             if matches!(poll_exit(&job, &mut child), Ok(None)) {
-                match stop_child(&mut child, job.job_object.as_ref()).await {
+                match child.stop(job.job_object.as_ref()).await {
                     Ok(_) => {
                         job.timed_out.store(true, Ordering::Release);
                         let _ = poll_exit(&job, &mut child);
@@ -1194,7 +1392,28 @@ impl Processes {
         }
     }
 }
-fn poll_exit(job: &ProcessJob, child: &mut Child) -> Result<Option<i32>> {
+fn validate_terminal_size(columns: u16, rows: u16) -> Result<()> {
+    if !(1..=512).contains(&columns) || !(1..=300).contains(&rows) {
+        return Err(crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            "terminal columns must be 1-512 and rows 1-300",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn terminal_available() -> bool {
+    #[cfg(windows)]
+    {
+        terminal::available()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn poll_exit(job: &ProcessJob, child: &mut ManagedChild) -> Result<Option<i32>> {
     let Some(status) = child.try_wait()? else {
         return Ok(None);
     };
@@ -1209,6 +1428,7 @@ fn poll_exit(job: &ProcessJob, child: &mut Child) -> Result<Option<i32>> {
         if let Some(object) = &job.job_object {
             object.terminate();
         }
+        child.close_terminal();
     }
     Ok(Some(status.code().unwrap_or(-1)))
 }
@@ -1229,6 +1449,12 @@ fn job_row(job: &ProcessJob, code: Option<i32>) -> Value {
     let mut row = json!({"process_id":job.id,"command":job.command,"cwd":job.cwd,"pid":job.pid,"process_isolation":if job.job_object.is_some(){"job_object"}else{"process_tree_fallback"},"status":if timed_out{"timed_out"}else if stopped{"stopped"}else if code.is_none(){"running"}else if code==Some(0){"completed"}else{"failed"},"return_code":code,"started_at":job.started_at,"ended_at":*job.ended_at.lock(),"stdin_open":code.is_none()&&job.stdin_open.load(Ordering::Acquire)});
     if job.direct {
         row["execution_mode"] = json!("direct");
+    }
+    if let Some((columns, rows)) = *job.terminal_size.lock() {
+        row["terminal"] = json!(true);
+        row["columns"] = json!(columns);
+        row["rows"] = json!(rows);
+        row["output_encoding"] = json!("utf-8-vt");
     }
     if job.deadline.is_some() {
         row["timed_out"] = json!(timed_out);

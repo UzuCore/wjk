@@ -684,7 +684,7 @@ fn transfer_output() -> Value {
             "copied_bytes",
         ],
     );
-    json!({"type":"object","anyOf":[row.clone(),output_obj(json!({"transfers":{"type":"array","items":row}}),&["transfers"])]})
+    json!({"type":"object","anyOf":[row.clone(),output_obj(json!({"transfers":{"type":"array","items":row}}),&["transfers"]),output_obj(json!({"pending":{"type":"boolean"},"storage_available":{"type":"boolean"}}),&["pending","storage_available"])]})
 }
 
 fn output_nullable(ty: &str) -> Value {
@@ -1233,10 +1233,16 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     }
     all.push(descriptor(
         "open_workspace",
-        "Register one project root for 24 hours and read its instructions. If you also need the top-level directory listing, set first_page_entries in this same call. Reuse the returned @workspace_id/ prefix with relative paths.",
+        "Register one project root for 24 hours and read its instructions. Optional first_page_entries and analyze_project return a bounded directory page and project language/manifest/declaration overview. Reuse the returned @workspace_id/ prefix with relative paths.",
         obj(json!({
             "path":{"type":"string","minLength":1},
-            "first_page_entries":{"anyOf":[{"type":"integer","minimum":1,"maximum":50},{"type":"null"}],"default":null}
+            "first_page_entries":{"anyOf":[{"type":"integer","minimum":1,"maximum":50},{"type":"null"}],"default":null},
+            "analyze_project":{"type":"boolean","default":false},
+            "analysis_max_entries":{"type":"integer","minimum":1,"maximum":50000},
+            "analysis_max_depth":{"type":"integer","minimum":1,"maximum":16},
+            "analysis_max_symbols":{"type":"integer","minimum":0,"maximum":500},
+            "analysis_max_chars":{"type":"integer","minimum":1000,"maximum":50000},
+            "analysis_include_generated":{"type":"boolean","default":false}
         }), &["path"]),
         ro.clone(),
     ));
@@ -1249,11 +1255,11 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     let mut read_properties = json!({"path":{"type":"string"},"start_line":{"type":"integer","default":1},"max_lines":{"type":"integer","default":2000},"max_chars":{"type":"integer","default":20000},"start_char":{"type":"integer","default":0}});
     add_read_options(&mut read_properties);
     all.push(descriptor("read_text_file","Read bounded text; default UTF-8 behavior is unchanged. Optional strict encoding, tail_lines and file hash for safe pagination. Continue with next_start_line and next_start_char.",obj(read_properties,&["path"]),ro.clone()));
-    let mut mixed_properties = json!({"kind":{"type":"string","enum":["read","search","list","changes","instructions"],"default":"read"},"path":{"type":"string","minLength":1},"start_line":{"type":"integer","default":1,"minimum":1},"max_lines":{"type":"integer","default":500,"minimum":1,"maximum":10000},"max_chars":{"type":"integer","default":10000,"minimum":1000,"maximum":50000},"start_char":{"type":"integer","default":0,"minimum":0},"query":{"type":"string"},"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":100},"max_entries":{"type":"integer","default":50,"minimum":1,"maximum":1000},"cursor":nullable("string",Value::Null),"details":{"type":"boolean","default":false},"known_digest":nullable("string",Value::Null)});
+    let mut mixed_properties = json!({"kind":{"type":"string","enum":["read","search","list","changes","instructions","project"],"default":"read"},"path":{"type":"string","minLength":1},"start_line":{"type":"integer","default":1,"minimum":1},"max_lines":{"type":"integer","default":500,"minimum":1,"maximum":10000},"max_chars":{"type":"integer","default":10000,"minimum":1000,"maximum":50000},"start_char":{"type":"integer","default":0,"minimum":0},"query":{"type":"string"},"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":100},"max_entries":{"type":"integer","default":50,"minimum":1,"maximum":1000},"cursor":nullable("string",Value::Null),"details":{"type":"boolean","default":false},"known_digest":nullable("string",Value::Null),"analysis_max_entries":{"type":"integer","minimum":1,"maximum":50000},"analysis_max_depth":{"type":"integer","minimum":1,"maximum":16},"analysis_max_symbols":{"type":"integer","minimum":0,"maximum":500},"analysis_include_generated":{"type":"boolean","default":false}});
     add_read_options(&mut mixed_properties);
     add_search_options(&mut mixed_properties);
     add_directory_options(&mut mixed_properties);
-    all.push(descriptor("read_text_files",&format!("Batch up to {} independent read-only operations in one call. Default kind=read; optional kind=search, list, changes, or instructions. Prefer a mixed batch over separate tool calls. One shared output budget; results remain in request order.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(mixed_properties,&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
+    all.push(descriptor("read_text_files",&format!("Batch up to {} independent read-only operations in one call. Default kind=read; optional kind=search, list, changes, instructions, or project. Prefer a mixed batch over separate tool calls. One shared output budget; results remain in request order.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(mixed_properties,&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
     all.push(descriptor(
         "workflow_inspect",
         "First pulse: snapshot declared target hashes and applicable instructions, gather bounded evidence, and choose language-aware verification commands. No project files are changed.",
@@ -1350,18 +1356,17 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
         write.clone(),
     ));
     if !full {
-        all.push(descriptor("path_operation","Create, copy, move or delete a path. For copy/move, transfer_action=start requires request_id; status/cancel/list inspect managed transfers. Optional security_mode=access preserves owner/group/DACL; audit also requests SACL without elevation.",obj(json!({"operation":{"type":"string","enum":["mkdir","copy","move","delete"]},"path":{"type":"string"},"destination":nullable("string",Value::Null),"overwrite":{"type":"boolean","default":false},"recursive":{"type":"boolean","default":false},"parents":{"type":"boolean","default":true},"confirm_path":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list"]},"transfer_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),destructive));
+        all.push(descriptor("path_operation","Create, copy, move or delete a path. For copy/move, transfer_action=start requires request_id; status/cancel/list inspect managed transfers. Optional security_mode=access preserves owner/group/DACL; audit also requests SACL without elevation.",obj(json!({"operation":{"type":"string","enum":["mkdir","copy","move","delete"]},"path":{"type":"string"},"destination":nullable("string",Value::Null),"overwrite":{"type":"boolean","default":false},"recursive":{"type":"boolean","default":false},"parents":{"type":"boolean","default":true},"confirm_path":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list","recovery_status","recover","acknowledge"]},"transfer_id":{"type":"string"},"recovery_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),destructive));
         all.push(descriptor("exec_command","Run PowerShell using command, or launch a .exe directly with program and literal arguments. For long work use background or background_after_seconds. Managed jobs support enable_stdin and max_runtime_seconds.",command_input(true,true),execute));
         let mut control = process_status_properties();
-        control["action"] =
-            json!({"type":"string","enum":["list","status","stop","input","status_batch"]});
+        control["action"] = json!({"type":"string","enum":["list","status","stop","input","status_batch","resize"]});
         all.push(descriptor("process_control","Manage background jobs. status uses next_output_cursor; status_batch reads multiple jobs. input writes exact UTF-8 bytes to an enabled stdin pipe; close_stdin closes it. Do not retry uncertain writes.",obj(control,&["action"]),annotation(false,true,false)));
     } else {
         all.push(descriptor("write_text_file","Write one UTF-8 text file atomically.",obj(json!({"path":{"type":"string"},"content":{"type":"string"},"create_parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","content"]),write.clone()));
         all.push(descriptor("replace_text","Replace exact text atomically. Optional expected_occurrences rejects a different total match count before any write.",obj(json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"count":{"type":"integer","default":0},"expected_occurrences":{"type":"integer","minimum":0},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","old","new"]),write.clone()));
         all.push(descriptor("make_directory","Create a directory.",obj(json!({"path":{"type":"string"},"parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path"]),write.clone()));
-        all.push(descriptor("move_path","Move a file or directory. Optional transfer_action=start/status/cancel/list manages long transfers; start requires request_id. Optional security_mode=access or audit preserves security on staged cross-volume moves.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list"]},"transfer_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),destructive.clone()));
-        all.push(descriptor("copy_path","Copy a file or directory. Optional transfer_action=start/status/cancel/list manages long transfers; start requires request_id. Optional security_mode=access preserves owner/group/DACL; audit also requests SACL without elevation.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list"]},"transfer_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),write.clone()));
+        all.push(descriptor("move_path","Move a file or directory. Optional transfer_action=start/status/cancel/list manages long transfers; start requires request_id. Optional security_mode=access or audit preserves security on staged cross-volume moves.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list","recovery_status","recover","acknowledge"]},"transfer_id":{"type":"string"},"recovery_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),destructive.clone()));
+        all.push(descriptor("copy_path","Copy a file or directory. Optional transfer_action=start/status/cancel/list manages long transfers; start requires request_id. Optional security_mode=access preserves owner/group/DACL; audit also requests SACL without elevation.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list","recovery_status","recover","acknowledge"]},"transfer_id":{"type":"string"},"recovery_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),write.clone()));
         all.push(descriptor("delete_path","Delete a confirmed path.",obj(json!({"path":{"type":"string"},"recursive":{"type":"boolean","default":false},"confirm_path":{"type":"string"},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","confirm_path"]),destructive.clone()));
         all.push(descriptor("run_command","Run a bounded PowerShell command or a direct .exe with literal arguments. Optional background_after_seconds returns the managed process; enable_stdin and max_runtime_seconds apply to managed jobs.",command_input(false,true),execute.clone()));
         all.push(descriptor("start_process","Start a background PowerShell command or direct .exe. Optional UTF-8 stdin and max_runtime_seconds.",command_input(false,false),execute));
@@ -1443,6 +1448,9 @@ fn command_input(background: bool, synchronous: bool) -> Value {
         "program":{"type":"string","description":"Direct Windows .exe path or name"},
         "arguments":{"type":"array","items":{"type":"string"},"maxItems":256},
         "cwd":nullable("string",Value::Null),"enable_stdin":{"type":"boolean","default":false},
+        "terminal":{"type":"boolean","default":false,"description":"Managed direct executable with Windows ConPTY, raw UTF-8 VT output and input."},
+        "columns":{"type":"integer","minimum":1,"maximum":512,"default":80},
+        "rows":{"type":"integer","minimum":1,"maximum":300,"default":24},
         "max_runtime_seconds":{"type":"integer","minimum":1,"maximum":86400},
         "instructions_digest":nullable("string",Value::Null)
     });
@@ -1531,9 +1539,22 @@ fn managed_runtime(a: &Value) -> Result<Option<u64>> {
         .transpose()
 }
 
+fn terminal_dimensions(a: &Value) -> Result<(u16, u16)> {
+    let columns = checked_usize(a, "columns")?.unwrap_or(80);
+    let rows = checked_usize(a, "rows")?.unwrap_or(24);
+    if !(1..=512).contains(&columns) || !(1..=300).contains(&rows) {
+        return Err(option_type_error(
+            "columns/rows",
+            "within 1-512 columns and 1-300 rows",
+        ));
+    }
+    Ok((columns as u16, rows as u16))
+}
+
 fn process_status_properties() -> Value {
-    json!({"action":{"type":"string","enum":["status","input","status_batch"],"default":"status"},
+    json!({"action":{"type":"string","enum":["status","input","status_batch","resize"],"default":"status"},
         "process_id":nullable("string",Value::Null),"tail_chars":{"type":"integer","default":20000},
+        "columns":{"type":"integer","minimum":1,"maximum":512},"rows":{"type":"integer","minimum":1,"maximum":300},
         "output_cursor":nullable("integer",Value::Null),"wait_seconds":{"type":"integer","minimum":0,"maximum":20,"default":0},
         "input":{"type":"string","description":"Exact UTF-8 input; add newline explicitly; maximum 65536 bytes."},
         "close_stdin":{"type":"boolean","default":false},
@@ -1548,6 +1569,19 @@ async fn process_status_action(
     action: &str,
 ) -> Result<Value> {
     match action {
+        "resize" => {
+            if checked_usize(a, "columns")?.is_none() || checked_usize(a, "rows")?.is_none() {
+                return Err(option_type_error(
+                    "columns/rows",
+                    "both required for resize",
+                ));
+            }
+            let (columns, rows) = terminal_dimensions(a)?;
+            state
+                .processes
+                .resize_terminal(owner, s(a, "process_id")?, columns, rows)
+                .await
+        }
         "status" => {
             state
                 .processes
@@ -1696,6 +1730,22 @@ async fn persist_wave_diagnostics(
     Ok(())
 }
 
+fn project_options(a: &Value, max_chars: usize) -> Result<crate::tools::project_analysis::Options> {
+    Ok(crate::tools::project_analysis::Options {
+        max_entries: checked_usize(a, "analysis_max_entries")?
+            .unwrap_or(10000)
+            .clamp(1, 50000),
+        max_depth: checked_usize(a, "analysis_max_depth")?
+            .unwrap_or(8)
+            .clamp(1, 16),
+        max_symbols: checked_usize(a, "analysis_max_symbols")?
+            .unwrap_or(100)
+            .min(500),
+        max_chars: max_chars.clamp(1000, 50000),
+        include_generated: checked_bool(a, "analysis_include_generated")?,
+    })
+}
+
 // The mixed batch is intentionally read-only and uses the same path policy
 // and bounded operations as individual tools. It is not a generic RPC batch
 // that could bypass mutation receipts or instruction authorization.
@@ -1726,7 +1776,7 @@ async fn inspect_one(
                 .await
         }
         "changes" => state.paths.git_changes(Some(path), cap).await,
-        "read" | "list" | "instructions" => {
+        "read" | "list" | "instructions" | "project" => {
             let permit = SYNC_TOOL_SLOTS
                 .acquire()
                 .await
@@ -1756,6 +1806,9 @@ async fn inspect_one(
                     "instructions" => state
                         .paths
                         .project_instructions(&[path.to_string()], opt(&item, "known_digest")),
+                    "project" => state
+                        .paths
+                        .inspect_project(path, project_options(&item, cap)?),
                     _ => unreachable!(),
                 }
             })
@@ -1764,7 +1817,7 @@ async fn inspect_one(
         }
         _ => Err(crate::tool_error::user(
             crate::tool_error::ToolErrorKind::InvalidInput,
-            "unknown inspection kind; supported: read, search, list, changes, instructions",
+            "unknown inspection kind; supported: read, search, list, changes, instructions, project",
         )),
     }
 }
@@ -2071,6 +2124,7 @@ fn transfer_action(
     let owner = &ctx.auth.owner;
     let registry = &state.paths.transfers;
     match action {
+        "recovery_status" => Ok(state.paths.transfer_recovery.status(Some(owner))),
         "list" => Ok(registry.list(owner)),
         "status" | "cancel" => {
             let job = registry.get(owner, s(args, "transfer_id")?)?;
@@ -2130,6 +2184,7 @@ fn transfer_action(
                         let p = &blocking_state.paths;
                         let a = &blocking_job.args;
                         p.recovery.require_clear(&auth.owner)?;
+                        p.transfer_recovery.require_clear()?;
                         if !auth.active(&blocking_state) {
                             blocking_job.cancel();
                         }
@@ -2148,6 +2203,7 @@ fn transfer_action(
                                         opt(a, "instructions_digest"),
                                         Some(&blocking_job),
                                         security_mode,
+                                        &auth.owner,
                                     )
                                 } else {
                                     p.move_with_progress(
@@ -2157,6 +2213,7 @@ fn transfer_action(
                                         opt(a, "instructions_digest"),
                                         Some(&blocking_job),
                                         security_mode,
+                                        &auth.owner,
                                     )
                                 };
                                 match result {
@@ -2190,6 +2247,21 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
     if matches!(name, "path_operation" | "copy_path" | "move_path")
         && let Some(action) = checked_str(a, "transfer_action")?
     {
+        if matches!(action, "recover" | "acknowledge") {
+            let _mutation = state.mutation_lane.lock().await;
+            ctx.check(state)?;
+            let paths = state.paths.clone();
+            let owner = ctx.auth.owner.clone();
+            let id = s(a, "recovery_id")?.to_owned();
+            let digest = checked_str(a, "instructions_digest")?.map(str::to_owned);
+            let acknowledge = action == "acknowledge";
+            return tokio::task::spawn_blocking(move || {
+                paths
+                    .transfer_recovery
+                    .recover(&paths, &owner, &id, digest.as_deref(), acknowledge)
+            })
+            .await?;
+        }
         return transfer_action(state, name, a, ctx, action);
     }
     // Workflow verification and receipt-backed changes must not interleave.
@@ -2233,11 +2305,13 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
         && opt(a, "action") != Some("status"))
     {
         p.recovery.require_clear(&ctx.auth.owner)?;
+        p.transfer_recovery.require_clear()?;
     }
     match name {
         "server_status" => {
             let mut status = state.status();
             status["interrupted_edit"] = p.recovery.status(Some(&ctx.auth.owner));
+            status["interrupted_transfer"] = p.transfer_recovery.status(Some(&ctx.auth.owner));
             Ok(status)
         }
         "read_text_files" => read_text_files_batch(state, a, ctx).await,
@@ -2324,6 +2398,37 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
             let launch = parse_launch(p, a, &cwd)?;
             let enable_stdin = checked_bool(a, "enable_stdin")?;
             let max_runtime = managed_runtime(a)?;
+            if checked_bool(a, "terminal")? {
+                if name != "exec_command" || !checked_bool(a, "background")? {
+                    return Err(option_type_error(
+                        "terminal",
+                        "used with exec_command background=true or start_process",
+                    ));
+                }
+                let (columns, rows) = terminal_dimensions(a)?;
+                let result = state
+                    .processes
+                    .start_terminal(
+                        &ctx.auth.owner,
+                        launch.launch(),
+                        &cwd,
+                        max_runtime,
+                        columns,
+                        rows,
+                    )
+                    .await?;
+                if !ctx.active(state) {
+                    let _ = state
+                        .processes
+                        .stop(
+                            Some(&ctx.auth.owner),
+                            result["process_id"].as_str().unwrap_or(""),
+                        )
+                        .await;
+                    ctx.check(state)?;
+                }
+                return Ok(result);
+            }
             if name == "exec_command" && b(a, "background", false) {
                 state.processes.start_launch(
                     &ctx.auth.owner,
@@ -2399,6 +2504,31 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 opt(a, "instructions_digest"),
             )?;
             let launch = parse_launch(p, a, &cwd)?;
+            if checked_bool(a, "terminal")? {
+                let (columns, rows) = terminal_dimensions(a)?;
+                let result = state
+                    .processes
+                    .start_terminal(
+                        &ctx.auth.owner,
+                        launch.launch(),
+                        &cwd,
+                        managed_runtime(a)?,
+                        columns,
+                        rows,
+                    )
+                    .await?;
+                if !ctx.active(state) {
+                    let _ = state
+                        .processes
+                        .stop(
+                            Some(&ctx.auth.owner),
+                            result["process_id"].as_str().unwrap_or(""),
+                        )
+                        .await;
+                    ctx.check(state)?;
+                }
+                return Ok(result);
+            }
             state.processes.start_launch(
                 &ctx.auth.owner,
                 launch.launch(),
@@ -2425,7 +2555,7 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
         }
         "process_control" => match s(a, "action")? {
             "list" => Ok(state.processes.list(Some(&ctx.auth.owner)).await),
-            action @ ("status" | "input" | "status_batch") => {
+            action @ ("status" | "input" | "status_batch" | "resize") => {
                 process_status_action(state, a, &ctx.auth.owner, action).await
             }
             "stop" => {
@@ -2475,10 +2605,25 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
                         })? as usize,
                 ),
             };
-            let mut result = p.open_workspace(s(a, "path")?, entries)?;
+            let mut result = if checked_bool(a, "analyze_project")? {
+                p.open_workspace_options(
+                    s(a, "path")?,
+                    entries,
+                    Some(project_options(
+                        a,
+                        checked_usize(a, "analysis_max_chars")?.unwrap_or(20000),
+                    )?),
+                )?
+            } else {
+                p.open_workspace(s(a, "path")?, entries)?
+            };
             let recovery = p.recovery.status(Some(&ctx.auth.owner));
             if recovery["pending"] == true {
                 result["interrupted_edit"] = recovery;
+            }
+            let transfer = p.transfer_recovery.status(Some(&ctx.auth.owner));
+            if transfer["pending"] == true {
+                result["interrupted_transfer"] = transfer;
             }
             Ok(result)
         }
@@ -2591,6 +2736,7 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
                         opt(a, "instructions_digest"),
                         None,
                         crate::tools::security::Mode::parse(checked_str(a, "security_mode")?)?,
+                        &ctx.auth.owner,
                     )
                 })
         }
@@ -2605,6 +2751,7 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
                         opt(a, "instructions_digest"),
                         None,
                         crate::tools::security::Mode::parse(checked_str(a, "security_mode")?)?,
+                        &ctx.auth.owner,
                     )
                 })
         }
@@ -2663,6 +2810,7 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
                             opt(a, "instructions_digest"),
                             None,
                             crate::tools::security::Mode::parse(checked_str(a, "security_mode")?)?,
+                            &ctx.auth.owner,
                         ),
                         "move" => p.move_with_progress(
                             s(a, "path")?,
@@ -2671,6 +2819,7 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
                             opt(a, "instructions_digest"),
                             None,
                             crate::tools::security::Mode::parse(checked_str(a, "security_mode")?)?,
+                            &ctx.auth.owner,
                         ),
                         "delete" => p.delete(
                             s(a, "path")?,
