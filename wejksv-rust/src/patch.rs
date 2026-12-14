@@ -417,6 +417,61 @@ pub type ExpectedFiles<'a> = (
     &'a Path,
     &'a std::collections::BTreeMap<PathBuf, Option<String>>,
 );
+
+/// Plan with the same path rules, instruction context and patch parser as
+/// apply(), but never write files, journal entries, or undo records.
+pub(crate) fn preview(paths: &Paths, patch: &str, digest: Option<&str>) -> Result<Value> {
+    let ops = parse(patch)?;
+    let affected = resolve_affected(paths, &ops)?;
+    let references = ops
+        .iter()
+        .flat_map(|op| std::iter::once(op.path.as_str()).chain(op.moveto.as_deref()))
+        .collect::<Vec<_>>();
+    for path in &affected {
+        paths.require_write(path)?;
+    }
+    paths.require_context(&references, &affected, digest)?;
+    let changes: Vec<_> = plan(paths, &ops)?
+        .into_iter()
+        .filter(|c| c.destination.is_some() || c.original != c.payload)
+        .collect();
+    if changes.is_empty() {
+        return Err(crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            "Patch would make no file changes",
+        ));
+    }
+    let files: Vec<Value> = changes
+        .iter()
+        .map(|c| {
+            json!({
+                "path":c.destination.as_ref().unwrap_or(&c.source).display().to_string(),
+                "previous_path":c.destination.as_ref().map(|_|c.source.display().to_string()),
+                "operation":c.kind,"additions":c.additions,"removals":c.removals
+            })
+        })
+        .collect();
+    let images: Vec<Value> = changes
+        .iter()
+        .map(|c| {
+            json!({
+                "source_path":c.source.display().to_string(),
+                "result_path":c.destination.as_ref().unwrap_or(&c.source).display().to_string(),
+                "before_bytes":c.original.as_ref().map(Vec::len),
+                "after_bytes":c.payload.as_ref().map(Vec::len),
+                "before_sha256":c.original.as_ref().map(|b| crate::storage::sha256(b)),
+                "after_sha256":c.payload.as_ref().map(|b| crate::storage::sha256(b))
+            })
+        })
+        .collect();
+    Ok(json!({
+        "status":"preview","file_count":files.len(),
+        "additions":changes.iter().map(|c|c.additions).sum::<usize>(),
+        "removals":changes.iter().map(|c|c.removals).sum::<usize>(),
+        "files":files,"preview_images":images,"undo_id":null,"undo_available":false
+    }))
+}
+
 pub fn apply(
     paths: &Paths,
     owner: &str,

@@ -1,11 +1,10 @@
 mod process;
+mod text_window;
 use crate::{
     config::PathRule,
     instructions,
     state::now,
-    storage::{
-        JsonStore, atomic_write_checked, check_file_state, file_state, read_bounded, sha256,
-    },
+    storage::{JsonStore, atomic_write_checked, check_file_state, file_state, sha256},
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -21,13 +20,17 @@ use process::{blocked_env_name, bounded, compress_repeated_lines};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cmp::Ordering,
     collections::{HashMap, VecDeque},
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, OnceLock},
     time::Duration,
 };
+pub(crate) use text_window::ReadOptions;
 use tokio::{io::AsyncReadExt, process::Command};
 use uuid::Uuid;
 
@@ -39,6 +42,64 @@ pub const WORKSPACE_TTL_SECONDS: u64 = 86_400;
 const MAX_UNDO_ENTRIES: usize = 32;
 const MAX_UNDO_BYTES: usize = 16 * 1024 * 1024;
 pub const UNDO_TTL_SECONDS: u64 = 86_400;
+
+#[derive(Default)]
+pub(crate) struct SearchOptions<'a> {
+    pub case: Option<&'a str>,
+    pub whole_word: bool,
+    pub include_hidden: bool,
+    pub max_depth: Option<usize>,
+    pub globs: Vec<&'a str>,
+    pub column: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct DirectoryOptions<'a> {
+    pub entry_type: Option<&'a str>,
+    pub name_contains: Option<&'a str>,
+    pub descending: bool,
+    pub listing_hash: bool,
+    pub expected_listing_sha256: Option<&'a str>,
+}
+
+// Selection avoids sorting entries outside the requested page. The ordinal
+// makes equal case-folded keys match the previous stable sort's ordering.
+fn sorted_page<T>(
+    rows: &mut [T],
+    offset: usize,
+    end: usize,
+    compare: impl Fn(&T, &T) -> Ordering + Copy,
+) -> &[T] {
+    if offset == end {
+        return &rows[offset..end];
+    }
+    if end < rows.len() {
+        rows.select_nth_unstable_by(end, compare);
+    }
+    let prefix = &mut rows[..end];
+    if offset != 0 {
+        prefix.select_nth_unstable_by(offset, compare);
+    }
+    let page = &mut prefix[offset..];
+    page.sort_unstable_by(compare);
+    page
+}
+
+#[cfg_attr(test, derive(Clone))]
+struct DirectoryRow {
+    name: OsString,
+    folded: String,
+    kind: &'static str,
+    ordinal: usize,
+}
+
+fn directory_order(a: &DirectoryRow, b: &DirectoryRow) -> Ordering {
+    (a.kind != "directory", &a.folded, a.ordinal).cmp(&(
+        b.kind != "directory",
+        &b.folded,
+        b.ordinal,
+    ))
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct WorkspaceRecord {
@@ -644,6 +705,7 @@ impl Paths {
             Ok(ctx)
         }
     }
+    #[cfg(test)]
     pub fn list_directory(
         &self,
         value: Option<&str>,
@@ -651,8 +713,19 @@ impl Paths {
         cursor: Option<&str>,
         details: bool,
     ) -> Result<Value> {
+        self.list_directory_options(value, max, cursor, details, DirectoryOptions::default())
+    }
+
+    pub(crate) fn list_directory_options(
+        &self,
+        value: Option<&str>,
+        max: usize,
+        cursor: Option<&str>,
+        details: bool,
+        options: DirectoryOptions<'_>,
+    ) -> Result<Value> {
         let target = self.resolve(value)?;
-        let page = self.directory_page(&target, max, cursor, details)?;
+        let page = self.directory_page_options(&target, max, cursor, details, options)?;
         self.attach_context(page, value, &target)
     }
 
@@ -662,6 +735,17 @@ impl Paths {
         max: usize,
         cursor: Option<&str>,
         details: bool,
+    ) -> Result<Value> {
+        self.directory_page_options(target, max, cursor, details, DirectoryOptions::default())
+    }
+
+    fn directory_page_options(
+        &self,
+        target: &Path,
+        max: usize,
+        cursor: Option<&str>,
+        details: bool,
+        options: DirectoryOptions<'_>,
     ) -> Result<Value> {
         self.require_read(target)?;
         if !target.is_dir() {
@@ -674,8 +758,22 @@ impl Paths {
             )
         })?;
         let limit = max.clamp(1, 1_000);
+        let filter_type = options.entry_type.unwrap_or("all");
+        if !matches!(
+            filter_type,
+            "all" | "file" | "directory" | "symlink" | "other"
+        ) || options
+            .name_contains
+            .is_some_and(|s| s.contains('\0') || s.len() > 4096)
+        {
+            return Err(crate::tool_error::user(
+                crate::tool_error::ToolErrorKind::InvalidInput,
+                "Invalid directory entry_type or name_contains filter",
+            ));
+        }
+        let needle = options.name_contains.map(str::to_lowercase);
         let mut rows = Vec::new();
-        for item in fs::read_dir(target)? {
+        for (ordinal, item) in fs::read_dir(target)?.enumerate() {
             let item = item?;
             let kind = item
                 .file_type()
@@ -692,13 +790,20 @@ impl Paths {
                     }
                 })
                 .unwrap_or("other");
-            rows.push((
-                item.file_name().to_string_lossy().into_owned(),
-                item.path(),
+            let name = item.file_name();
+            let folded = name.to_string_lossy().to_lowercase();
+            if (filter_type != "all" && kind != filter_type)
+                || needle.as_ref().is_some_and(|n| !folded.contains(n))
+            {
+                continue;
+            }
+            rows.push(DirectoryRow {
+                name,
+                folded,
                 kind,
-            ));
+                ordinal,
+            });
         }
-        rows.sort_by_cached_key(|row| (row.2 != "directory", row.0.to_lowercase()));
         let total = rows.len();
         if offset > total {
             return Err(crate::tool_error::user(
@@ -707,20 +812,56 @@ impl Paths {
             ));
         }
         let end = offset.saturating_add(limit).min(total);
-        let page = &rows[offset..end];
+        let order = |a: &DirectoryRow, b: &DirectoryRow| {
+            if options.descending {
+                (a.kind != "directory")
+                    .cmp(&(b.kind != "directory"))
+                    .then_with(|| b.folded.cmp(&a.folded))
+                    .then_with(|| a.ordinal.cmp(&b.ordinal))
+            } else {
+                directory_order(a, b)
+            }
+        };
+        let mut listing_sha256 = None;
+        let page = if options.listing_hash || options.expected_listing_sha256.is_some() {
+            use sha2::{Digest, Sha256};
+            rows.sort_unstable_by(order);
+            let mut hasher = Sha256::new();
+            for row in &rows {
+                let name = row.name.as_encoded_bytes();
+                hasher.update((name.len() as u64).to_le_bytes());
+                hasher.update(name);
+                hasher.update(row.kind.as_bytes());
+                hasher.update([0]);
+            }
+            let hash = hex::encode(hasher.finalize());
+            if let Some(expected) = options.expected_listing_sha256 {
+                if !hash.eq_ignore_ascii_case(expected) {
+                    return Err(crate::tool_error::user(
+                        crate::tool_error::ToolErrorKind::InvalidInput,
+                        "Directory listing changed; restart pagination",
+                    ));
+                }
+            }
+            listing_sha256 = Some(hash);
+            &rows[offset..end]
+        } else {
+            sorted_page(&mut rows, offset, end, order)
+        };
         let entries: Vec<Value> = if details {
             page.iter()
-                .map(|(name, path, kind)| {
-                    let meta = fs::symlink_metadata(path).ok();
+                .map(|row| {
+                    let path = target.join(&row.name);
+                    let meta = fs::symlink_metadata(&path).ok();
                     let modified = meta
                         .as_ref()
                         .and_then(|value| value.modified().ok())
                         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|duration| duration.as_secs());
                     json!({
-                        "name":name,
+                        "name":row.name.to_string_lossy(),
                         "path":path.display().to_string(),
-                        "type":kind,
+                        "type":row.kind,
                         "size":meta.as_ref().and_then(|value|if value.is_file(){Some(value.len())}else{None}),
                         "modified_at":modified
                     })
@@ -728,8 +869,9 @@ impl Paths {
                 .collect()
         } else {
             page.iter()
-                .map(|(name, _, kind)| {
-                    if *kind == "directory" {
+                .map(|row| {
+                    let name = row.name.to_string_lossy();
+                    if row.kind == "directory" {
                         json!(format!("{name}/"))
                     } else {
                         json!(name)
@@ -738,7 +880,7 @@ impl Paths {
                 .collect()
         };
         let next_cursor = (end < total).then(|| end.to_string());
-        Ok(json!({
+        let mut result = json!({
             "path":target.display().to_string(),
             "entries":entries,
             "entry_format":if details { "full" } else { "names" },
@@ -746,7 +888,11 @@ impl Paths {
             "total":total,
             "truncated":next_cursor.is_some(),
             "next_cursor":next_cursor
-        }))
+        });
+        if let Some(hash) = listing_sha256 {
+            result["listing_sha256"] = json!(hash);
+        }
+        Ok(result)
     }
     pub fn read_text(
         &self,
@@ -755,6 +901,25 @@ impl Paths {
         max_lines: usize,
         max_chars: usize,
         start_char: usize,
+    ) -> Result<Value> {
+        self.read_text_options(
+            value,
+            start_line,
+            max_lines,
+            max_chars,
+            start_char,
+            ReadOptions::default(),
+        )
+    }
+
+    pub(crate) fn read_text_options(
+        &self,
+        value: &str,
+        start_line: usize,
+        max_lines: usize,
+        max_chars: usize,
+        start_char: usize,
+        options: ReadOptions<'_>,
     ) -> Result<Value> {
         let target = self.resolve(Some(value))?;
         self.require_read(&target)?;
@@ -771,58 +936,61 @@ impl Paths {
             ));
         }
         #[cfg(windows)]
-        let payload = if self.path_rules.is_empty() {
-            read_bounded(&target, MAX_TEXT_BYTES)?
+        let file = if self.path_rules.is_empty() {
+            fs::File::open(&target)?
         } else {
-            crate::storage::read_bounded_validated(&target, MAX_TEXT_BYTES, |opened| {
-                self.require_read(opened)
-            })?
+            crate::storage::open_validated_file(&target, |opened| self.require_read(opened))?
         };
         #[cfg(not(windows))]
-        let payload = read_bounded(&target, MAX_TEXT_BYTES)?;
-        if payload.iter().take(8192).any(|b| *b == 0) {
-            bail!("Binary files are not returned as text")
+        let file = fs::File::open(&target)?;
+        // Check the actual opened handle and also enforce the cap while
+        // streaming, because another writer may grow the file after metadata.
+        if file.metadata()?.len() > MAX_TEXT_BYTES as u64 {
+            bail!("File is larger than {MAX_TEXT_BYTES} bytes");
         }
-        let text = String::from_utf8_lossy(
-            payload
-                .strip_prefix(&[0xef, 0xbb, 0xbf])
-                .unwrap_or(&payload),
-        );
-        let total_lines = text.split_inclusive('\n').count();
-        let mut line_idx = start_line.saturating_sub(1);
-        let mut char_idx = start_char;
-        let mut selected = String::new();
-        let mut selected_chars = 0usize;
-        let mut touched = 0;
-        let char_limit = max_chars.clamp(1000, MAX_READ_CHARS);
-        let mut lines = text.split_inclusive('\n').skip(line_idx);
-        while line_idx < total_lines
-            && touched < max_lines.clamp(1, 10_000)
-            && selected_chars < char_limit
-        {
-            let Some(line) = lines.next() else { break };
-            let line_chars = line.chars().count();
-            let offset = char_idx.min(line_chars);
-            let remaining = char_limit - selected_chars;
-            let take = (line_chars - offset).min(remaining);
-            selected.extend(line.chars().skip(offset).take(take));
-            selected_chars += take;
-            touched += 1;
-            if offset + take < line_chars {
-                char_idx = offset + take;
-                break;
-            } else {
-                line_idx += 1;
-                char_idx = 0
-            }
+        let max_lines = max_lines.clamp(1, 10_000);
+        let max_chars = max_chars.clamp(1000, MAX_READ_CHARS);
+        let (window, actual_start, encoding, file_hash) = if options.needs_payload() {
+            let extended = text_window::read_extended(
+                file,
+                MAX_TEXT_BYTES,
+                start_line,
+                max_lines,
+                max_chars,
+                start_char,
+                options,
+            )?;
+            (
+                extended.window,
+                extended.start_line,
+                Some(extended.encoding),
+                extended.file_sha256,
+            )
+        } else {
+            (
+                text_window::read_window(
+                    file,
+                    MAX_TEXT_BYTES,
+                    start_line,
+                    max_lines,
+                    max_chars,
+                    start_char,
+                )?,
+                start_line.max(1),
+                None,
+                None,
+            )
+        };
+        let more = window.next_line < window.total_lines;
+        let hash = sha256(window.content.as_bytes());
+        let mut result = json!({"path":target.display().to_string(),"content":window.content,"start_line":actual_start,"start_char":start_char,"returned_lines":window.returned_lines,"returned_chars":window.returned_chars,"total_lines":window.total_lines,"truncated":more,"next_start_line":if more{Some(window.next_line+1)}else{None},"next_start_char":if more{Some(window.next_char)}else{None},"content_sha256":hash,"size":window.size});
+        if let Some(encoding) = encoding {
+            result["encoding"] = json!(encoding);
         }
-        let more = line_idx < total_lines;
-        let hash = sha256(selected.as_bytes());
-        self.attach_context(
-            json!({"path":target.display().to_string(),"content":selected,"start_line":start_line.max(1),"start_char":start_char,"returned_lines":touched,"returned_chars":selected_chars,"total_lines":total_lines,"truncated":more,"next_start_line":if more{Some(line_idx+1)}else{None},"next_start_char":if more{Some(char_idx)}else{None},"content_sha256":hash,"size":payload.len()}),
-            Some(value),
-            &target,
-        )
+        if let Some(hash) = file_hash {
+            result["file_sha256"] = json!(hash);
+        }
+        self.attach_context(result, Some(value), &target)
     }
     pub fn write_text(
         &self,
@@ -858,6 +1026,7 @@ impl Paths {
             json!({"path":target.display().to_string(),"bytes_written":content.len(),"undo_id":undo_id,"undo_available":undo_available}),
         )
     }
+    #[cfg(test)]
     pub fn replace_text(
         &self,
         value: &str,
@@ -865,6 +1034,18 @@ impl Paths {
         new: &str,
         count: usize,
         digest: Option<&str>,
+    ) -> Result<Value> {
+        self.replace_text_expected(value, old, new, count, digest, None)
+    }
+
+    pub(crate) fn replace_text_expected(
+        &self,
+        value: &str,
+        old: &str,
+        new: &str,
+        count: usize,
+        digest: Option<&str>,
+        expected_occurrences: Option<usize>,
     ) -> Result<Value> {
         if old.is_empty() {
             bail!("The old text cannot be empty")
@@ -876,6 +1057,16 @@ impl Paths {
         let text =
             String::from_utf8(file_state(&target, MAX_TEXT_BYTES)?.context("File not found")?)?;
         let occurrences = text.matches(old).count();
+        if let Some(expected) = expected_occurrences {
+            if occurrences != expected {
+                return Err(crate::tool_error::user(
+                    crate::tool_error::ToolErrorKind::InvalidInput,
+                    format!(
+                        "Expected {expected} occurrences of old text, found {occurrences}; no file changes"
+                    ),
+                ));
+            }
+        }
         if occurrences == 0 {
             bail!("Old text was not found")
         }
@@ -1046,6 +1237,7 @@ impl Paths {
         remove_path(&target)?;
         Ok(json!({"deleted":expected}))
     }
+    #[cfg(test)]
     pub async fn search(
         &self,
         query: &str,
@@ -1055,12 +1247,51 @@ impl Paths {
         max_results: usize,
         max_chars: usize,
     ) -> Result<Value> {
-        if query.contains('\0') || glob.is_some_and(|g| g.contains('\0')) {
+        self.search_options(
+            query,
+            path,
+            glob,
+            regex,
+            max_results,
+            max_chars,
+            SearchOptions::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn search_options(
+        &self,
+        query: &str,
+        path: Option<&str>,
+        glob: Option<&str>,
+        regex: bool,
+        max_results: usize,
+        max_chars: usize,
+        options: SearchOptions<'_>,
+    ) -> Result<Value> {
+        if query.contains('\0')
+            || glob.is_some_and(|g| g.contains('\0'))
+            || options.globs.iter().any(|g| g.contains('\0'))
+            || options.globs.len() > 32
+            || options.globs.iter().any(|g| g.len() > 4096)
+            || options.max_depth.is_some_and(|d| d > 128)
+        {
             return Err(crate::tool_error::user(
                 crate::tool_error::ToolErrorKind::InvalidInput,
-                "search query or glob contains a NUL character",
+                "invalid search query, glob or depth (NUL, glob count/length or depth limit)",
             ));
         }
+        let case_flag = match options.case.unwrap_or("sensitive") {
+            "sensitive" => "--case-sensitive",
+            "insensitive" => "--ignore-case",
+            "smart" => "--smart-case",
+            _ => {
+                return Err(crate::tool_error::user(
+                    crate::tool_error::ToolErrorKind::InvalidInput,
+                    "case must be sensitive, insensitive or smart",
+                ));
+            }
+        };
         let target = self.resolve(path)?;
         self.require_read(&target)?;
         if target.is_dir() {
@@ -1084,12 +1315,30 @@ impl Paths {
             "--color",
             "never",
             "--max-count",
-            &limit.to_string(),
+            // rg applies this limit per file. Request one extra match so
+            // the global reader can distinguish exactly full from truncated.
+            &limit.saturating_add(1).to_string(),
         ]);
         if !regex {
             cmd.arg("--fixed-strings");
         }
+        cmd.arg(case_flag);
+        if options.whole_word {
+            cmd.arg("--word-regexp");
+        }
+        if options.include_hidden {
+            cmd.arg("--hidden");
+        }
+        if options.column {
+            cmd.args(["--with-filename", "--column"]);
+        }
+        if let Some(depth) = options.max_depth {
+            cmd.args(["--max-depth", &depth.to_string()]);
+        }
         if let Some(g) = glob {
+            cmd.args(["--glob", g]);
+        }
+        for g in options.globs {
             cmd.args(["--glob", g]);
         }
         cmd.arg("--")
@@ -1975,6 +2224,97 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn listing_fixture(count: usize) -> Vec<DirectoryRow> {
+        (0..count)
+            .map(|ordinal| {
+                let n = ordinal.wrapping_mul(104_729) % 32749;
+                let name = if ordinal % 7 == 0 {
+                    format!("Folder-{n:05}")
+                } else if ordinal % 2 == 0 {
+                    format!("FILE-{n:05}.txt")
+                } else {
+                    format!("file-{n:05}.txt")
+                };
+                DirectoryRow {
+                    folded: name.to_lowercase(),
+                    name: name.into(),
+                    kind: if ordinal % 7 == 0 {
+                        "directory"
+                    } else {
+                        "file"
+                    },
+                    ordinal,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn partial_directory_sort_matches_stable_full_order() {
+        let rows = listing_fixture(70_000);
+        let mut expected = rows.clone();
+        expected.sort_by(|a, b| {
+            (a.kind != "directory", &a.folded).cmp(&(b.kind != "directory", &b.folded))
+        });
+        for (offset, size) in [
+            (0, 0),
+            (0, 1),
+            (0, 50),
+            (0, 1000),
+            (9_999, 200),
+            (32_000, 1000),
+            (69_990, 10),
+            (70_000, 0),
+            (0, 70_000),
+        ] {
+            let mut actual = rows.clone();
+            let end = (offset + size).min(rows.len());
+            let selected = sorted_page(&mut actual, offset, end, directory_order);
+            assert_eq!(
+                selected.iter().map(|r| r.ordinal).collect::<Vec<_>>(),
+                expected[offset..end]
+                    .iter()
+                    .map(|r| r.ordinal)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual directory page benchmark"]
+    fn benchmark_directory_page_sort() {
+        use std::{hint::black_box, time::Instant};
+        let rows = listing_fixture(200_000);
+        for offset in [0, 50_000, 199_900] {
+            let mut legacy = rows.clone();
+            let mut candidate = rows.clone();
+            let start = Instant::now();
+            legacy.sort_by(|a, b| {
+                (a.kind != "directory", &a.folded).cmp(&(b.kind != "directory", &b.folded))
+            });
+            let old = start.elapsed();
+            let start = Instant::now();
+            let selected = black_box(sorted_page(
+                &mut candidate,
+                offset,
+                offset + 100,
+                directory_order,
+            ));
+            let new = start.elapsed();
+            assert_eq!(
+                selected.iter().map(|r| r.ordinal).collect::<Vec<_>>(),
+                legacy[offset..offset + 100]
+                    .iter()
+                    .map(|r| r.ordinal)
+                    .collect::<Vec<_>>()
+            );
+            println!(
+                "directory_sort count={} offset={offset} full={old:?} page={new:?} ratio={:.2}x",
+                rows.len(),
+                old.as_secs_f64() / new.as_secs_f64()
+            );
+        }
+    }
     #[test]
     fn root_path_containment_includes_volume_children_not_sibling_prefixes() {
         let path = env::temp_dir();
@@ -2173,6 +2513,148 @@ mod tests {
 
         fs::remove_dir_all(root)?;
         let _ = fs::remove_dir_all(state);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_filters_and_listing_guard_preserve_pagination() -> Result<()> {
+        let root = env::temp_dir().join(format!("webjk-filter-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("folder.txt"))?;
+        for name in ["Alpha.TXT", "beta.txt", "z.bin"] {
+            fs::write(root.join(name), b"x")?;
+        }
+        let state = root.with_extension("state");
+        let paths = Paths::new(root.clone(), &root, state.clone());
+        let first = paths.list_directory_options(
+            None,
+            1,
+            None,
+            false,
+            DirectoryOptions {
+                entry_type: Some("file"),
+                name_contains: Some(".txt"),
+                descending: true,
+                listing_hash: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(first["entries"], json!(["beta.txt"]));
+        assert_eq!(first["total"], 2);
+        let hash = first["listing_sha256"].as_str().unwrap();
+        let options = || DirectoryOptions {
+            entry_type: Some("file"),
+            name_contains: Some(".txt"),
+            descending: true,
+            expected_listing_sha256: Some(hash),
+            ..Default::default()
+        };
+        let second = paths.list_directory_options(None, 1, Some("1"), true, options())?;
+        assert_eq!(second["entries"][0]["name"], "Alpha.TXT");
+        fs::write(root.join("another.txt"), b"x")?;
+        assert!(
+            paths
+                .list_directory_options(None, 1, Some("1"), false, options())
+                .unwrap_err()
+                .to_string()
+                .contains("listing changed")
+        );
+        fs::remove_dir_all(root)?;
+        fs::remove_dir_all(state)?;
+        Ok(())
+    }
+
+    #[test]
+    fn patch_preview_and_expected_replacement_count_never_write_on_rejection() -> Result<()> {
+        let root = env::temp_dir().join(format!("webjk-preview-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let state = root.with_extension("state");
+        let paths = Paths::new(root.clone(), &root, state.clone());
+        let file = root.join("note.txt");
+        fs::write(&file, b"same\nsame\n")?;
+        let patch = "*** Begin Patch\n*** Update File: note.txt\n@@\n-same\n+other\n*** Add File: new.txt\n+preview\n*** End Patch";
+        let result = crate::patch::preview(&paths, patch, None)?;
+        assert_eq!(result["status"], "preview");
+        assert_eq!(result["file_count"], 2);
+        assert_eq!(result["undo_available"], false);
+        assert_eq!(
+            result["preview_images"][0]["before_sha256"],
+            crate::storage::sha256(b"same\nsame\n")
+        );
+        assert_eq!(fs::read(&file)?, b"same\nsame\n");
+        assert!(!root.join("new.txt").exists());
+        assert!(
+            paths
+                .replace_text_expected("note.txt", "same", "other", 1, None, Some(1))
+                .unwrap_err()
+                .to_string()
+                .contains("found 2")
+        );
+        assert_eq!(fs::read(&file)?, b"same\nsame\n");
+        let changed = paths.replace_text_expected("note.txt", "same", "other", 1, None, Some(2))?;
+        assert_eq!(changed["replacements"], 1);
+        assert_eq!(fs::read(&file)?, b"other\nsame\n");
+        fs::remove_dir_all(root)?;
+        fs::remove_dir_all(state)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_reports_truncation_when_one_file_exceeds_limit() -> Result<()> {
+        let root = env::temp_dir().join(format!("webjk-search-limit-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let state = root.with_extension("state");
+        let paths = Paths::new(root.clone(), project, state.clone());
+        // build.ps1 provides rg; a source-only cargo test can run without it.
+        if paths.rg.is_none() {
+            eprintln!("search integration skipped: ripgrep not installed");
+            fs::remove_dir_all(root)?;
+            fs::remove_dir_all(state)?;
+            return Ok(());
+        }
+        let file = root.join("matches.txt");
+        let value = file.to_string_lossy();
+        for (count, truncated) in [(4, false), (5, false), (6, true), (50, true)] {
+            fs::write(&file, "needle\n".repeat(count))?;
+            let result = paths
+                .search("needle", Some(&value), None, false, 5, 20_000)
+                .await?;
+            assert_eq!(result["count"], count.min(5));
+            assert_eq!(result["truncated"], truncated, "count={count}: {result}");
+        }
+        fs::write(&file, "Needle\nneedles\nprefix needle\n")?;
+        fs::write(root.join("excluded.txt"), "needle\n")?;
+        let result = paths
+            .search_options(
+                "needle",
+                None,
+                None,
+                false,
+                20,
+                20_000,
+                SearchOptions {
+                    case: Some("insensitive"),
+                    whole_word: true,
+                    globs: vec!["*.txt", "!excluded.txt"],
+                    column: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(result["count"], 2, "{result}");
+        let matches = result["matches"].as_array().unwrap();
+        assert!(
+            matches
+                .iter()
+                .any(|v| v.as_str().unwrap().contains(":1:1:Needle"))
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|v| v.as_str().unwrap().contains(":3:8:prefix needle"))
+        );
+        fs::remove_dir_all(root)?;
+        fs::remove_dir_all(state)?;
         Ok(())
     }
 

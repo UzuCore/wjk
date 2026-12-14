@@ -8,20 +8,28 @@ use std::{
     path::Path,
 };
 
+#[cfg(test)]
 pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     read_handle_bounded(fs::File::open(path)?, limit)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub fn read_bounded_validated(
     path: &Path,
     limit: usize,
     validate: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Vec<u8>> {
+    read_handle_bounded(open_validated_file(path, validate)?, limit)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_validated_file(
+    path: &Path,
+    validate: impl FnOnce(&Path) -> Result<()>,
+) -> Result<fs::File> {
     let file = fs::File::open(path)?;
-    let opened = opened_path(&file)?;
-    validate(&opened)?;
-    read_handle_bounded(file, limit)
+    validate(&opened_path(&file)?)?;
+    Ok(file)
 }
 
 #[cfg(windows)]

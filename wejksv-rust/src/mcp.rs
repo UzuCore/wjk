@@ -852,6 +852,8 @@ fn tool_output_schema(name: &str) -> Value {
             "next_start_line":output_nullable("integer"),
             "next_start_char":output_nullable("integer"),
             "content_sha256":{"type":"string"},
+            "file_sha256":{"type":"string"},
+            "encoding":{"type":"string"},
             "size":{"type":"integer"}
         }),
         &[
@@ -970,6 +972,7 @@ fn tool_output_schema(name: &str) -> Value {
                 "path":{"type":"string"},
                 "entries":{"type":"array","items":{"oneOf":[{"type":"string"},directory_entry]}},
                 "entry_format":{"type":"string","enum":["names","full"]},
+                "listing_sha256":{"type":"string"},
                 "returned":{"type":"integer"},
                 "total":{"type":"integer"},
                 "truncated":{"type":"boolean"},
@@ -1052,7 +1055,8 @@ fn tool_output_schema(name: &str) -> Value {
         ),
         "apply_patch" => output_obj(
             json!({
-                "status":{"type":"string","const":"applied"},"file_count":{"type":"integer"},
+                "status":{"type":"string","enum":["applied","preview"]},"file_count":{"type":"integer"},
+                "preview_images":{"type":"array","items":{"type":"object"}},
                 "additions":{"type":"integer"},"removals":{"type":"integer"},
                 "files":{"type":"array","items":{"type":"object","properties":{
                     "path":{"type":"string"},"previous_path":output_nullable("string"),
@@ -1196,9 +1200,17 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     if full {
         all.push(descriptor("project_instructions","Compatibility fallback for reading applicable AGENTS.md without registering a reusable workspace.",obj(json!({"paths":nullable("array",Value::Null),"known_digest":nullable("string",Value::Null)}),&[]),ro.clone()));
     }
-    all.push(descriptor("list_directory","List one directory in stable pages. Returns names only by default; set details=true only when file metadata is needed. Prefer search_files when the target name or text is already known.",obj(json!({"path":nullable("string",Value::Null),"max_entries":{"type":"integer","default":100,"minimum":1,"maximum":1000},"cursor":nullable("string",Value::Null),"details":{"type":"boolean","default":false}}),&[]),ro.clone()));
-    all.push(descriptor("read_text_file","Read a bounded UTF-8 range. Continue with next_start_line and next_start_char when truncated.",obj(json!({"path":{"type":"string"},"start_line":{"type":"integer","default":1},"max_lines":{"type":"integer","default":2000},"max_chars":{"type":"integer","default":20000},"start_char":{"type":"integer","default":0}}),&["path"]),ro.clone()));
-    all.push(descriptor("read_text_files",&format!("Batch up to {} independent read-only operations in one call. Default kind=read; optional kind=search, list, changes, or instructions. Prefer a mixed batch over separate tool calls. One shared output budget; results remain in request order.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(json!({"kind":{"type":"string","enum":["read","search","list","changes","instructions"],"default":"read"},"path":{"type":"string","minLength":1},"start_line":{"type":"integer","default":1,"minimum":1},"max_lines":{"type":"integer","default":500,"minimum":1,"maximum":10000},"max_chars":{"type":"integer","default":10000,"minimum":1000,"maximum":50000},"start_char":{"type":"integer","default":0,"minimum":0},"query":{"type":"string"},"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":100},"max_entries":{"type":"integer","default":50,"minimum":1,"maximum":1000},"cursor":nullable("string",Value::Null),"details":{"type":"boolean","default":false},"known_digest":nullable("string",Value::Null)}),&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
+    let mut directory_properties = json!({"path":nullable("string",Value::Null),"max_entries":{"type":"integer","default":100,"minimum":1,"maximum":1000},"cursor":nullable("string",Value::Null),"details":{"type":"boolean","default":false}});
+    add_directory_options(&mut directory_properties);
+    all.push(descriptor("list_directory","List one directory in pages with optional name/type filters, ordering and listing hash to detect changed membership. Returns names only by default; set details=true for metadata.",obj(directory_properties,&[]),ro.clone()));
+    let mut read_properties = json!({"path":{"type":"string"},"start_line":{"type":"integer","default":1},"max_lines":{"type":"integer","default":2000},"max_chars":{"type":"integer","default":20000},"start_char":{"type":"integer","default":0}});
+    add_read_options(&mut read_properties);
+    all.push(descriptor("read_text_file","Read bounded text; default UTF-8 behavior is unchanged. Optional strict encoding, tail_lines and file hash for safe pagination. Continue with next_start_line and next_start_char.",obj(read_properties,&["path"]),ro.clone()));
+    let mut mixed_properties = json!({"kind":{"type":"string","enum":["read","search","list","changes","instructions"],"default":"read"},"path":{"type":"string","minLength":1},"start_line":{"type":"integer","default":1,"minimum":1},"max_lines":{"type":"integer","default":500,"minimum":1,"maximum":10000},"max_chars":{"type":"integer","default":10000,"minimum":1000,"maximum":50000},"start_char":{"type":"integer","default":0,"minimum":0},"query":{"type":"string"},"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":100},"max_entries":{"type":"integer","default":50,"minimum":1,"maximum":1000},"cursor":nullable("string",Value::Null),"details":{"type":"boolean","default":false},"known_digest":nullable("string",Value::Null)});
+    add_read_options(&mut mixed_properties);
+    add_search_options(&mut mixed_properties);
+    add_directory_options(&mut mixed_properties);
+    all.push(descriptor("read_text_files",&format!("Batch up to {} independent read-only operations in one call. Default kind=read; optional kind=search, list, changes, or instructions. Prefer a mixed batch over separate tool calls. One shared output budget; results remain in request order.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(mixed_properties,&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
     all.push(descriptor(
         "workflow_inspect",
         "First pulse: snapshot declared target hashes and applicable instructions, gather bounded evidence, and choose language-aware verification commands. No project files are changed.",
@@ -1223,16 +1235,21 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     ));
     all.push(descriptor(
         "apply_patch",
-        "Apply one validated multi-file patch for add, update, delete, and move operations.",
+        "Apply one validated multi-file patch for add, update, delete, and move operations. Set dry_run=true to validate and return planned changes and hashes without writing any files.",
         obj(
-            json!({"patch":{"type":"string"},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),
+            json!({"patch":{"type":"string"},"dry_run":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),
             &["patch"],
         ),
         destructive.clone(),
     ));
     all.push(descriptor("undo_edit","Safely undo a recent write, replacement, or patch only if every affected file is unchanged since that edit.",obj(json!({"edit_id":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&[]),destructive.clone()));
-    all.push(descriptor("search_files","Search text files on demand without maintaining an index. Uses ripgrep when available.",obj(json!({"query":{"type":"string"},"path":nullable("string",Value::Null),"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":200},"max_chars":{"type":"integer","default":20000}}),&["query"]),ro.clone()));
-    all.push(descriptor("search_files_batch",&format!("Run up to {} independent ripgrep searches with one shared output budget.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(json!({"query":{"type":"string","minLength":1},"path":nullable("string",Value::Null),"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":100},"max_chars":{"type":"integer","default":10000}}),&["query"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
+    let mut search_properties = json!({"query":{"type":"string"},"path":nullable("string",Value::Null),"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":200},"max_chars":{"type":"integer","default":20000}});
+    add_search_options(&mut search_properties);
+    all.push(descriptor("search_files","Search text files on demand with optional case, whole-word, depth, glob and column filters.",obj(search_properties.clone(),&["query"]),ro.clone()));
+    search_properties["query"]["minLength"] = json!(1);
+    search_properties["max_results"]["default"] = json!(100);
+    search_properties["max_chars"]["default"] = json!(10000);
+    all.push(descriptor("search_files_batch",&format!("Run up to {} independent ripgrep searches with one shared output budget.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(search_properties,&["query"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
     all.push(descriptor("show_changes","Show bounded staged and unstaged Git changes on demand.",obj(json!({"path":nullable("string",Value::Null),"max_output_chars":{"type":"integer","default":100000}}),&[]),ro.clone()));
     all.push(descriptor(
         "translation_batch",
@@ -1285,7 +1302,7 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
         all.push(descriptor("process_control","List, inspect, or stop background jobs created by exec_command. For status, pass the previous next_output_cursor to receive only new output; wait_seconds waits for new output or completion (up to 20s).",obj(json!({"action":{"type":"string","enum":["list","status","stop"]},"process_id":nullable("string",Value::Null),"tail_chars":{"type":"integer","default":20000},"output_cursor":nullable("integer",Value::Null),"wait_seconds":{"type":"integer","minimum":0,"maximum":20,"default":0}}),&["action"]),annotation(false,true,false)));
     } else {
         all.push(descriptor("write_text_file","Write one UTF-8 text file atomically.",obj(json!({"path":{"type":"string"},"content":{"type":"string"},"create_parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","content"]),write.clone()));
-        all.push(descriptor("replace_text","Replace exact text atomically.",obj(json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"count":{"type":"integer","default":0},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","old","new"]),write.clone()));
+        all.push(descriptor("replace_text","Replace exact text atomically. Optional expected_occurrences rejects a different total match count before any write.",obj(json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"count":{"type":"integer","default":0},"expected_occurrences":{"type":"integer","minimum":0},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","old","new"]),write.clone()));
         all.push(descriptor("make_directory","Create a directory.",obj(json!({"path":{"type":"string"},"parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path"]),write.clone()));
         all.push(descriptor("move_path","Move a file or directory.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["source","destination"]),destructive.clone()));
         all.push(descriptor("copy_path","Copy a file or directory.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["source","destination"]),write.clone()));
@@ -1327,6 +1344,111 @@ fn b(a: &Value, k: &str, d: bool) -> bool {
     a.get(k).and_then(Value::as_bool).unwrap_or(d)
 }
 
+fn option_type_error(key: &str, expected: &str) -> anyhow::Error {
+    crate::tool_error::user(
+        crate::tool_error::ToolErrorKind::InvalidInput,
+        format!("{key} must be {expected}"),
+    )
+}
+
+fn checked_str<'a>(a: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| option_type_error(key, "a string")),
+    }
+}
+
+fn checked_usize(a: &Value, key: &str) -> Result<Option<usize>> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| option_type_error(key, "a non-negative integer")),
+    }
+}
+
+fn checked_bool(a: &Value, key: &str) -> Result<bool> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| option_type_error(key, "a boolean")),
+    }
+}
+
+fn add_read_options(properties: &mut Value) {
+    properties["encoding"] = json!({"type":"string","enum":["legacy","auto","utf8","utf16le","utf16be","cp949"],"description":"Opt-in strict decoding; auto detects UTF-8 or UTF-16 BOM, not CP949."});
+    properties["tail_lines"] = json!({"type":"integer","minimum":1,"maximum":10000,"description":"Read from the last N logical lines. Omit start_line/start_char."});
+    properties["file_hash"] = json!({"type":"boolean","default":false,"description":"Return SHA-256 of the original file bytes."});
+    properties["expected_file_sha256"] = json!({"type":"string","description":"Reject if original bytes changed since an earlier read."});
+}
+
+fn read_options(a: &Value) -> Result<crate::tools::ReadOptions<'_>> {
+    Ok(crate::tools::ReadOptions {
+        encoding: checked_str(a, "encoding")?,
+        tail_lines: checked_usize(a, "tail_lines")?,
+        file_hash: checked_bool(a, "file_hash")?,
+        expected_file_sha256: checked_str(a, "expected_file_sha256")?,
+    })
+}
+
+fn add_search_options(properties: &mut Value) {
+    properties["case"] =
+        json!({"type":"string","enum":["sensitive","insensitive","smart"],"default":"sensitive"});
+    properties["whole_word"] = json!({"type":"boolean","default":false});
+    properties["include_hidden"] = json!({"type":"boolean","default":false});
+    properties["max_depth"] = json!({"type":"integer","minimum":0,"maximum":128});
+    properties["globs"] = json!({"type":"array","maxItems":32,"items":{"type":"string","maxLength":4096},"description":"Additional ripgrep include or !exclude glob patterns."});
+    properties["column"] = json!({"type":"boolean","default":false,"description":"Include filename and 1-based byte column."});
+}
+
+fn search_options(a: &Value) -> Result<crate::tools::SearchOptions<'_>> {
+    let globs = match a.get("globs") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| option_type_error("globs", "an array of strings"))?
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .ok_or_else(|| option_type_error("globs", "an array of strings"))
+            })
+            .collect::<Result<Vec<_>>>()?,
+    };
+    Ok(crate::tools::SearchOptions {
+        case: checked_str(a, "case")?,
+        whole_word: checked_bool(a, "whole_word")?,
+        include_hidden: checked_bool(a, "include_hidden")?,
+        max_depth: checked_usize(a, "max_depth")?,
+        globs,
+        column: checked_bool(a, "column")?,
+    })
+}
+
+fn add_directory_options(properties: &mut Value) {
+    properties["entry_type"] = json!({"type":"string","enum":["all","file","directory","symlink","other"],"default":"all"});
+    properties["name_contains"] =
+        json!({"type":"string","maxLength":4096,"description":"Case-insensitive name substring."});
+    properties["descending"] = json!({"type":"boolean","default":false,"description":"Reverse name ordering within directories and other entries."});
+    properties["listing_hash"] = json!({"type":"boolean","default":false,"description":"Return hash of ordered names and types, not file contents."});
+    properties["expected_listing_sha256"] = json!({"type":"string","description":"Reject a changed listing. Reuse identical filters and sorting."});
+}
+
+fn directory_options(a: &Value) -> Result<crate::tools::DirectoryOptions<'_>> {
+    Ok(crate::tools::DirectoryOptions {
+        entry_type: checked_str(a, "entry_type")?,
+        name_contains: checked_str(a, "name_contains")?,
+        descending: checked_bool(a, "descending")?,
+        listing_hash: checked_bool(a, "listing_hash")?,
+        expected_listing_sha256: checked_str(a, "expected_listing_sha256")?,
+    })
+}
+
 async fn persist_wave_diagnostics(
     state: &Arc<AppState>,
     source: &'static str,
@@ -1366,13 +1488,14 @@ async fn inspect_one(
         "search" => {
             state
                 .paths
-                .search(
+                .search_options(
                     s(&item, "query")?,
                     Some(path),
                     opt(&item, "glob"),
                     b(&item, "regex", false),
                     u(&item, "max_results", 100) as usize,
                     cap,
+                    search_options(&item)?,
                 )
                 .await
         }
@@ -1389,18 +1512,20 @@ async fn inspect_one(
                 ctx.check(&state)?;
                 let path = s(&item, "path")?;
                 match opt(&item, "kind").unwrap_or("read") {
-                    "read" => state.paths.read_text(
+                    "read" => state.paths.read_text_options(
                         path,
                         u(&item, "start_line", 1) as usize,
                         u(&item, "max_lines", 500) as usize,
                         cap,
                         u(&item, "start_char", 0) as usize,
+                        read_options(&item)?,
                     ),
-                    "list" => state.paths.list_directory(
+                    "list" => state.paths.list_directory_options(
                         Some(path),
                         u(&item, "max_entries", 50).clamp(1, 1000) as usize,
                         opt(&item, "cursor"),
                         b(&item, "details", false),
+                        directory_options(&item)?,
                     ),
                     "instructions" => state
                         .paths
@@ -1547,12 +1672,13 @@ async fn read_text_files_batch(
             workers.spawn_blocking(move || {
                 let label = opt(&item, "path").unwrap_or("").to_string();
                 let result = (|| {
-                    paths.read_text(
+                    paths.read_text_options(
                         s(&item, "path")?,
                         u(&item, "start_line", 1) as usize,
                         u(&item, "max_lines", 500) as usize,
                         cap,
                         u(&item, "start_char", 0) as usize,
+                        read_options(&item)?,
                     )
                 })();
                 (index, label, result)
@@ -1647,13 +1773,14 @@ async fn search_files_batch(state: &Arc<AppState>, a: &Value, ctx: &CallContext)
                 let label = opt(&item, "query").unwrap_or("").to_string();
                 let result = async {
                     paths
-                        .search(
+                        .search_options(
                             s(&item, "query")?,
                             opt(&item, "path"),
                             opt(&item, "glob"),
                             b(&item, "regex", false),
                             u(&item, "max_results", 100) as usize,
                             cap,
+                            search_options(&item)?,
                         )
                         .await
                 }
@@ -1767,13 +1894,14 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 .await
         }
         "search_files" => {
-            p.search(
+            p.search_options(
                 s(a, "query")?,
                 opt(a, "path"),
                 opt(a, "glob"),
                 b(a, "regex", false),
                 u(a, "max_results", 200) as usize,
                 u(a, "max_chars", 20000) as usize,
+                search_options(a)?,
             )
             .await
         }
@@ -1952,20 +2080,25 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
                 .unwrap_or_default();
             p.project_instructions(&paths, opt(a, "known_digest"))
         }
-        "list_directory" => p.list_directory(
+        "list_directory" => p.list_directory_options(
             opt(a, "path"),
             u(a, "max_entries", 100) as usize,
             opt(a, "cursor"),
             b(a, "details", false),
+            directory_options(a)?,
         ),
-        "read_text_file" => p.read_text(
+        "read_text_file" => p.read_text_options(
             s(a, "path")?,
             u(a, "start_line", 1) as usize,
             u(a, "max_lines", 2000) as usize,
             u(a, "max_chars", 20000) as usize,
             u(a, "start_char", 0) as usize,
+            read_options(a)?,
         ),
         "apply_patch" => {
+            if checked_bool(a, "dry_run")? {
+                return crate::patch::preview(p, s(a, "patch")?, opt(a, "instructions_digest"));
+            }
             state
                 .receipts
                 .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
@@ -2003,12 +2136,13 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
             state
                 .receipts
                 .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
-                    p.replace_text(
+                    p.replace_text_expected(
                         s(a, "path")?,
                         s(a, "old")?,
                         s(a, "new")?,
                         u(a, "count", 0) as usize,
                         opt(a, "instructions_digest"),
+                        checked_usize(a, "expected_occurrences")?,
                     )
                 })
         }

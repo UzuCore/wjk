@@ -454,6 +454,69 @@ async def exercise_compact(server: Server, expected_version: str) -> None:
                 assert second_page.structured_content["next_cursor"] is None
                 assert all(isinstance(item, dict) for item in second_page.structured_content["entries"])
 
+                # Exercise the optional extensions without changing the legacy
+                # cursor/response contract or the original fixture data.
+                encoding_fixture = project / "encoding-extension-test.txt"
+                encoding_fixture.write_bytes("first\n한글🙂\nlast".encode("utf-16"))
+                try:
+                    encoded = await session.call_tool("read_text_file", {
+                        "path": str(encoding_fixture), "encoding": "auto",
+                        "tail_lines": 2, "file_hash": True,
+                    })
+                    assert not encoded.is_error, encoded
+                    info = encoded.structured_content
+                    assert info["content"] == "한글🙂\nlast" and info["start_line"] == 2
+                    assert info["encoding"] == "utf16le" and len(info["file_sha256"]) == 64
+                    protected_read = await session.call_tool("read_text_files", {
+                        "requests": [{"path": str(encoding_fixture), "encoding": "auto",
+                                      "expected_file_sha256": info["file_sha256"]}]
+                    })
+                    assert not protected_read.is_error, protected_read
+                    assert protected_read.structured_content["succeeded"] == 1
+                    encoding_fixture.write_bytes("changed".encode("utf-16"))
+                    stale = await session.call_tool("read_text_file", {
+                        "path": str(encoding_fixture), "encoding": "auto",
+                        "expected_file_sha256": info["file_sha256"],
+                    })
+                    assert stale.is_error, stale
+                finally:
+                    encoding_fixture.unlink()
+                filtered = await session.call_tool("list_directory", {
+                    "path": str(listing), "entry_type": "file", "name_contains": "ITEM-",
+                    "descending": True, "max_entries": 1, "listing_hash": True,
+                })
+                assert not filtered.is_error, filtered
+                assert filtered.structured_content["entries"] == ["item-104.txt"]
+                listing_guard = filtered.structured_content["listing_sha256"]
+                mixed_extensions = await session.call_tool("read_text_files", {
+                    "requests": [
+                        {"kind": "read", "path": str(source), "encoding": "utf8", "file_hash": True},
+                        {"kind": "search", "path": str(source), "query": "ALPHA",
+                         "case": "insensitive", "whole_word": True, "column": True},
+                        {"kind": "list", "path": str(listing), "entry_type": "file",
+                         "name_contains": "ITEM-", "descending": True, "max_entries": 1,
+                         "cursor": "1", "expected_listing_sha256": listing_guard},
+                    ]
+                })
+                assert not mixed_extensions.is_error, mixed_extensions
+                ext_results = mixed_extensions.structured_content
+                assert ext_results["succeeded"] == 3, ext_results
+                assert ext_results["results"][1]["result"]["count"] >= 1
+                assert ext_results["results"][2]["result"]["entries"] == ["item-103.txt"]
+                preview_target = project / "dry-run-extension-test.txt"
+                preview_patch = "\n".join([
+                    "*** Begin Patch", f"*** Add File: {preview_target}",
+                    "+preview only", "*** End Patch",
+                ])
+                preview = await session.call_tool("apply_patch", {
+                    "patch": preview_patch, "dry_run": True, "instructions_digest": digest,
+                })
+                assert not preview.is_error, preview
+                assert preview.structured_content["status"] == "preview"
+                assert preview.structured_content["preview_images"][0]["after_bytes"] == 13
+                assert not preview_target.exists()
+                print("Extended file options PASS: encoding, tail/hash, filtered listing, search, dry-run")
+
                 for cursor in ("invalid", "-1", "999"):
                     rejected = await session.call_tool(
                         "list_directory", {"path": str(listing), "cursor": cursor}
