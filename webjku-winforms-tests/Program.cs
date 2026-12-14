@@ -92,10 +92,10 @@ namespace WebJku.Tests
                     compactAuthority.Contains("undo_edit"), "lightweight long-work policy");
                 Assert(MainForm.MainTabTitles().SequenceEqual(new[]
                 {
-                    "채팅 세션", "접속 기록", "오류 진단", "접근 제한", "권위 문서"
-                }), "legacy pages are absent, path policy follows diagnostics, and authority is last");
-                Assert(Enumerable.Range(0, 4).All(MainForm.PageShowsServerMenu) &&
-                    !MainForm.PageShowsServerMenu(4), "only the authority page replaces the shared server menu");
+                    "채팅 세션", "접속 기록", "오류 진단", "접근 제한", "권위 문서", "서버 연결"
+                }), "original five pages and separate connection settings");
+                Assert(Enumerable.Range(0, 5).All(i => !MainForm.PageShowsServerMenu(i)) &&
+                    MainForm.PageShowsServerMenu(5), "only connection settings contains the server menu");
                 var sessionRow = new System.Collections.Generic.Dictionary<string, object>
                 {
                     ["label"] = "채팅 1",
@@ -337,7 +337,7 @@ namespace WebJku.Tests
                         foreach (int width in new[] { 900, 1120, 1440 })
                         {
                             form.ClientSize = new System.Drawing.Size(width, 800);
-                            foreach (int page in Enumerable.Range(0, 5))
+                            foreach (int page in Enumerable.Range(0, pages.Length))
                             {
                                 nav[page].PerformClick();
                                 form.PerformLayout();
@@ -374,7 +374,7 @@ namespace WebJku.Tests
                                 Assert(pages[page].Width > 500 && pages[page].Height > 250,
                                     "page remains usable " + width + " / " + page);
                                 var description = DashboardField<Label>(form, "_pageDescription");
-                                Assert(description.Height >= description.Font.Height &&
+                                if (shared) Assert(description.Height >= description.Font.Height &&
                                     description.Bottom <= description.Parent.ClientSize.Height &&
                                     description.Parent.Bottom <= description.Parent.Parent.ClientSize.Height,
                                     "page description fits its header");
@@ -394,6 +394,13 @@ namespace WebJku.Tests
                                     var grid = new[] { sessions, connections, diagnostics }[page];
                                     Assert(grid.Columns.Cast<DataGridViewColumn>().Count(c => c.Visible) == 2,
                                         "compact inbox displays the two summary columns");
+                                    Assert(!grid.ColumnHeadersVisible &&
+                                        pages[page].PointToScreen(System.Drawing.Point.Empty).Y ==
+                                            AllChildren(form).Single(c => c.Name == "aquaTitleBar").PointToScreen(
+                                                new System.Drawing.Point(0, AllChildren(form).Single(c => c.Name == "aquaTitleBar").Height)).Y &&
+                                        pane.Height >= 630 && pane.GetColumnWidths()[0] * 100 / pane.Width >= 33 &&
+                                        pane.GetColumnWidths()[0] * 100 / pane.Width <= 35,
+                                        "inbox starts directly below the header and uses reference proportions");
                                     Assert(pane.Width > 500 && pane.GetColumnWidths()[1] > 260,
                                         "master and detail remain usable at every width");
                                 }
@@ -407,6 +414,12 @@ namespace WebJku.Tests
                                         sessions.Rows.Add("파일 정리", "대기", "…c12d34e56f78", "로컬", "2026-12-14 08:03:00", "2026-12-14 10:58:12", 16, "workflow_inspect", "성공 · 1,240자", "ChatGPT");
                                         VerifyRecordPane(pages[page], sessions, "workflow_inspect", "파일 정리", "성공 · 1,240자");
                                         SelectFixtureRow(sessions, 0);
+                                        if (!string.IsNullOrWhiteSpace(previewDir))
+                                            for (int i = 0; i < 8; i++)
+                                                sessions.Rows.Add("테스트 세션 " + (i + 4), "대기", "fixture-" + i, "로컬",
+                                                    "2026-12-14 08:03:00", "2026-12-14 10:58:12", i + 1,
+                                                    new[] { "search_files", "read_text_files", "workflow_inspect" }[i % 3],
+                                                    "성공", "테스트 데이터");
                                     }
                                     if (page == 1)
                                     {
@@ -449,7 +462,7 @@ namespace WebJku.Tests
                 }
             }
             finally { Environment.SetEnvironmentVariable("WEBJK_DATA_DIR", oldData); }
-            Console.WriteLine("Dashboard layout tests passed (5 pages, 3 window sizes, synthetic fixture)");
+            Console.WriteLine("Dashboard layout tests passed (6 pages, 3 window sizes, synthetic fixture)");
         }
 
         private static void SelectFixtureRow(DataGridView grid, int index)
@@ -464,13 +477,15 @@ namespace WebJku.Tests
         {
             var pane = AllChildren(page).OfType<RecordPane>().Single();
             var details = AllChildren(pane).OfType<RichTextBox>().Single(x => x.Name == "recordDetailText");
+            var body = AllChildren(pane).OfType<RichTextBox>().Single(x => x.Name == "recordBodyText");
+            bool HasDetail() => (details.Text + body.Text).Contains(expectedDetail);
             var title = AllChildren(pane).OfType<Label>().Single(x => x.Name == "recordDetailTitle");
             var search = AllChildren(pane).OfType<TextBox>().Single(x => x.Name == "recordSearch");
             var toggle = AllChildren(pane).OfType<Button>().Single(x => x.Name == "recordViewToggle");
             SelectFixtureRow(grid, 0);
             search.Text = query;
             Assert(pane.FindNext(), "search includes hidden metadata columns");
-            Assert(title.Text == expectedTitle && details.Text.Contains(expectedDetail), "detail reflects selected row");
+            Assert(title.Text == expectedTitle && HasDetail(), "detail reflects selected row");
             var selected = grid.CurrentRow;
             var original = selected.Cells.Cast<DataGridViewCell>().Select(c => c.Value).ToArray();
             toggle.PerformClick();
@@ -478,7 +493,7 @@ namespace WebJku.Tests
                 grid.CurrentRow == selected && !details.Visible, "full table retains every value and selection");
             grid.CurrentCell = selected.Cells[grid.ColumnCount - 1];
             toggle.PerformClick();
-            Assert(grid.CurrentRow == selected && details.Visible && details.Text.Contains(expectedDetail) &&
+            Assert(grid.CurrentRow == selected && details.Visible && HasDetail() &&
                 grid.Columns.Cast<DataGridViewColumn>().Count(c => c.Visible) == 2 &&
                 selected.Cells.Cast<DataGridViewCell>().Select(c => c.Value).SequenceEqual(original),
                 "switching back to details does not lose selection or mutate data");
@@ -498,7 +513,7 @@ namespace WebJku.Tests
             MainForm.ReplaceStableRows(grid, rows.Reverse());
             pane.RefreshDetail();
             Assert((string)grid.CurrentRow.Tag == rows[matchIndex].Key && title.Text == expectedTitle &&
-                details.Text.Contains(expectedDetail), "reordered records preserve selected identity");
+                HasDetail(), "reordered records preserve selected identity");
             MainForm.ReplaceStableRows(grid, rows);
             MainForm.ReplaceStableRows(grid, Enumerable.Empty<KeyValuePair<string, object[]>>());
             Assert(title.Text == "선택한 기록 없음", "disconnected view clears the selected record");

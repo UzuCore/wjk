@@ -101,7 +101,7 @@ namespace WebJku
                     graphics.DrawRectangle(border, note.Left, note.Top, note.Width - 1, note.Height - 1);
                 }
                 TextRenderer.DrawText(graphics, "기존 연결은 유지됩니다", headingFont,
-                    new Rectangle(note.Left + 10, note.Top + 6, note.Width - 20, 20), SidebarSelectedColor,
+                    new Rectangle(note.Left + 10, note.Top + 6, note.Width - 20, 20), DashboardTheme.Accent,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 TextRenderer.DrawText(graphics, noteText, bodyFont,
                     new Rectangle(note.Left + 10, note.Top + 29, note.Width - 20, noteTextHeight),
@@ -261,7 +261,7 @@ namespace WebJku
 
             TextRenderer.DrawText(graphics, title, headingFont,
                 new Rectangle(box.Left + 10, box.Top + 7, 120, 21),
-                recommended ? SidebarSelectedColor : TextColor,
+                recommended ? DashboardTheme.Accent : TextColor,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             if (recommended)
             {

@@ -15,6 +15,11 @@ namespace WebJku
         private readonly int _primary;
         private readonly int _secondary;
         private readonly int _status;
+        private readonly int _timestamp;
+        private readonly int _bodyField;
+        private readonly RichTextBox _body = new RichTextBox();
+        private readonly Label _metadata = new Label();
+        private readonly Label _metadataTime = new Label();
         private readonly RichTextBox _details = new RichTextBox();
         private readonly Label _title = new Label();
         private readonly Label _count = new Label();
@@ -30,70 +35,88 @@ namespace WebJku
         private int _refreshDepth;
         private bool _selectInitial;
 
-        internal RecordPane(DataGridView grid, string title, int primary, int secondary, int status)
+        internal RecordPane(DataGridView grid, string title, int primary, int secondary, int status, int timestamp, int bodyField)
         {
             _grid = grid;
             _primary = primary;
             _secondary = secondary;
             _status = status;
+            _timestamp = timestamp;
+            _bodyField = bodyField;
             _headings = grid.Columns.Cast<DataGridViewColumn>().Select(c => c.HeaderText).ToArray();
             _widths = grid.Columns.Cast<DataGridViewColumn>().Select(c => c.Width).ToArray();
-            _listTitleFont = new Font("맑은 고딕", 9F, FontStyle.Bold);
+            _listTitleFont = new Font("맑은 고딕", 9F);
             _listSubtitleFont = new Font("맑은 고딕", 8F);
             _detailLabelFont = new Font("맑은 고딕", 8.5F, FontStyle.Bold);
-            _detailValueFont = new Font("맑은 고딕", 9.5F);
+            _detailValueFont = new Font("맑은 고딕", 9F);
             Dock = DockStyle.Fill;
             Margin = new Padding(0);
             ColumnCount = 2;
             RowCount = 1;
             BackColor = DashboardTheme.Divider;
-            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
-            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
+            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34));
+            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 66));
             RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             var list = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 1, 0),
                 ColumnCount = 1, RowCount = 4, BackColor = DashboardTheme.Inbox };
             list.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            list.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-            list.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            list.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
+            list.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
             list.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             list.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
 
             var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1,
-                Margin = new Padding(0), Padding = new Padding(9, 0, 6, 0), BackColor = DashboardTheme.Inbox };
+                Margin = new Padding(0), Padding = new Padding(12, 0, 10, 0), BackColor = DashboardTheme.Field };
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88));
             header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             header.Controls.Add(new Label { Text = title, Dock = DockStyle.Fill, Margin = new Padding(0),
                 Font = _listTitleFont, ForeColor = DashboardTheme.Ink, AutoEllipsis = true,
                 TextAlign = ContentAlignment.MiddleLeft }, 0, 0);
-            _view = new DashboardButton { Name = "recordViewToggle", Text = "전체 표", AccessibleName = "전체 표와 상세 보기 전환",
-                Dock = DockStyle.Fill, Margin = new Padding(0, 5, 0, 5), Font = _listSubtitleFont };
+            _view = new DashboardButton { Name = "recordViewToggle", Text = "전체 표", AccessibleName = "전체 표와 상세 보기 전환", Quiet = true,
+                Dock = DockStyle.Fill, Margin = new Padding(0, 14, 0, 14), Font = _listSubtitleFont };
             _view.Click += (sender, args) => SetFullTable(!_fullTable);
             header.Controls.Add(_view, 1, 0);
             list.Controls.Add(header, 0, 0);
 
             var find = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1,
-                Margin = new Padding(7, 0, 7, 5), BackColor = DashboardTheme.Inbox };
+                Margin = new Padding(7, 3, 7, 7), BackColor = DashboardTheme.Inbox };
             find.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 35));
             find.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             find.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 48));
             find.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            find.Controls.Add(new Label { Text = "검색", Dock = DockStyle.Fill, Margin = new Padding(0),
-                ForeColor = DashboardTheme.Muted, TextAlign = ContentAlignment.MiddleCenter }, 0, 0);
+            var searchIcon = new Label { Dock = DockStyle.Fill, Margin = new Padding(0), AccessibleName = "검색" };
+            searchIcon.Paint += (sender, args) =>
+            {
+                args.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                using (var pen = new Pen(DashboardTheme.Muted, 1.4F))
+                {
+                    int x = (searchIcon.Width - 15) / 2, y = (searchIcon.Height - 15) / 2;
+                    args.Graphics.DrawEllipse(pen, x, y, 10, 10);
+                    args.Graphics.DrawLine(pen, x + 8, y + 8, x + 14, y + 14);
+                }
+            };
+            find.Controls.Add(searchIcon, 0, 0);
             _search.Name = "recordSearch";
             _search.AccessibleName = "목록 검색";
             _search.BorderStyle = BorderStyle.None;
             _search.Font = _listSubtitleFont;
-            _search.BackColor = DashboardTheme.Surface;
+            _search.BackColor = DashboardTheme.Inbox;
             _search.ForeColor = DashboardTheme.Ink;
             _search.Dock = DockStyle.Fill;
             _search.AutoSize = false;
-            var searchFrame = new FlatInputPanel(DashboardTheme.Border, new Padding(6, 5, 6, 4)) {
-                BackColor = DashboardTheme.Surface, Dock = DockStyle.Fill, Margin = new Padding(2, 2, 3, 2) };
+            var searchFrame = new Panel {
+                BackColor = DashboardTheme.Inbox, Dock = DockStyle.Fill, Margin = new Padding(0, 2, 2, 3),
+                Padding = new Padding(2, 6, 2, 3) };
+            searchFrame.Paint += (sender, args) =>
+            {
+                using (var pen = new Pen(DashboardTheme.Border))
+                    args.Graphics.DrawLine(pen, 0, searchFrame.Height - 1, searchFrame.Width - 1, searchFrame.Height - 1);
+            };
             searchFrame.Controls.Add(_search);
             find.Controls.Add(searchFrame, 1, 0);
-            var next = new DashboardButton { Name = "recordFindNext", Text = "찾기", AccessibleName = "다음 검색 결과",
+            var next = new DashboardButton { Name = "recordFindNext", Text = "찾기", AccessibleName = "다음 검색 결과", Quiet = true,
                 Dock = DockStyle.Fill, Margin = new Padding(1, 2, 0, 2), Font = _listSubtitleFont };
             next.Click += (sender, args) => FindNext();
             _search.KeyDown += (sender, args) => {
@@ -125,44 +148,78 @@ namespace WebJku
             list.Controls.Add(_count, 0, 3);
             Controls.Add(list, 0, 0);
 
-            var detail = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3,
-                Margin = new Padding(0), Padding = new Padding(16, 0, 16, 10), BackColor = DashboardTheme.Surface };
+            // The reference has a title strip, sender/date strip, message,
+            // and a lower content area. Use the real selected record fields.
+            var detail = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5,
+                Margin = new Padding(0), Padding = new Padding(0), BackColor = DashboardTheme.Inbox };
             detail.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            detail.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-            detail.RowStyles.Add(new RowStyle(SizeType.Absolute, 37));
-            detail.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            detail.Controls.Add(new Label { Text = "상세 정보", Dock = DockStyle.Fill, Margin = new Padding(0),
-                ForeColor = DashboardTheme.Muted, Font = _listSubtitleFont, TextAlign = ContentAlignment.MiddleLeft }, 0, 0);
+            detail.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
+            detail.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            detail.RowStyles.Add(new RowStyle(SizeType.Percent, 48));
+            detail.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+            detail.RowStyles.Add(new RowStyle(SizeType.Percent, 52));
             _title.Name = "recordDetailTitle";
             _title.Dock = DockStyle.Fill;
-            _title.Margin = new Padding(0, 0, 0, 6);
+            _title.Margin = new Padding(0);
+            _title.Padding = new Padding(15, 0, 10, 0);
+            _title.BackColor = DashboardTheme.Field;
             _title.ForeColor = DashboardTheme.Ink;
-            _title.Font = new Font("맑은 고딕", 13F, FontStyle.Bold);
+            _title.Font = new Font("맑은 고딕", 11F, FontStyle.Bold);
             _title.AutoEllipsis = true;
             _title.TextAlign = ContentAlignment.MiddleLeft;
-            _title.Paint += (sender, args) => {
-                using (var pen = new Pen(DashboardTheme.Divider))
-                    args.Graphics.DrawLine(pen, 0, _title.Height - 1, _title.Width - 1, _title.Height - 1);
-            };
-            detail.Controls.Add(_title, 0, 1);
-            _details.Name = "recordDetailText";
-            _details.AccessibleName = "선택한 기록의 전체 내용";
-            _details.Dock = DockStyle.Fill;
-            _details.Margin = new Padding(0, 4, 0, 0);
-            _details.BorderStyle = BorderStyle.None;
-            _details.ReadOnly = true;
-            _details.DetectUrls = false;
-            _details.BackColor = DashboardTheme.Surface;
-            _details.ForeColor = DashboardTheme.Ink;
-            _details.Font = _detailValueFont;
-            _details.ScrollBars = RichTextBoxScrollBars.Vertical;
+            detail.Controls.Add(_title, 0, 0);
+            _metadata.Name = "recordMetadata";
+            var metaRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1,
+                Margin = new Padding(0, 0, 0, 1), Padding = new Padding(15, 0, 12, 0),
+                BackColor = DashboardTheme.Inbox };
+            metaRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            metaRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            metaRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            _metadata.Dock = DockStyle.Fill;
+            _metadata.Margin = new Padding(0);
+            _metadata.Font = _listSubtitleFont;
+            _metadata.ForeColor = DashboardTheme.Muted;
+            _metadata.BackColor = DashboardTheme.Inbox;
+            _metadata.AutoEllipsis = true;
+            _metadata.TextAlign = ContentAlignment.MiddleLeft;
+            _metadataTime.Dock = DockStyle.Fill;
+            _metadataTime.AutoSize = true;
+            _metadataTime.Margin = new Padding(4, 0, 0, 0);
+            _metadataTime.Font = _listSubtitleFont;
+            _metadataTime.ForeColor = DashboardTheme.Muted;
+            _metadataTime.TextAlign = ContentAlignment.MiddleRight;
+            metaRow.Controls.Add(_metadata, 0, 0);
+            metaRow.Controls.Add(_metadataTime, 1, 0);
+            detail.Controls.Add(metaRow, 0, 1);
+            ConfigureTextPanel(_details, "recordDetailText", "선택한 기록의 전체 정보");
             detail.Controls.Add(_details, 0, 2);
+            var section = new Label { Text = _headings[_bodyField], Dock = DockStyle.Fill, Margin = new Padding(0, 1, 0, 0),
+                Padding = new Padding(15, 0, 10, 0), BackColor = DashboardTheme.Field,
+                ForeColor = DashboardTheme.Ink, Font = _detailLabelFont, TextAlign = ContentAlignment.MiddleLeft };
+            detail.Controls.Add(section, 0, 3);
+            ConfigureTextPanel(_body, "recordBodyText", _headings[_bodyField]);
+            detail.Controls.Add(_body, 0, 4);
             _detailPane = detail;
             Controls.Add(detail, 1, 0);
             grid.RowsAdded += (sender, args) => UpdateCount();
             grid.RowsRemoved += (sender, args) => { UpdateCount(); RefreshDetail(); };
             SetFullTable(false);
             RefreshDetail();
+        }
+
+        private void ConfigureTextPanel(RichTextBox box, string name, string accessibleName)
+        {
+            box.Name = name;
+            box.AccessibleName = accessibleName;
+            box.Dock = DockStyle.Fill;
+            box.Margin = new Padding(12, 8, 12, 8);
+            box.BorderStyle = BorderStyle.None;
+            box.ReadOnly = true;
+            box.DetectUrls = false;
+            box.BackColor = DashboardTheme.Surface;
+            box.ForeColor = DashboardTheme.Ink;
+            box.Font = _detailValueFont;
+            box.ScrollBars = RichTextBoxScrollBars.Vertical;
         }
 
         internal void SetFullTable(bool value)
@@ -187,12 +244,17 @@ namespace WebJku
                 {
                     _grid.Columns[0].HeaderText = _status == 1 && _primary == 3 ? "작업 / 시각" : _headings[0];
                     _grid.Columns[0].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
-                    _grid.Columns[1].Width = 68;
+                    _grid.Columns[1].Width = 66;
+                    _grid.Columns[1].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
                 }
-                _grid.RowTemplate.Height = value ? 30 : 49;
+                _grid.ColumnHeadersVisible = value;
+                _grid.RowTemplate.Height = value ? 30 : 51;
+                _grid.DefaultCellStyle.BackColor = value ? DashboardTheme.Surface : DashboardTheme.Inbox;
+                _grid.AlternatingRowsDefaultCellStyle.BackColor = value ? DashboardTheme.Field : DashboardTheme.Inbox;
+                _grid.DefaultCellStyle.SelectionBackColor = value ? DashboardTheme.Tint : DashboardTheme.ListSelection;
                 foreach (DataGridViewRow row in _grid.Rows) row.Height = _grid.RowTemplate.Height;
-                ColumnStyles[0].Width = value ? 100 : 42;
-                ColumnStyles[1].Width = value ? 0 : 58;
+                ColumnStyles[0].Width = value ? 100 : 34;
+                ColumnStyles[1].Width = value ? 0 : 66;
                 _detailPane.Visible = !value;
                 _view.Text = value ? "상세 보기" : "전체 표";
             }
@@ -231,26 +293,50 @@ namespace WebJku
             return false;
         }
 
+        private static string ShortTime(string value)
+        {
+            DateTime time;
+            return DateTime.TryParse(value, out time) ? (time.Date == DateTime.Today ?
+                time.ToString("HH:mm") : time.ToString("MM/dd")) : value;
+        }
+
         private void PaintListCell(object sender, DataGridViewCellPaintingEventArgs args)
         {
-            if (_fullTable || args.RowIndex < 0 || args.ColumnIndex != 0) return;
+            if (_fullTable || args.RowIndex < 0 || args.ColumnIndex > 1) return;
             var row = _grid.Rows[args.RowIndex];
             var bounds = args.CellBounds;
             bool selected = row.Selected;
             var bg = selected ? DashboardTheme.ListSelection : DashboardTheme.Inbox;
             using (var brush = new SolidBrush(bg)) args.Graphics.FillRectangle(brush, bounds);
-            var flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
-            TextRenderer.DrawText(args.Graphics, Convert.ToString(row.Cells[_primary].Value), _listTitleFont,
-                new Rectangle(bounds.X + 9, bounds.Y + 5, Math.Max(1, bounds.Width - 16), 20),
-                DashboardTheme.Ink, flags);
-            TextRenderer.DrawText(args.Graphics, Convert.ToString(row.Cells[_secondary].Value), _listSubtitleFont,
-                new Rectangle(bounds.X + 9, bounds.Y + 25, Math.Max(1, bounds.Width - 16), 17),
-                selected ? DashboardTheme.Ink : DashboardTheme.Muted, flags);
+            var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+            Color ink = selected ? DashboardTheme.SidebarActive : DashboardTheme.Ink;
+            Color muted = selected ? DashboardTheme.SidebarActive : DashboardTheme.Muted;
+            if (args.ColumnIndex == 0)
+            {
+                TextRenderer.DrawText(args.Graphics, Convert.ToString(row.Cells[_primary].Value), _listTitleFont,
+                    new Rectangle(bounds.X + 10, bounds.Y + 5, Math.Max(1, bounds.Width - 16), 21),
+                    ink, flags | TextFormatFlags.Left);
+                TextRenderer.DrawText(args.Graphics, Convert.ToString(row.Cells[_secondary].Value), _listSubtitleFont,
+                    new Rectangle(bounds.X + 10, bounds.Y + 26, Math.Max(1, bounds.Width - 16), 18),
+                    muted, flags | TextFormatFlags.Left);
+            }
+            else
+            {
+                TextRenderer.DrawText(args.Graphics, ShortTime(Convert.ToString(row.Cells[_timestamp].Value)), _listSubtitleFont,
+                    new Rectangle(bounds.X, bounds.Y + 5, Math.Max(1, bounds.Width - 8), 21),
+                    muted, flags | TextFormatFlags.Right);
+                string status = Convert.ToString(row.Cells[_status].Value);
+                Color statusInk = selected ? ink : status == "오류" ? DashboardTheme.Red :
+                    status == "경고" ? DashboardTheme.Amber : muted;
+                TextRenderer.DrawText(args.Graphics, status, _listSubtitleFont,
+                    new Rectangle(bounds.X, bounds.Y + 26, Math.Max(1, bounds.Width - 8), 18),
+                    statusInk, flags | TextFormatFlags.Right);
+            }
             using (var pen = new Pen(DashboardTheme.Divider))
                 args.Graphics.DrawLine(pen, bounds.Left, bounds.Bottom - 1, bounds.Right, bounds.Bottom - 1);
             if (selected && _grid.Focused && _grid.CurrentCellAddress == new Point(args.ColumnIndex, args.RowIndex))
-                ControlPaint.DrawFocusRectangle(args.Graphics, Rectangle.Inflate(bounds, -2, -2), DashboardTheme.Ink, bg);
+                ControlPaint.DrawFocusRectangle(args.Graphics, Rectangle.Inflate(bounds, -2, -2), ink, bg);
             args.Handled = true;
         }
 
@@ -264,6 +350,9 @@ namespace WebJku
                 if (_previousValues == null && _title.Text == "선택한 기록 없음") return;
                 _previousValues = null;
                 _title.Text = "선택한 기록 없음";
+                _metadata.Text = "";
+                _metadataTime.Text = "";
+                _body.Clear();
                 _details.Text = "목록에서 항목을 선택하면 세부 내용이 표시됩니다.";
                 return;
             }
@@ -271,6 +360,12 @@ namespace WebJku
             if (_previousValues != null && _previousValues.SequenceEqual(values)) return;
             _previousValues = values;
             _title.Text = string.IsNullOrWhiteSpace(values[_primary]) ? "상세 정보" : values[_primary];
+            _metadata.Text = values[_status];
+            _metadata.ForeColor = values[_status] == "오류" ? DashboardTheme.Red :
+                values[_status] == "경고" ? DashboardTheme.Amber : DashboardTheme.Muted;
+            _metadataTime.Text = values[_timestamp];
+            _body.Text = string.IsNullOrEmpty(values[_bodyField]) ? "—" : values[_bodyField];
+            _body.Select(0, 0);
             _details.SuspendLayout();
             try
             {
@@ -279,7 +374,8 @@ namespace WebJku
                 // fields retain their own full-width paragraph and wrapping.
                 for (int i = 0; i < _headings.Length; i++)
                 {
-                    bool block = _headings[i] == "내용" || _headings[i] == "환경" || _headings[i] == "클라이언트";
+                    if (i == _bodyField) continue;
+                    bool block = _headings[i] == "환경";
                     _details.SelectionStart = _details.TextLength;
                     _details.SelectionIndent = 0;
                     _details.SelectionHangingIndent = block ? 0 : 110;
