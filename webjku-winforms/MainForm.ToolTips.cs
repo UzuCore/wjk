@@ -71,7 +71,7 @@ namespace WebJku
             {
                 var content = new Rectangle(bounds.Left + 14, bounds.Top + 12, bounds.Width - 28, bounds.Height - 24);
                 TextRenderer.DrawText(graphics, "OAuth 암호 갱신", titleFont,
-                    new Rectangle(content.Left + 2, content.Top, content.Width, 24), DashboardTheme.Accent,
+                    new Rectangle(content.Left + 2, content.Top, content.Width, 24), DashboardTheme.AccentInk,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 graphics.DrawLine(separator, content.Left, content.Top + 29, content.Right, content.Top + 29);
 
@@ -101,7 +101,7 @@ namespace WebJku
                     graphics.DrawRectangle(border, note.Left, note.Top, note.Width - 1, note.Height - 1);
                 }
                 TextRenderer.DrawText(graphics, "기존 연결은 유지됩니다", headingFont,
-                    new Rectangle(note.Left + 10, note.Top + 6, note.Width - 20, 20), DashboardTheme.Accent,
+                    new Rectangle(note.Left + 10, note.Top + 6, note.Width - 20, 20), DashboardTheme.AccentInk,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 TextRenderer.DrawText(graphics, noteText, bodyFont,
                     new Rectangle(note.Left + 10, note.Top + 29, note.Width - 20, noteTextHeight),
@@ -212,7 +212,7 @@ namespace WebJku
             {
                 var content = new Rectangle(bounds.Left + 14, bounds.Top + 12, bounds.Width - 28, bounds.Height - 24);
                 TextRenderer.DrawText(graphics, "작업 모드 안내", titleFont,
-                    new Rectangle(content.Left + 2, content.Top, content.Width, 24), DashboardTheme.Accent,
+                    new Rectangle(content.Left + 2, content.Top, content.Width, 24), DashboardTheme.AccentInk,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 graphics.DrawLine(separator, content.Left, content.Top + 29, content.Right, content.Top + 29);
 
@@ -261,7 +261,7 @@ namespace WebJku
 
             TextRenderer.DrawText(graphics, title, headingFont,
                 new Rectangle(box.Left + 10, box.Top + 7, 120, 21),
-                recommended ? DashboardTheme.Accent : TextColor,
+                recommended ? DashboardTheme.AccentInk : TextColor,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             if (recommended)
             {

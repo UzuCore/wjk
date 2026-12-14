@@ -42,7 +42,7 @@ namespace WebJku
             content.Dock = DockStyle.Fill;
             content.Margin = new Padding(0);
             var frame = new FlatInputPanel(BorderColor, new Padding(4)) {
-                BackColor = DashboardTheme.Surface, CornerRadius = 2,
+                BackColor = DashboardTheme.Surface, CornerRadius = 1,
                 Dock = DockStyle.Fill,
                 Margin = new Padding(0)
             };
@@ -114,9 +114,9 @@ namespace WebJku
             grid.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
             grid.DefaultCellStyle.BackColor = Color.White;
             grid.DefaultCellStyle.ForeColor = TextColor;
-            grid.DefaultCellStyle.SelectionBackColor = DashboardTheme.Tint;
+            grid.DefaultCellStyle.SelectionBackColor = DashboardTheme.Header;
             grid.AlternatingRowsDefaultCellStyle.BackColor = DashboardTheme.Field;
-            grid.DefaultCellStyle.SelectionForeColor = TextColor;
+            grid.DefaultCellStyle.SelectionForeColor = DashboardTheme.AccentText;
             grid.DefaultCellStyle.Padding = new Padding(3, 0, 3, 0);
             grid.CellPainting += PaintGridHeader;
             grid.CellFormatting += FormatGridStatus;
@@ -209,8 +209,6 @@ namespace WebJku
             }
             string selectedKey = grid.CurrentRow != null && grid.CurrentRow.Selected ? grid.CurrentRow.Tag as string : null;
             int selectedColumn = grid.CurrentCell == null ? 0 : grid.CurrentCell.ColumnIndex;
-            var pane = RecordPane.ForGrid(grid);
-            pane?.BeginDataRefresh();
             grid.SuspendLayout();
             try
             {
@@ -245,11 +243,7 @@ namespace WebJku
                     grid.Rows[index].Tag = desired[i].Key;
                 }
             }
-            finally
-            {
-                try { grid.ResumeLayout(); }
-                finally { pane?.EndDataRefresh(); }
-            }
+            finally { grid.ResumeLayout(); }
         }
 
         private static void ReplaceRows(DataGridView grid, IEnumerable<object[]> rows)

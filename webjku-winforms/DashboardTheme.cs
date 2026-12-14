@@ -10,23 +10,24 @@ namespace WebJku
     {
         internal static readonly Color Canvas = Color.FromArgb(240, 240, 240);
         internal static readonly Color Surface = Color.White;
-        internal static readonly Color Field = Color.FromArgb(240, 240, 240);
-        internal static readonly Color Inbox = Color.FromArgb(248, 248, 248);
+        internal static readonly Color Field = Color.FromArgb(248, 248, 248);
         internal static readonly Color Ink = Color.FromArgb(55, 59, 64);
-        internal static readonly Color Muted = Color.FromArgb(112, 118, 123);
+        internal static readonly Color Muted = Color.FromArgb(106, 112, 118);
         internal static readonly Color Border = Color.FromArgb(216, 218, 220);
         internal static readonly Color Divider = Color.FromArgb(228, 229, 230);
+        internal static readonly Color Accent = Color.FromArgb(69, 200, 219);
+        internal static readonly Color AccentHover = Color.FromArgb(62, 180, 197);
+        internal static readonly Color AccentPressed = Color.FromArgb(51, 165, 182);
+        internal static readonly Color Tint = Color.FromArgb(218, 242, 245);
         internal static readonly Color Header = Color.FromArgb(69, 200, 219);
         internal static readonly Color HeaderBrand = Color.FromArgb(62, 180, 197);
         internal static readonly Color Sidebar = Color.FromArgb(39, 42, 50);
         internal static readonly Color SidebarActive = Color.FromArgb(28, 32, 40);
-        internal static readonly Color SidebarInk = Color.FromArgb(228, 235, 240);
-        internal static readonly Color SidebarMuted = Color.FromArgb(157, 171, 182);
-        internal static readonly Color Accent = Color.FromArgb(8, 119, 135);
-        internal static readonly Color AccentHover = Color.FromArgb(6, 103, 118);
-        internal static readonly Color AccentPressed = Color.FromArgb(5, 88, 101);
-        internal static readonly Color Tint = Color.FromArgb(222, 244, 246);
-        internal static readonly Color ListSelection = Color.FromArgb(69, 200, 219);
+        internal static readonly Color SidebarInk = Color.FromArgb(230, 234, 238);
+        internal static readonly Color SidebarMuted = Color.FromArgb(168, 177, 185);
+        internal static readonly Color SidebarLine = Color.FromArgb(60, 64, 74);
+        internal static readonly Color AccentText = Color.FromArgb(16, 66, 76);
+        internal static readonly Color AccentInk = Color.FromArgb(5, 111, 128);
         internal static readonly Color Green = Color.FromArgb(32, 128, 88);
         internal static readonly Color Red = Color.FromArgb(174, 58, 66);
         internal static readonly Color Amber = Color.FromArgb(156, 103, 29);
@@ -95,14 +96,6 @@ namespace WebJku
                         graphics.DrawLine(pen, 7, 10, 13, 10);
                         graphics.DrawLine(pen, 7, 14, 13, 14);
                         break;
-                    case 5: // server connection
-                        graphics.DrawRectangle(pen, 2, 3, 16, 6);
-                        graphics.DrawRectangle(pen, 2, 11, 16, 6);
-                        graphics.DrawLine(pen, 5, 6, 6, 6);
-                        graphics.DrawLine(pen, 5, 14, 6, 14);
-                        graphics.DrawLine(pen, 11, 6, 15, 6);
-                        graphics.DrawLine(pen, 11, 14, 15, 14);
-                        break;
                 }
             }
             graphics.Restore(state);
@@ -137,8 +130,6 @@ namespace WebJku
     {
         internal bool Primary { get; set; }
         internal int NavigationIcon { get; set; } = -1;
-        internal bool NavigationTile { get; set; }
-        internal bool Quiet { get; set; }
         private bool _selected;
         private bool _hover;
         private bool _pressed;
@@ -179,44 +170,31 @@ namespace WebJku
             bool navigation = NavigationIcon >= 0;
             bool strong = Primary;
             bool active = navigation && Selected;
-            bool navAction = navigation && Primary;
-            Color fill = navAction ? (_hover ? DashboardTheme.HeaderBrand : DashboardTheme.Header)
-                : navigation ? (active || _hover ? DashboardTheme.SidebarActive : DashboardTheme.Sidebar)
+            Color fill = navigation
+                ? (active || _hover ? DashboardTheme.SidebarActive : DashboardTheme.Sidebar)
                 : !Enabled ? DashboardTheme.Field
                 : strong ? (_pressed ? DashboardTheme.AccentPressed : _hover ? DashboardTheme.AccentHover : DashboardTheme.Accent)
-                : _pressed ? DashboardTheme.Tint : _hover ? DashboardTheme.Tint :
-                    Quiet && Parent != null ? Parent.BackColor : DashboardTheme.Surface;
-            Color ink = navAction ? DashboardTheme.SidebarActive :
-                navigation ? (active ? Color.White : DashboardTheme.SidebarInk)
-                : !Enabled ? DashboardTheme.Muted : strong ? Color.White : DashboardTheme.Ink;
-            e.Graphics.Clear(Parent == null ? DashboardTheme.Canvas : Parent.BackColor);
+                : _pressed ? DashboardTheme.Tint : _hover ? DashboardTheme.Field : DashboardTheme.Surface;
+            Color ink = navigation ? (active ? Color.White : DashboardTheme.SidebarInk)
+                : !Enabled ? DashboardTheme.Muted : strong ? DashboardTheme.AccentText : DashboardTheme.Ink;
+            var outside = Parent == null ? DashboardTheme.Canvas : Parent.BackColor;
+            e.Graphics.Clear(outside);
             DashboardTheme.PaintRounded(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1),
-                navAction ? 2 : 0, fill, navigation || strong || Quiet ? Color.Empty : DashboardTheme.Border);
+                1, fill, navigation || strong ? Color.Empty : DashboardTheme.Border);
+            if (active)
+                using (var brush = new SolidBrush(DashboardTheme.Accent))
+                    e.Graphics.FillRectangle(brush, 0, 2, 3, Math.Max(0, Height - 4));
             var textBounds = new Rectangle(7, 0, Math.Max(0, Width - 14), Height);
             var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
-            if (navigation && NavigationTile)
+            if (navigation)
             {
-                const int iconSize = 21;
-                DashboardTheme.DrawIcon(e.Graphics, NavigationIcon,
-                    new Rectangle((Width - iconSize) / 2, Math.Max(4, Height / 2 - 25), iconSize, iconSize),
-                    active ? Color.White : DashboardTheme.SidebarMuted);
-                textBounds = new Rectangle(7, Height / 2 + 1, Math.Max(0, Width - 14), Math.Max(1, Height / 2 - 7));
-                flags |= TextFormatFlags.HorizontalCenter;
-            }
-            else if (navigation && !navAction)
-            {
-                const int iconSize = 13;
-                DashboardTheme.DrawIcon(e.Graphics, NavigationIcon, new Rectangle(16, (Height - iconSize) / 2, iconSize, iconSize),
-                    active ? Color.White : DashboardTheme.SidebarMuted);
-                textBounds = new Rectangle(37, 0, Math.Max(0, Width - 48), Height);
+                var iconSize = Math.Min(18, Math.Max(12, Height - 12));
+                DashboardTheme.DrawIcon(e.Graphics, NavigationIcon, new Rectangle(Math.Max(0, Width - iconSize - 12), (Height - iconSize) / 2, iconSize, iconSize), active ? DashboardTheme.Header : DashboardTheme.SidebarMuted);
+                textBounds = new Rectangle(12, 0, Math.Max(0, Width - iconSize - 30), Height);
                 flags |= TextFormatFlags.Left;
             }
             else flags |= TextFormatFlags.HorizontalCenter;
-            if (active && !navAction)
-                using (var brush = new SolidBrush(DashboardTheme.Inbox))
-                    e.Graphics.FillPolygon(brush, new[] { new Point(Width, Height / 2 - 7),
-                        new Point(Width - 7, Height / 2), new Point(Width, Height / 2 + 7) });
             TextRenderer.DrawText(e.Graphics, Text, Font, textBounds, ink, flags);
             if (Focused && ShowFocusCues)
                 ControlPaint.DrawFocusRectangle(e.Graphics, new Rectangle(4, 4, Math.Max(1, Width - 8), Math.Max(1, Height - 8)), ink, fill);

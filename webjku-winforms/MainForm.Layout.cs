@@ -22,7 +22,7 @@ namespace WebJku
                 BackColor = WorkAreaColor
             };
             window.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            window.RowStyles.Add(new RowStyle(SizeType.Absolute, TitleBarHeight));
+            window.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
             window.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             Controls.Add(window);
             window.Controls.Add(BuildTitleBar(), 0, 0);
@@ -36,55 +36,48 @@ namespace WebJku
                 RowCount = 1,
                 BackColor = WorkAreaColor
             };
-            shell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, SidebarWidth));
+            shell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 190));
             shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             shell.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             window.Controls.Add(shell, 0, 1);
 
             shell.Controls.Add(BuildNavigation(), 0, 0);
 
-            // Reference-style full-height inbox. No shared dashboard header
-            // or cards above records: connection controls have their own page.
             var root = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill, Padding = new Padding(0), Margin = new Padding(0),
-                ColumnCount = 1, RowCount = 2, BackColor = WorkAreaColor
+                Dock = DockStyle.Fill,
+                Padding = new Padding(18, 14, 18, 8),
+                Margin = new Padding(0),
+                ColumnCount = 1,
+                RowCount = 5,
+                BackColor = WorkAreaColor
             };
-            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            _rootLayout = root;
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 55));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 180));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 78));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
             shell.Controls.Add(root, 1, 0);
 
-            for (int index = 0; index < _pages.Length; index++)
-                _pages[index] = new Panel { Name = "dashboardPage" + index, Dock = DockStyle.Fill,
-                    Margin = new Padding(0), Padding = index < PathPolicyPageIndex ? new Padding(0) : new Padding(12),
-                    BackColor = DashboardTheme.Surface };
-
-            var settings = PageLayout(4);
-            settings.RowStyles.Add(new RowStyle(SizeType.Absolute, 55));
-            settings.RowStyles.Add(new RowStyle(SizeType.Absolute, 178));
-            settings.RowStyles.Add(new RowStyle(SizeType.Absolute, 66));
-            settings.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            _pages[ServerPageIndex].Controls.Add(settings);
-            _pageTitle.Text = MainTabTitles()[ServerPageIndex];
+            _pageTitle.Text = MainTabTitles()[0];
             _pageTitle.Dock = DockStyle.Fill;
             _pageTitle.Margin = new Padding(0);
             _pageTitle.ForeColor = TextColor;
-            _pageTitle.Font = new Font("맑은 고딕", 12F, FontStyle.Bold);
+            _pageTitle.Font = new Font("맑은 고딕", 15F, FontStyle.Bold);
             _pageTitle.TextAlign = ContentAlignment.MiddleLeft;
-            _pageDescription.Text = "로컬 주소와 OAuth 인증, 서버 실행 옵션을 관리합니다.";
             _pageDescription.Dock = DockStyle.Fill;
             _pageDescription.Margin = new Padding(0);
             _pageDescription.ForeColor = DashboardTheme.Muted;
             _pageDescription.AutoEllipsis = true;
             _pageDescription.TextAlign = ContentAlignment.MiddleLeft;
             var heading = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2,
-                Margin = new Padding(0, 0, 4, 4), BackColor = DashboardTheme.Surface };
-            heading.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
+                Margin = new Padding(0, 0, 4, 4), BackColor = WorkAreaColor };
+            heading.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
             heading.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             heading.Controls.Add(_pageTitle, 0, 0);
             heading.Controls.Add(_pageDescription, 0, 1);
-            var contentHeader = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0), BackColor = DashboardTheme.Surface };
+            var contentHeader = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0), BackColor = WorkAreaColor };
             contentHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             contentHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             contentHeader.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -94,21 +87,22 @@ namespace WebJku
             _summary.ForeColor = DashboardTheme.Muted;
             contentHeader.Controls.Add(heading, 0, 0);
             contentHeader.Controls.Add(_summary, 1, 0);
-            settings.Controls.Add(contentHeader, 0, 0);
+            root.Controls.Add(contentHeader, 0, 0);
 
             var serverCard = new RoundedSurface { Name = "serverConnectionCard", Dock = DockStyle.Fill,
-                Margin = new Padding(0, 0, 0, 6), Padding = new Padding(9, 5, 9, 5) };
+                Margin = new Padding(0, 0, 0, 10), Padding = new Padding(12, 8, 12, 8) };
             _serverCard = serverCard;
             var serverLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4,
                 Margin = new Padding(0), BackColor = DashboardTheme.Surface };
             serverLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            serverLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+            serverLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
             for (int i = 0; i < 3; i++) serverLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f / 3));
             serverLayout.Controls.Add(CardTitle("서버 연결"), 0, 0);
             serverCard.Controls.Add(serverLayout);
-            settings.Controls.Add(serverCard, 0, 1);
+            root.Controls.Add(serverCard, 0, 1);
 
             var endpointRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, BackColor = DashboardTheme.Surface };
+            _endpointRow = endpointRow;
             endpointRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             endpointRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 82));
             endpointRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -191,8 +185,10 @@ namespace WebJku
             serverLayout.Controls.Add(controls, 0, 3);
 
             _metricStrip = BuildMetrics();
-            settings.Controls.Add(_metricStrip, 0, 2);
+            root.Controls.Add(_metricStrip, 0, 2);
 
+            for (var index = 0; index < _pages.Length; index++)
+                _pages[index] = new RoundedSurface { Name = "dashboardPage" + index, Dock = DockStyle.Fill, Padding = new Padding(12, 8, 12, 10), BackColor = DashboardTheme.Surface };
             BuildSessionTab(_pages[SessionPageIndex]);
             BuildConnectionTab(_pages[ConnectionPageIndex]);
             BuildDiagnosticTab(_pages[DiagnosticPageIndex]);
@@ -202,7 +198,7 @@ namespace WebJku
             _pageHost.Margin = new Padding(0);
             _pageHost.BackColor = WorkAreaColor;
             foreach (var page in _pages) _pageHost.Controls.Add(page);
-            root.Controls.Add(_pageHost, 0, 0);
+            root.Controls.Add(_pageHost, 0, 3);
 
             _message.Text = "준비됨";
             _message.AutoEllipsis = true;
@@ -210,9 +206,7 @@ namespace WebJku
             _message.TextAlign = ContentAlignment.MiddleLeft;
             _message.ForeColor = DashboardTheme.Muted;
             _message.BackColor = WorkAreaColor;
-            _message.Margin = new Padding(9, 0, 4, 0);
-            _message.Font = new Font("맑은 고딕", 8F);
-            root.Controls.Add(_message, 0, 1);
+            root.Controls.Add(_message, 0, 4);
             UpdateDashboard(null);
 
             SelectPage(0);
@@ -262,12 +256,13 @@ namespace WebJku
         {
             var titleBar = new Panel
             {
-                Name = "aquaTitleBar", Dock = DockStyle.Fill, Margin = new Padding(0),
-                BackColor = DashboardTheme.Header
+                Dock = DockStyle.Fill, Margin = new Padding(0),
+                BackColor = DashboardTheme.Header,
+                Font = new Font("맑은 고딕", 9.5F, FontStyle.Bold)
             };
             var controls = new FlowLayoutPanel
             {
-                Dock = DockStyle.Right, Width = 250, Margin = new Padding(0),
+                Dock = DockStyle.Right, Width = 126, Margin = new Padding(0),
                 FlowDirection = FlowDirection.RightToLeft, WrapContents = false,
                 BackColor = DashboardTheme.Header
             };
@@ -277,53 +272,23 @@ namespace WebJku
             maximize.AccessibleName = "최대화 또는 복원";
             var minimize = CaptionButton("\uE921", false, (sender, args) => WindowState = FormWindowState.Minimized);
             minimize.AccessibleName = "최소화";
-            var server = CaptionButton("\uE713", false, (sender, args) => SelectPage(ServerPageIndex));
-            server.Name = "serverSettingsShortcut";
-            server.AccessibleName = "서버 연결 설정";
-            var refresh = CaptionButton("\uE72C", false, async (sender, args) => await RefreshStateAsync(true));
-            refresh.AccessibleName = "서버 상태 새로고침";
-            foreach (var button in new[] { close, maximize, minimize, server, refresh })
-                controls.Controls.Add(button);
+            controls.Controls.Add(close);
+            controls.Controls.Add(maximize);
+            controls.Controls.Add(minimize);
             titleBar.Controls.Add(controls);
-            Resize += (sender, args) => maximize.Text = WindowState == FormWindowState.Maximized ? "\uE923" : "\uE922";
-
-            var brandIcon = new PictureBox
+            Resize += (sender, args) =>
             {
-                Size = new Size(26, 26), Location = new Point(19, (TitleBarHeight - 26) / 2),
-                SizeMode = PictureBoxSizeMode.Zoom, BackColor = DashboardTheme.HeaderBrand,
-                Image = Icon == null ? null : Icon.ToBitmap()
+                maximize.Text = WindowState == FormWindowState.Maximized ? "\uE923" : "\uE922";
             };
-            brandIcon.MouseDown += DragWindow;
-            brandIcon.DoubleClick += (sender, args) => ToggleMaximize();
-            brandIcon.Disposed += (sender, args) => { if (brandIcon.Image != null) brandIcon.Image.Dispose(); };
-            titleBar.Controls.Add(brandIcon);
-            var brandFont = new Font("맑은 고딕", 10F);
-            titleBar.Disposed += (sender, args) => brandFont.Dispose();
-            _headerPage.Name = "headerSection";
-            _headerPage.Font = new Font("맑은 고딕", 10F, FontStyle.Bold);
-            _headerPage.ForeColor = DashboardTheme.SidebarActive;
-            _headerPage.TextAlign = ContentAlignment.MiddleLeft;
-            _headerPage.AutoEllipsis = true;
-            _headerPage.BackColor = DashboardTheme.Header;
-            _headerPage.MouseDown += DragWindow;
-            _headerPage.DoubleClick += (sender, args) => ToggleMaximize();
-            titleBar.Controls.Add(_headerPage);
-            void FitHeader()
-            {
-                _headerPage.Bounds = new Rectangle(SidebarWidth + 20, 0,
-                    Math.Max(0, titleBar.Width - SidebarWidth - controls.Width - 40), titleBar.Height);
-            }
-            titleBar.SizeChanged += (sender, args) => FitHeader();
-            FitHeader();
             titleBar.Paint += (sender, args) =>
             {
                 using (var brush = new SolidBrush(DashboardTheme.HeaderBrand))
-                    args.Graphics.FillRectangle(brush, 0, 0, SidebarWidth, titleBar.Height);
-                TextRenderer.DrawText(args.Graphics, "v" + typeof(MainForm).Assembly.GetName().Version.ToString(3),
-                    brandFont, new Rectangle(52, 0, SidebarWidth - 58, titleBar.Height), DashboardTheme.SidebarActive,
+                    args.Graphics.FillRectangle(brush, 0, 0, 190, titleBar.Height);
+                var titleBounds = new Rectangle(20, 0, Math.Max(0, titleBar.ClientSize.Width - 24 - controls.Width), titleBar.ClientSize.Height - 1);
+                TextRenderer.DrawText(args.Graphics, Text, titleBar.Font, titleBounds, DashboardTheme.AccentText,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
                 using (var pen = new Pen(DashboardTheme.HeaderBrand))
-                    args.Graphics.DrawLine(pen, titleBar.Width - controls.Width, 0, titleBar.Width - controls.Width, titleBar.Height);
+                    args.Graphics.DrawLine(pen, 0, titleBar.Height - 1, titleBar.Width, titleBar.Height - 1);
             };
             titleBar.MouseDown += DragWindow;
             titleBar.DoubleClick += (sender, args) => ToggleMaximize();
@@ -335,21 +300,28 @@ namespace WebJku
             var button = new Button
             {
                 Text = glyph,
-                Size = new Size(50, TitleBarHeight),
-                Margin = new Padding(0), Padding = new Padding(0),
+                Size = new Size(42, 40),
+                Margin = new Padding(0),
+                Padding = new Padding(0),
                 FlatStyle = FlatStyle.Flat,
-                BackColor = DashboardTheme.Header, ForeColor = DashboardTheme.Ink,
+                BackColor = DashboardTheme.Header,
+                ForeColor = DashboardTheme.AccentText,
                 Font = new Font("Segoe MDL2 Assets", 9F, FontStyle.Regular),
                 TextAlign = ContentAlignment.MiddleCenter,
-                UseVisualStyleBackColor = false, TabStop = false
+                UseVisualStyleBackColor = false,
+                TabStop = false
             };
             button.FlatAppearance.BorderSize = 0;
-            button.FlatAppearance.MouseOverBackColor = closeButton ? Color.FromArgb(232, 17, 35) : DashboardTheme.HeaderBrand;
-            button.FlatAppearance.MouseDownBackColor = closeButton ? Color.FromArgb(200, 12, 28) : DashboardTheme.Tint;
+            button.FlatAppearance.MouseOverBackColor = closeButton
+                ? Color.FromArgb(232, 17, 35)
+                : DashboardTheme.HeaderBrand;
+            button.FlatAppearance.MouseDownBackColor = closeButton
+                ? Color.FromArgb(200, 12, 28)
+                : DashboardTheme.Tint;
             if (closeButton)
             {
                 button.MouseEnter += (sender, args) => button.ForeColor = Color.White;
-                button.MouseLeave += (sender, args) => button.ForeColor = DashboardTheme.Ink;
+                button.MouseLeave += (sender, args) => button.ForeColor = DashboardTheme.AccentText;
             }
             button.Click += action;
             return button;
@@ -398,56 +370,92 @@ namespace WebJku
 
         private Panel BuildNavigation()
         {
-            var sidebar = new Panel { Name = "charcoalSidebar", Dock = DockStyle.Fill,
-                BackColor = SidebarColor, Margin = new Padding(0) };
+            var sidebar = new Panel { Dock = DockStyle.Fill, BackColor = SidebarColor, Margin = new Padding(0), Padding = new Padding(0, 0, 1, 0) };
+            sidebar.Paint += (sender, args) =>
+            {
+                using (var pen = new Pen(DashboardTheme.SidebarLine))
+                    args.Graphics.DrawLine(pen, sidebar.Width - 1, 0, sidebar.Width - 1, sidebar.Height);
+            };
             var layout = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill, BackColor = SidebarColor, Margin = new Padding(0),
-                Padding = new Padding(0), ColumnCount = 1, RowCount = 2
+                Dock = DockStyle.Fill, BackColor = SidebarColor,
+                Margin = new Padding(0), Padding = new Padding(10, 0, 10, 10),
+                ColumnCount = 1, RowCount = 4
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 104));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 84));
             sidebar.Controls.Add(layout);
-            var menu = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 8, ColumnCount = 1,
+
+            var brand = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill, Margin = new Padding(0),
+                Padding = new Padding(8, 10, 2, 10),
+                ColumnCount = 2, RowCount = 1, BackColor = SidebarColor
+            };
+            brand.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 35));
+            brand.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            brand.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            var cookieIcon = new PictureBox
+            {
+                Size = new Size(32, 32), Anchor = AnchorStyles.Left,
+                Margin = new Padding(0), BackColor = SidebarColor,
+                SizeMode = PictureBoxSizeMode.Zoom, Image = Icon == null ? null : Icon.ToBitmap()
+            };
+            cookieIcon.Disposed += (sender, args) => { if (cookieIcon.Image != null) cookieIcon.Image.Dispose(); };
+            var brandLabels = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(5, 8, 0, 6),
+                RowCount = 2, ColumnCount = 1, BackColor = SidebarColor };
+            brandLabels.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
+            brandLabels.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            var brandText = new Label { Text = "웹쫀쿠", Dock = DockStyle.Fill, Margin = new Padding(0),
+                ForeColor = DashboardTheme.SidebarInk, Font = new Font("맑은 고딕", 13F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft };
+            var brandCaption = new Label { Text = "로컬 MCP 관리", Dock = DockStyle.Fill, Margin = new Padding(0),
+                ForeColor = DashboardTheme.SidebarMuted, Font = new Font("맑은 고딕", 8F), TextAlign = ContentAlignment.TopLeft };
+            brandLabels.Controls.Add(brandText, 0, 0);
+            brandLabels.Controls.Add(brandCaption, 0, 1);
+            brand.Controls.Add(cookieIcon, 0, 0);
+            brand.Controls.Add(brandLabels, 1, 0);
+            brand.MouseDown += DragWindow;
+            cookieIcon.MouseDown += DragWindow;
+            brandText.MouseDown += DragWindow;
+            layout.Controls.Add(brand, 0, 0);
+            layout.Controls.Add(new Label { Text = "작업 공간", Dock = DockStyle.Fill, Margin = new Padding(10, 0, 0, 0),
+                ForeColor = DashboardTheme.SidebarMuted, Font = new Font("맑은 고딕", 8F, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleLeft }, 0, 1);
+
+            var menu = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 6, ColumnCount = 1,
                 Margin = new Padding(0), BackColor = SidebarColor };
             menu.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            foreach (int height in new[] { 72, 72, 52, 12, 35, 35, 35 })
-                menu.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
-            menu.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             var titles = MainTabTitles();
-            int[] positions = { 0, 1, 4, 5, 6, 2 };
-            for (int index = 0; index < titles.Length; index++)
+            for (var index = 0; index < titles.Length; index++)
             {
-                int pageIndex = index;
-                bool action = index == ServerPageIndex;
+                var pageIndex = index;
+                menu.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
                 var button = new DashboardButton
                 {
                     Text = titles[index], AccessibleName = titles[index], NavigationIcon = index,
-                    NavigationTile = index < 2, Primary = action,
-                    Dock = DockStyle.Fill, Margin = action ? new Padding(19, 10, 19, 8) : new Padding(0, 0, 0, 1),
+                    Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 3),
                     BackColor = DashboardTheme.Sidebar, ForeColor = DashboardTheme.SidebarInk,
-                    Font = new Font("맑은 고딕", index < 2 ? 8.5F : 9F), Cursor = Cursors.Hand
+                    Font = new Font("맑은 고딕", 10F, FontStyle.Regular), Cursor = Cursors.Hand
                 };
                 button.Click += (sender, args) => SelectPage(pageIndex);
                 _navigationButtons.Add(button);
-                menu.Controls.Add(button, 0, positions[index]);
+                menu.Controls.Add(button, 0, index);
             }
-            layout.Controls.Add(menu, 0, 0);
+            menu.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.Controls.Add(menu, 0, 2);
 
-            var status = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(12, 0, 12, 8),
-                Padding = new Padding(2, 8, 2, 0), ColumnCount = 2, RowCount = 3, BackColor = SidebarColor };
-            status.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 20));
+            var statusCard = new RoundedSurface { Dock = DockStyle.Fill, Margin = new Padding(0, 5, 0, 0),
+                BackColor = DashboardTheme.SidebarActive, Padding = new Padding(8, 9, 8, 8), CornerRadius = 1, StrokeColor = DashboardTheme.SidebarLine };
+            var status = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0),
+                ColumnCount = 2, RowCount = 2, BackColor = DashboardTheme.SidebarActive };
+            status.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 23));
             status.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             status.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
-            status.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
             status.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            status.Paint += (sender, args) =>
-            {
-                using (var pen = new Pen(DashboardTheme.SidebarActive))
-                    args.Graphics.DrawLine(pen, 0, 0, status.Width - 1, 0);
-            };
-            var caption = new Label { Text = "로컬 서버", Dock = DockStyle.Fill, Margin = new Padding(0),
+            var caption = new Label { Text = "서버 상태", Dock = DockStyle.Fill, Margin = new Padding(4, 0, 0, 0),
                 ForeColor = DashboardTheme.SidebarMuted, Font = new Font("맑은 고딕", 8.5F),
                 TextAlign = ContentAlignment.MiddleLeft };
             status.Controls.Add(caption, 0, 0);
@@ -455,25 +463,20 @@ namespace WebJku
             _statusDot.Text = "●";
             _statusDot.AutoSize = false;
             _statusDot.ForeColor = DashboardTheme.SidebarMuted;
-            _statusDot.Font = new Font("Segoe UI Symbol", 10F, FontStyle.Bold);
+            _statusDot.Font = new Font("Segoe UI Symbol", 11F, FontStyle.Bold);
             _statusDot.Dock = DockStyle.Fill;
             _statusDot.Margin = new Padding(0);
-            _statusDot.TextAlign = ContentAlignment.MiddleLeft;
+            _statusDot.TextAlign = ContentAlignment.MiddleCenter;
             _statusText.Text = "중지됨";
             _statusText.Dock = DockStyle.Fill;
-            _statusText.Margin = new Padding(0);
+            _statusText.Margin = new Padding(2, 0, 0, 0);
             _statusText.ForeColor = DashboardTheme.SidebarInk;
-            _statusText.Font = new Font("맑은 고딕", 9.5F, FontStyle.Bold);
+            _statusText.Font = new Font("맑은 고딕", 10F, FontStyle.Bold);
             _statusText.TextAlign = ContentAlignment.MiddleLeft;
             status.Controls.Add(_statusDot, 0, 1);
             status.Controls.Add(_statusText, 1, 1);
-            _sidebarSummary.Dock = DockStyle.Fill;
-            _sidebarSummary.Margin = new Padding(0, 3, 0, 0);
-            _sidebarSummary.Font = new Font("맑은 고딕", 8F);
-            _sidebarSummary.ForeColor = DashboardTheme.SidebarMuted;
-            status.Controls.Add(_sidebarSummary, 0, 2);
-            status.SetColumnSpan(_sidebarSummary, 2);
-            layout.Controls.Add(status, 0, 1);
+            statusCard.Controls.Add(status);
+            layout.Controls.Add(statusCard, 0, 3);
             return sidebar;
         }
 
@@ -492,15 +495,15 @@ namespace WebJku
 
         private Control BuildMetrics()
         {
-            var strip = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 6),
+            var strip = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 10),
                 ColumnCount = 3, RowCount = 1, BackColor = WorkAreaColor };
             strip.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             var captions = new[] { "활성 채팅", "누적 오류", "누적 경고" };
             for (int i = 0; i < captions.Length; i++)
             {
                 strip.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3));
-                var card = new RoundedSurface { Dock = DockStyle.Fill, Margin = new Padding(i == 0 ? 0 : 1, 0, 0, 0),
-                    Padding = new Padding(12, 5, 12, 5), CornerRadius = 0 };
+                var card = new RoundedSurface { Dock = DockStyle.Fill, Margin = new Padding(i == 0 ? 0 : 5, 0, i == 2 ? 0 : 5, 0),
+                    Padding = new Padding(12, 6, 12, 6), CornerRadius = 1 };
                 int metric = i;
                 card.Paint += (sender, args) =>
                 {
@@ -521,7 +524,7 @@ namespace WebJku
                 value.AccessibleName = captions[i];
                 value.Dock = DockStyle.Fill;
                 value.Margin = new Padding(0);
-                value.Font = new Font("맑은 고딕", 15F, FontStyle.Bold);
+                value.Font = new Font("맑은 고딕", 16F, FontStyle.Bold);
                 value.ForeColor = TextColor;
                 value.TextAlign = ContentAlignment.MiddleLeft;
                 content.Controls.Add(value, 0, 1);
@@ -535,10 +538,6 @@ namespace WebJku
         {
             _summary.Text = state == null ? "서버 연결 없음" : "작업 모드 · " + WorkProfileLabel(Json.Text(state, "work_profile", "balanced"));
             _summary.AccessibleDescription = state == null ? _summary.Text : StateSummary(state);
-            _sidebarSummary.Text = state == null ? "채팅 — · 오류 —\n경고 —" :
-                string.Format(CultureInfo.CurrentCulture, "채팅 {0:N0} · 오류 {1:N0}\n경고 {2:N0}",
-                    Json.Number(state, "active_chat_sessions"), Json.Number(state, "diagnostic_errors"),
-                    Json.Number(state, "diagnostic_warnings"));
             var keys = new[] { "active_chat_sessions", "diagnostic_errors", "diagnostic_warnings" };
             for (int i = 0; i < keys.Length; i++)
             {
@@ -555,7 +554,15 @@ namespace WebJku
         {
             if (index < 0 || index >= _pages.Length || _pages[index] == null) return;
             _selectedPageIndex = index;
-            _headerPage.Text = MainTabTitles()[index];
+            _pageTitle.Text = MainTabTitles()[index];
+            _pageDescription.Text = new[] {
+                "채팅 연결 상태와 도구 호출 활동을 확인합니다.",
+                "클라이언트별 접속 활동을 확인합니다.",
+                "오류와 경고를 점검하고 기록을 관리합니다.",
+                "경로별 읽기 및 쓰기 권한을 설정합니다.",
+                "MCP 클라이언트에 전달되는 기본 지침입니다."
+            }[index];
+            UpdateServerMenuVisibility(PageShowsServerMenu(index));
             for (var pageIndex = 0; pageIndex < _pages.Length; pageIndex++)
             {
                 _pages[pageIndex].Visible = pageIndex == index;
@@ -566,19 +573,33 @@ namespace WebJku
             RenderSelectedTab();
         }
 
+        private void UpdateServerMenuVisibility(bool visible)
+        {
+            if (_rootLayout == null) return;
+            _endpointRow.Visible = visible;
+            _oauthPanel.Visible = visible;
+            _serverControls.Visible = visible;
+            _serverCard.Visible = visible;
+            _metricStrip.Visible = visible;
+            _rootLayout.RowStyles[1].Height = visible ? 180 : 0;
+            _rootLayout.RowStyles[2].Height = visible ? 78 : 0;
+            _summary.Visible = visible;
+        }
+
         private void BuildDiagnosticTab(Control tab)
         {
-            var layout = PageLayout(2);
+            var layout = PageLayout(3);
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 43));
-            layout.Controls.Add(new RecordPane(_diagnostics, "진단 기록", 3, 4, 1, 0, 4), 0, 0);
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            layout.Controls.Add(CardTitle("진단 기록"), 0, 0);
+            layout.Controls.Add(FlatBoxFor(_diagnostics), 0, 1);
             var buttons = PageActions();
             buttons.Controls.Add(ButtonFor("점검", async (sender, args) => await RunDiagnosticsAsync(), true));
             buttons.Controls.Add(ButtonFor("CSV 저장", (sender, args) => SaveDiagnosticReport()));
             buttons.Controls.Add(ButtonFor("복사", (sender, args) => CopySelectedDiagnostic()));
             buttons.Controls.Add(ButtonFor("지우기", async (sender, args) => await ClearDiagnosticsAsync()));
-            buttons.Padding = new Padding(7, 0, 0, 0);
-            layout.Controls.Add(buttons, 0, 1);
+            layout.Controls.Add(buttons, 0, 2);
             tab.Controls.Add(layout);
         }
 
@@ -596,15 +617,18 @@ namespace WebJku
                 WrapContents = false, BackColor = DashboardTheme.Surface };
         }
 
-        private void BuildSessionTab(Control tab)
+        private static void BuildGridPage(Control tab, string title, DataGridView grid)
         {
-            tab.Controls.Add(new RecordPane(_sessions, "세션 목록", 0, 7, 1, 5, 8));
+            var layout = PageLayout(2);
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.Controls.Add(CardTitle(title), 0, 0);
+            layout.Controls.Add(FlatBoxFor(grid), 0, 1);
+            tab.Controls.Add(layout);
         }
 
-        private void BuildConnectionTab(Control tab)
-        {
-            tab.Controls.Add(new RecordPane(_connections, "접속 목록", 0, 5, 1, 3, 5));
-        }
+        private void BuildSessionTab(Control tab) { BuildGridPage(tab, "세션 목록", _sessions); }
+        private void BuildConnectionTab(Control tab) { BuildGridPage(tab, "접속 목록", _connections); }
 
         private void BuildPathPolicyTab(Control tab)
         {

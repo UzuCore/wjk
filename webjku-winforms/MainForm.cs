@@ -26,13 +26,17 @@ namespace WebJku
         private readonly Label _message = new Label();
         private readonly Label _pageTitle = new Label();
         private readonly Panel _pageHost = new Panel();
-        private readonly Panel[] _pages = new Panel[ServerPageIndex + 1];
+        private readonly Panel[] _pages = new Panel[AuthorityPageIndex + 1];
         private readonly List<Button> _navigationButtons = new List<Button>();
         private readonly DataGridView _sessions;
         private readonly DataGridView _connections;
         private readonly DataGridView _diagnostics;
         private readonly DataGridView _pathRules;
         private readonly RichTextBox _authority = new RichTextBox();
+        private TableLayoutPanel _rootLayout;
+        private Control _endpointRow;
+        private Control _oauthPanel;
+        private Control _serverControls;
         private Dictionary<string, object> _state;
         private object[] _renderedDiagnostics;
         private bool _refreshBusy;
@@ -49,6 +53,7 @@ namespace WebJku
         private string _lastError = "";
 
         private static readonly Color SidebarColor = DashboardTheme.Sidebar;
+        private static readonly Color SidebarSelectedColor = DashboardTheme.Accent;
         private static readonly Color WorkAreaColor = DashboardTheme.Canvas;
         private static readonly Color BorderColor = DashboardTheme.Border;
         private static readonly Color HeaderColor = DashboardTheme.Field;
@@ -57,19 +62,12 @@ namespace WebJku
         private readonly Label[] _metricValues = { new Label(), new Label(), new Label() };
         private Control _serverCard;
         private Control _metricStrip;
-        private Control _serverControls;
-        private Control _oauthPanel;
 
-        private const int SidebarWidth = 184;
-        private const int TitleBarHeight = 76;
         private const int SessionPageIndex = 0;
         private const int ConnectionPageIndex = 1;
         private const int DiagnosticPageIndex = 2;
         private const int PathPolicyPageIndex = 3;
         private const int AuthorityPageIndex = 4;
-        private const int ServerPageIndex = 5;
-        private readonly Label _headerPage = new Label();
-        private readonly Label _sidebarSummary = new Label();
         internal const int DefaultWindowHeight = 800;
         internal const int MinimumWindowHeight = 800;
         internal const bool NewAccessRuleAllowsRead = true;
@@ -77,12 +75,12 @@ namespace WebJku
 
         internal static string[] MainTabTitles()
         {
-            return new[] { "채팅 세션", "접속 기록", "오류 진단", "접근 제한", "권위 문서", "서버 연결" };
+            return new[] { "채팅 세션", "접속 기록", "오류 진단", "접근 제한", "권위 문서" };
         }
 
         internal static bool PageShowsServerMenu(int pageIndex)
         {
-            return pageIndex == ServerPageIndex;
+            return pageIndex >= SessionPageIndex && pageIndex < AuthorityPageIndex;
         }
 
         internal static string SessionDisplayName(Dictionary<string, object> row)

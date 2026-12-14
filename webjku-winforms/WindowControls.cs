@@ -15,7 +15,7 @@ namespace WebJku
         internal FlatInputPanel(Color borderColor, Padding padding)
         {
             StrokeColor = borderColor;
-            CornerRadius = 2;
+            CornerRadius = 1;
             BackColor = DashboardTheme.Field;
             _normalColor = BackColor;
             Padding = padding;
