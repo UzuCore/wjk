@@ -18,6 +18,7 @@ const MAX_PATCH_TRANSACTION_BYTES: usize = 64 * 1024 * 1024;
 struct Hunk {
     old: Vec<String>,
     new: Vec<String>,
+    markers: Vec<char>,
     additions: usize,
     removals: usize,
     eof: bool,
@@ -124,6 +125,7 @@ fn parse(patch: &str) -> Result<Vec<Operation>> {
             j += 1;
             let (mut old, mut new, mut adds, mut removes, mut eof) =
                 (Vec::new(), Vec::new(), 0, 0, false);
+            let mut markers = Vec::new();
             while j < body.len() && !body[j].starts_with("@@") {
                 let line = body[j];
                 j += 1;
@@ -141,6 +143,7 @@ fn parse(patch: &str) -> Result<Vec<Operation>> {
                 if !matches!(marker, ' ' | '+' | '-') {
                     bail!("Invalid update line in {path}: {line}")
                 }
+                markers.push(marker);
                 let value = line[1..].to_string();
                 if matches!(marker, ' ' | '-') {
                     old.push(value.clone())
@@ -164,6 +167,7 @@ fn parse(patch: &str) -> Result<Vec<Operation>> {
             hunks.push(Hunk {
                 old,
                 new,
+                markers,
                 additions: adds,
                 removals: removes,
                 eof,
@@ -226,6 +230,77 @@ fn context_hint(lines: &[String], old: &[String], cursor: usize) -> String {
     "Reread the target and use its exact current lines before retrying.".into()
 }
 
+// Retain each original terminator rather than normalizing the entire file.
+// The BOM is an encoding signature, not part of the first patch context.
+fn split_exact_lines(text: &str) -> (Vec<String>, Vec<&'static str>) {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut endings = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let (ending, width) = match bytes[i] {
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => ("\r\n", 2),
+            b'\r' => ("\r", 1),
+            b'\n' => ("\n", 1),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        lines.push(text[start..i].to_owned());
+        endings.push(ending);
+        i += width;
+        start = i;
+    }
+    if start < bytes.len() || bytes.is_empty() {
+        lines.push(text[start..].to_owned());
+        endings.push("");
+    }
+    (lines, endings)
+}
+
+fn hunk_endings(h: &Hunk, old: &[&'static str], nearby: &'static str) -> Vec<&'static str> {
+    let mut result = Vec::with_capacity(h.new.len());
+    let mut old_index = 0;
+    let mut i = 0;
+    while i < h.markers.len() {
+        if h.markers[i] == ' ' {
+            result.push(old[old_index]);
+            old_index += 1;
+            i += 1;
+            continue;
+        }
+        let start = old_index;
+        let mut added = 0;
+        while i < h.markers.len() && h.markers[i] != ' ' {
+            match h.markers[i] {
+                '-' => old_index += 1,
+                '+' => added += 1,
+                _ => unreachable!(),
+            }
+            i += 1;
+        }
+        let removed = &old[start..old_index];
+        let style = removed
+            .iter()
+            .copied()
+            .find(|e| !e.is_empty())
+            .or_else(|| old.get(old_index).copied().filter(|e| !e.is_empty()))
+            .or_else(|| {
+                start
+                    .checked_sub(1)
+                    .and_then(|n| old.get(n).copied())
+                    .filter(|e| !e.is_empty())
+            })
+            .unwrap_or(nearby);
+        for n in 0..added {
+            result.push(removed.get(n).copied().unwrap_or(style));
+        }
+    }
+    result
+}
+
 fn patch_payload(
     payload: &[u8],
     op: &Operation,
@@ -243,13 +318,16 @@ fn patch_payload(
     }
     let text = std::str::from_utf8(payload)
         .map_err(|_| anyhow::anyhow!("File is not valid UTF-8: {}", path.display()))?;
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let trailing = normalized.ends_with('\n');
-    let mut lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
-    if trailing {
-        lines.pop();
-    }
+    let (text, bom) = text
+        .strip_prefix('\u{feff}')
+        .map_or((text, false), |s| (s, true));
+    let (mut lines, mut endings) = split_exact_lines(text);
+    let trailing = endings.last().is_some_and(|e| !e.is_empty());
+    let newline = endings
+        .iter()
+        .copied()
+        .find(|e| !e.is_empty())
+        .unwrap_or("\n");
     let mut cursor = 0;
     for (number, h) in op.hunks.iter().enumerate() {
         let mut candidates = (cursor..=lines.len().saturating_sub(h.old.len()))
@@ -285,16 +363,47 @@ fn patch_payload(
             )
         }
         if h.old != h.new {
+            let nearby = endings
+                .get(position)
+                .copied()
+                .filter(|e| !e.is_empty())
+                .or_else(|| {
+                    position
+                        .checked_sub(1)
+                        .and_then(|n| endings.get(n).copied())
+                        .filter(|e| !e.is_empty())
+                })
+                .unwrap_or(newline);
+            let replacement_endings =
+                hunk_endings(h, &endings[position..position + h.old.len()], nearby);
             lines.splice(position..position + h.old.len(), h.new.clone());
+            endings.splice(position..position + h.old.len(), replacement_endings);
         }
         cursor = position + h.new.len();
     }
     if op.hunks.iter().all(|h| h.old == h.new) {
         return Ok(payload.to_vec());
     }
-    let mut result = lines.join(newline);
-    if trailing {
-        result.push_str(newline)
+    let mut result = String::new();
+    if bom {
+        result.push('\u{feff}');
+    }
+    let count = lines.len();
+    for (i, (line, ending)) in lines.iter().zip(endings.iter().copied()).enumerate() {
+        result.push_str(line);
+        if i + 1 == count {
+            if trailing {
+                result.push_str(if ending.is_empty() { newline } else { ending });
+            }
+        } else {
+            result.push_str(if ending.is_empty() { newline } else { ending });
+        }
+        if result.len() > MAX_TEXT_BYTES {
+            bail!(
+                "Patched file is larger than {MAX_TEXT_BYTES} bytes: {}",
+                path.display()
+            );
+        }
     }
     if result.len() > MAX_TEXT_BYTES {
         bail!(
@@ -591,6 +700,42 @@ pub(crate) fn restore_if_unchanged(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_preserves_bom_mixed_line_endings_and_eof() -> Result<()> {
+        let p = Path::new("test.txt");
+        let bytes = b"\xef\xbb\xbfalpha\r\nbeta\nkeep\rdelta\r\nlast";
+        let ops = parse(
+            "*** Begin Patch\n*** Update File: test.txt\n@@\n-alpha\n+ALPHA\n beta\n@@\n-keep\n+KEEP\n delta\n@@\n-last\n+LAST\n*** End Patch",
+        )?;
+        assert_eq!(
+            patch_payload(bytes, &ops[0], p, true)?,
+            b"\xef\xbb\xbfALPHA\r\nbeta\nKEEP\rdelta\r\nLAST"
+        );
+        let ops = parse(
+            "*** Begin Patch\n*** Update File: test.txt\n@@\n alpha\n+inserted\n beta\n*** End Patch",
+        )?;
+        assert_eq!(
+            patch_payload(bytes, &ops[0], p, true)?,
+            b"\xef\xbb\xbfalpha\r\ninserted\nbeta\nkeep\rdelta\r\nlast"
+        );
+        let ops = parse(
+            "*** Begin Patch\n*** Update File: test.txt\n@@\n-beta\n+changed\n*** End Patch",
+        )?;
+        assert_eq!(
+            patch_payload(b"alpha\r\nbeta\n", &ops[0], p, true)?,
+            b"alpha\r\nchanged\n"
+        );
+        assert_eq!(
+            patch_payload(b"alpha\rbeta\r", &ops[0], p, true)?,
+            b"alpha\rchanged\r"
+        );
+        assert_eq!(
+            patch_payload(b"alpha\nbeta", &ops[0], p, true)?,
+            b"alpha\nchanged"
+        );
+        Ok(())
+    }
     #[test]
     fn rollback_preserves_external_changes_and_recreated_paths() -> Result<()> {
         let root = std::env::temp_dir().join(format!("webjk-patch-drift-{}", uuid::Uuid::new_v4()));

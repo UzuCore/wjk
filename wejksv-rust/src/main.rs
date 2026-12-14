@@ -151,6 +151,7 @@ async fn run(args: Args) -> Result<()> {
                 break;
             };
             state.processes.maintain().await;
+            state.paths.maintain_searches();
         }
     });
     let app = Router::new()
@@ -200,6 +201,7 @@ async fn run(args: Args) -> Result<()> {
     replay_cleanup.abort();
     process_maintenance.abort();
     app_state.processes.shutdown().await;
+    app_state.paths.cancel_searches();
     let _ = fs::remove_file(data_dir.join("wejksv.pid"));
     result?;
     Ok(())
@@ -250,7 +252,8 @@ impl AppState {
             },
             "process_isolation": tools::process_isolation_mode(),
             "child_environment": "sanitized",
-            "running_processes": self.processes.count(),
+            "running_processes": self.processes.count() + self.paths.active_searches(),
+            "active_searches": self.paths.active_searches(),
             "mcp_sessions": active_mcp_sse_connections,
             "mcp_session_records": mcp_session_records,
             "active_mcp_sse_connections": active_mcp_sse_connections,
@@ -369,10 +372,9 @@ async fn admin_shutdown(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> StatusCode {
     let idle = query.get("idle").is_some_and(|v| v == "1");
-    if !state
-        .mcp_sessions
-        .begin_shutdown(idle, || state.processes.count() == 0)
-    {
+    if !state.mcp_sessions.begin_shutdown(idle, || {
+        state.processes.count() == 0 && state.paths.active_searches() == 0
+    }) {
         return StatusCode::CONFLICT;
     }
     state.shutdown.notify_one();

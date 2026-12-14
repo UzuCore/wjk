@@ -1,5 +1,6 @@
 mod process;
 mod search_json;
+mod search_sessions;
 mod text_window;
 use crate::{
     config::PathRule,
@@ -234,6 +235,7 @@ pub struct Paths {
     pub(crate) recovery: Arc<crate::recovery::Recovery>,
     path_rules: Arc<Vec<PathRule>>,
     directory_snapshots: Arc<DirectorySnapshots>,
+    search_sessions: Arc<search_sessions::SearchSessions>,
 }
 
 impl Workspaces {
@@ -426,11 +428,77 @@ impl Paths {
             )),
             path_rules: Arc::new(path_rules),
             directory_snapshots: Arc::new(DirectorySnapshots::default()),
+            search_sessions: Arc::new(search_sessions::SearchSessions::default()),
         }
     }
 
     pub(crate) fn revoke_directory_snapshots(&self, owner: &str) {
         self.directory_snapshots.revoke(owner);
+        self.search_sessions.revoke(owner);
+    }
+
+    pub(crate) fn active_searches(&self) -> usize {
+        self.search_sessions.count()
+    }
+    pub(crate) fn maintain_searches(&self) {
+        self.search_sessions.prune();
+    }
+    pub(crate) fn cancel_searches(&self) {
+        self.search_sessions.cancel_all();
+    }
+    pub(crate) fn list_search_sessions(&self, owner: &str) -> Value {
+        self.search_sessions.list(owner)
+    }
+    pub(crate) fn close_search_session(&self, owner: &str, id: &str) -> Result<Value> {
+        self.search_sessions.close(owner, id)
+    }
+    pub(crate) async fn start_search_session(
+        &self,
+        owner: &str,
+        query: &str,
+        path: Option<&str>,
+        glob: Option<&str>,
+        regex: bool,
+        max_results: usize,
+        max_chars: usize,
+        options: SearchOptions<'_>,
+    ) -> Result<Value> {
+        self.search_sessions
+            .start(
+                self.clone(),
+                owner,
+                query,
+                path,
+                glob,
+                regex,
+                max_results,
+                max_chars,
+                options,
+            )
+            .await
+    }
+    pub(crate) async fn search_session_page(
+        &self,
+        owner: &str,
+        id: &str,
+        cursor: usize,
+        max_results: usize,
+        max_chars: usize,
+        wait_seconds: u64,
+        cancel: bool,
+    ) -> Result<Value> {
+        self.search_sessions
+            .page(
+                self,
+                owner,
+                id,
+                cursor,
+                max_results,
+                max_chars,
+                wait_seconds,
+                cancel,
+            )
+            .await
     }
 
     pub(crate) fn policy_path(path: &Path) -> PathBuf {
@@ -1459,6 +1527,29 @@ impl Paths {
         max_chars: usize,
         options: SearchOptions<'_>,
     ) -> Result<Value> {
+        self.search_options_inner(
+            query,
+            path,
+            glob,
+            regex,
+            max_results,
+            max_chars,
+            options,
+            None,
+        )
+        .await
+    }
+    async fn search_options_inner(
+        &self,
+        query: &str,
+        path: Option<&str>,
+        glob: Option<&str>,
+        regex: bool,
+        max_results: usize,
+        max_chars: usize,
+        options: SearchOptions<'_>,
+        session: Option<&search_sessions::SearchSession>,
+    ) -> Result<Value> {
         if query.contains('\0')
             || glob.is_some_and(|g| g.contains('\0'))
             || options.globs.iter().any(|g| g.contains('\0'))
@@ -1484,6 +1575,9 @@ impl Paths {
         };
         let target = self.resolve(path)?;
         self.require_read(&target)?;
+        if let Some(session) = session {
+            session.validate_target(self, &target)?;
+        }
         if target.is_dir() {
             self.require_subtree(&target, false)?;
         }
@@ -1496,8 +1590,22 @@ impl Paths {
             return self.attach_context(result, path, &target);
         }
         let rg = self.rg.as_ref().context("ripgrep is not available")?;
-        let limit = max_results.clamp(1, 500);
-        let char_limit = max_chars.clamp(1000, MAX_READ_CHARS);
+        let limit = max_results.clamp(
+            1,
+            if session.is_some() {
+                search_sessions::MAX_SESSION_RESULTS
+            } else {
+                500
+            },
+        );
+        let char_limit = max_chars.clamp(
+            1000,
+            if session.is_some() {
+                search_sessions::MAX_SESSION_CHARS
+            } else {
+                MAX_READ_CHARS
+            },
+        );
         let mut cmd = Command::new(rg);
         if options.structured {
             cmd.arg("--json");
@@ -1558,7 +1666,7 @@ impl Paths {
         let mut timed_out = if options.structured {
             let timed_out = match tokio::time::timeout_at(
                 deadline,
-                records.read(&mut stdout, limit, char_limit),
+                records.read_session(&mut stdout, limit, char_limit, session),
             )
             .await
             {

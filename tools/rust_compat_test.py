@@ -557,6 +557,86 @@ async def exercise_compact(server: Server, expected_version: str) -> None:
                     strict_target.unlink()
                 print("Snapshot, structured rg and strict patch PASS", flush=True)
 
+                search_fixture = project / "session-search-test.txt"
+                search_fixture.write_bytes(("needle 한글\n" * 850).encode("utf-8"))
+                try:
+                    started = await session.call_tool("search_files", {
+                        "action": "start", "query": "needle", "path": str(search_fixture),
+                        "session_max_results": 700,
+                    })
+                    assert not started.is_error, started
+                    page = started.structured_content
+                    search_id = page["search_id"]
+                    lines = [m["line_number"] for m in page["structured_matches"]]
+                    deadline = anyio.current_time() + 15
+                    while page["running"] or page["has_more"]:
+                        assert anyio.current_time() < deadline, page
+                        result = await session.call_tool("search_files", {
+                            "action": "status", "search_id": search_id, "cursor": page["next_cursor"],
+                            "max_results": 73, "max_chars": 50000, "wait_seconds": 3,
+                        })
+                        assert not result.is_error, result
+                        page = result.structured_content
+                        lines.extend(m["line_number"] for m in page["structured_matches"])
+                    assert page["status"] == "completed" and page["search_truncated"] is True, page
+                    assert lines == list(range(1, 701)), lines
+                    search_fixture.write_bytes(b"changed")
+                    captured = await session.call_tool("search_files", {
+                        "action": "status", "search_id": search_id, "cursor": 0, "max_results": 1,
+                    })
+                    assert not captured.is_error, captured
+                    assert captured.structured_content["structured_matches"][0]["line_text"] == "needle 한글"
+                    listed = await session.call_tool("search_files", {"action": "list"})
+                    assert not listed.is_error, listed
+                    assert any(row["search_id"] == search_id for row in listed.structured_content["search_sessions"])
+                    second = await session.call_tool("search_files", {
+                        "action": "start", "query": "changed", "path": str(search_fixture),
+                    })
+                    assert not second.is_error, second
+                    second_id = second.structured_content["search_id"]
+                    cancelled = await session.call_tool("search_files", {
+                        "action": "cancel", "search_id": second_id, "wait_seconds": 1,
+                    })
+                    assert not cancelled.is_error, cancelled
+                    deadline = anyio.current_time() + 10
+                    page = cancelled.structured_content
+                    while page["running"]:
+                        assert anyio.current_time() < deadline
+                        status = await session.call_tool("search_files", {
+                            "action": "status", "search_id": second_id, "cursor": page["next_cursor"], "wait_seconds": 2,
+                        })
+                        assert not status.is_error, status
+                        page = status.structured_content
+                    assert page["status"] in {"cancelled", "completed"}, page
+                    for identifier in [search_id, second_id]:
+                        closed = await session.call_tool("search_files", {"action":"close","search_id":identifier})
+                        assert not closed.is_error and closed.structured_content["closed"] is True, closed
+                        rejected = await session.call_tool("search_files", {"action":"status","search_id":identifier})
+                        assert rejected.is_error, rejected
+                finally:
+                    search_fixture.unlink()
+                mixed_target = project / "mixed-newline-test.txt"
+                original = b"\xef\xbb\xbfalpha\r\nbeta\nkeep\rlast"
+                mixed_target.write_bytes(original)
+                try:
+                    mixed_patch = "\n".join([
+                        "*** Begin Patch", f"*** Update File: {mixed_target}", "@@",
+                        "-alpha", "+ALPHA", " beta", "@@", "-last", "+LAST", "*** End Patch",
+                    ])
+                    applied = await session.call_tool("apply_patch", {
+                        "patch": mixed_patch, "strict_context": True, "instructions_digest": digest,
+                    })
+                    assert not applied.is_error, applied
+                    assert mixed_target.read_bytes() == b"\xef\xbb\xbfALPHA\r\nbeta\nkeep\rLAST"
+                    undone = await session.call_tool("undo_edit", {
+                        "edit_id": applied.structured_content["undo_id"], "instructions_digest": digest,
+                    })
+                    assert not undone.is_error, undone
+                    assert mixed_target.read_bytes() == original
+                finally:
+                    mixed_target.unlink()
+                print("Live search session pagination/cancellation and BOM/mixed newline patch undo PASS", flush=True)
+
                 for cursor in ("invalid", "-1", "999"):
                     rejected = await session.call_tool(
                         "list_directory", {"path": str(listing), "cursor": cursor}

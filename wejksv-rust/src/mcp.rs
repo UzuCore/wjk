@@ -1089,7 +1089,11 @@ fn tool_output_schema(name: &str) -> Value {
             }),
             &["undone", "created_at", "file_count", "files"],
         ),
-        "search_files" => search_result,
+        "search_files" => json!({"type":"object","anyOf":[search_result,
+            output_obj(json!({"search_id":{"type":"string"},"status":{"type":"string"},"running":{"type":"boolean"},"available":{"type":"integer"},"cursor":{"type":"integer"},"next_cursor":{"type":"integer"},"has_more":{"type":"boolean"},"count":{"type":"integer"},"matches":{"type":"array","items":{"type":"string"}},"structured_matches":{"type":"array","items":{"type":"object"}},"returned_chars":{"type":"integer"},"search_truncated":{"type":"boolean"},"query":{"type":"string"},"path":{"type":"string"},"error":{"type":"string"},"warning":{"type":"string"}}),&["search_id","status","running","available","next_cursor","matches","structured_matches"]),
+            output_obj(json!({"search_sessions":{"type":"array","items":{"type":"object"}}}),&["search_sessions"]),
+            output_obj(json!({"search_id":{"type":"string"},"closed":{"type":"boolean"},"termination_requested":{"type":"boolean"}}),&["search_id","closed","termination_requested"])
+        ]}),
         "show_changes" => output_obj(
             json!({
                 "repo_root":{"type":"string"},"status":{"type":"string"},"stat":{"type":"string"},
@@ -1263,7 +1267,17 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     all.push(descriptor("undo_edit","Safely undo a recent write, replacement, or patch only if every affected file is unchanged since that edit.",obj(json!({"edit_id":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&[]),destructive.clone()));
     let mut search_properties = json!({"query":{"type":"string"},"path":nullable("string",Value::Null),"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":200},"max_chars":{"type":"integer","default":20000}});
     add_search_options(&mut search_properties);
-    all.push(descriptor("search_files","Search text files on demand with optional case, whole-word, depth, glob and column filters.",obj(search_properties.clone(),&["query"]),ro.clone()));
+    let mut session_search_properties = search_properties.clone();
+    session_search_properties["action"] = json!({"type":"string","enum":["search","start","status","cancel","list","close"],"default":"search","description":"search is the existing synchronous call. start creates a bounded live search; status reads from its next_cursor; cancel requests termination; list shows owned sessions; close discards results and cancels if still running."});
+    session_search_properties["search_id"] = json!({"type":"string"});
+    session_search_properties["cursor"] = json!({"type":"integer","minimum":0,"default":0});
+    session_search_properties["wait_seconds"] =
+        json!({"type":"integer","minimum":0,"maximum":10,"default":0});
+    session_search_properties["session_max_results"] =
+        json!({"type":"integer","minimum":1,"maximum":5000,"default":5000});
+    session_search_properties["session_max_chars"] =
+        json!({"type":"integer","minimum":1000,"maximum":1000000,"default":1000000});
+    all.push(descriptor("search_files","Search text files or opt into a live bounded search session. start returns search_id and next_cursor; status continues captured matches; cancel stops the search; list shows owned sessions.",obj(session_search_properties,&[]),annotation(false,false,false)));
     search_properties["query"]["minLength"] = json!(1);
     search_properties["max_results"]["default"] = json!(100);
     search_properties["max_chars"]["default"] = json!(10000);
@@ -1990,18 +2004,64 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 .apply(&ctx.auth.owner, p, &state.processes, a)
                 .await
         }
-        "search_files" => {
-            p.search_options(
-                s(a, "query")?,
-                opt(a, "path"),
-                opt(a, "glob"),
-                b(a, "regex", false),
-                u(a, "max_results", 200) as usize,
-                u(a, "max_chars", 20000) as usize,
-                search_options(a)?,
-            )
-            .await
-        }
+        "search_files" => match checked_str(a, "action")?.unwrap_or("search") {
+            "search" => {
+                p.search_options(
+                    s(a, "query")?,
+                    opt(a, "path"),
+                    opt(a, "glob"),
+                    b(a, "regex", false),
+                    u(a, "max_results", 200) as usize,
+                    u(a, "max_chars", 20000) as usize,
+                    search_options(a)?,
+                )
+                .await
+            }
+            "start" => {
+                let result = p
+                    .start_search_session(
+                        &ctx.auth.owner,
+                        s(a, "query")?,
+                        opt(a, "path"),
+                        opt(a, "glob"),
+                        b(a, "regex", false),
+                        checked_usize(a, "session_max_results")?.unwrap_or(5000),
+                        checked_usize(a, "session_max_chars")?.unwrap_or(1000000),
+                        search_options(a)?,
+                    )
+                    .await?;
+                if !ctx.active(state) {
+                    let _ = p
+                        .search_session_page(
+                            &ctx.auth.owner,
+                            result["search_id"].as_str().unwrap_or(""),
+                            0,
+                            1,
+                            1000,
+                            0,
+                            true,
+                        )
+                        .await;
+                    ctx.check(state)?;
+                }
+                Ok(result)
+            }
+            action @ ("status" | "cancel") => {
+                p.search_session_page(
+                    &ctx.auth.owner,
+                    s(a, "search_id")?,
+                    checked_usize(a, "cursor")?.unwrap_or(0),
+                    u(a, "max_results", 200) as usize,
+                    u(a, "max_chars", 20000) as usize,
+                    u(a, "wait_seconds", 0),
+                    action == "cancel",
+                )
+                .await
+            }
+            "list" => Ok(p.list_search_sessions(&ctx.auth.owner)),
+            "close" => p.close_search_session(&ctx.auth.owner, s(a, "search_id")?),
+            other => bail!("unknown search action: {other}"),
+        },
         "search_files_batch" => search_files_batch(state, a, ctx).await,
         "show_changes" => {
             p.git_changes(opt(a, "path"), u(a, "max_output_chars", 100000) as usize)

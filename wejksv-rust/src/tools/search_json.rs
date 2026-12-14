@@ -30,7 +30,13 @@ fn field(value: &Value) -> Result<(String, Option<String>)> {
 }
 
 impl SearchRecords {
-    fn event(&mut self, event: &[u8], result_limit: usize, char_limit: usize) -> Result<bool> {
+    fn event(
+        &mut self,
+        event: &[u8],
+        result_limit: usize,
+        char_limit: usize,
+        session: Option<&super::search_sessions::SearchSession>,
+    ) -> Result<bool> {
         let value: Value = serde_json::from_slice(event).context("invalid rg JSON event")?;
         if value["type"] != "match" {
             return Ok(true);
@@ -77,21 +83,37 @@ impl SearchRecords {
         let cost = serde_json::to_string(&record)?.chars().count()
             + serde_json::to_string(&display)?.chars().count()
             + 2;
-        if cost > char_limit.saturating_sub(self.returned_chars) {
+        if cost > char_limit.saturating_sub(self.returned_chars)
+            || (session.is_some() && cost > super::MAX_READ_CHARS)
+        {
             self.truncated = true;
             return Ok(false);
         }
         self.returned_chars += cost;
+        if let Some(session) = session {
+            session.publish(&display, &record, cost);
+        }
         self.matches.push(display);
         self.structured.push(record);
         Ok(true)
     }
 
+    #[cfg(test)]
     pub async fn read(
+        &mut self,
+        stream: impl AsyncRead + Unpin,
+        result_limit: usize,
+        char_limit: usize,
+    ) -> Result<()> {
+        self.read_session(stream, result_limit, char_limit, None)
+            .await
+    }
+    pub(super) async fn read_session(
         &mut self,
         mut stream: impl AsyncRead + Unpin,
         result_limit: usize,
         char_limit: usize,
+        session: Option<&super::search_sessions::SearchSession>,
     ) -> Result<()> {
         let mut chunk = [0u8; 8192];
         let mut pending = Vec::new();
@@ -99,7 +121,7 @@ impl SearchRecords {
             let n = stream.read(&mut chunk).await?;
             if n == 0 {
                 if !pending.is_empty() {
-                    self.event(&pending, result_limit, char_limit)?;
+                    self.event(&pending, result_limit, char_limit, session)?;
                 }
                 break;
             }
@@ -110,7 +132,7 @@ impl SearchRecords {
                 }
                 pending.extend_from_slice(part);
                 if pending.ends_with(b"\n") {
-                    if !self.event(&pending, result_limit, char_limit)? {
+                    if !self.event(&pending, result_limit, char_limit, session)? {
                         return Ok(());
                     }
                     pending.clear();
