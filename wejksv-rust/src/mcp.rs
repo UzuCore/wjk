@@ -8,15 +8,20 @@ struct McpCallGuard {
     state: Arc<AppState>,
     session_id: String,
     request: String,
+    replay_id: Option<String>,
 }
 
 impl Drop for McpCallGuard {
     fn drop(&mut self) {
+        if let Some(id) = &self.replay_id {
+            self.state.replay.finish(id, None);
+        }
         self.state
             .mcp_sessions
             .end_call(&self.session_id, &self.request);
     }
 }
+use crate::replay::{Lease, ReplayBody, ResumeError};
 use crate::state::SessionError;
 use anyhow::{Result, bail};
 use axum::{
@@ -38,7 +43,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
@@ -223,7 +227,15 @@ fn sse_response(
     receiver: mpsc::Receiver<Result<Bytes, Infallible>>,
     session_id: Option<&str>,
 ) -> Response {
-    let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
+    sse_response_with_lease(receiver, session_id, None)
+}
+
+fn sse_response_with_lease(
+    receiver: mpsc::Receiver<Result<Bytes, Infallible>>,
+    session_id: Option<&str>,
+    lease: Option<Lease>,
+) -> Response {
+    let mut response = Response::new(Body::from_stream(ReplayBody::new(receiver, lease)));
     *response.status_mut() = StatusCode::OK;
     let headers = response.headers_mut();
     headers.insert(
@@ -312,6 +324,40 @@ pub async fn get_endpoint(State(state): State<Arc<AppState>>, headers: HeaderMap
             "Bad Request: Mcp-Session-Id header is required",
         );
     };
+    if let Some(cursor) = headers.get("last-event-id") {
+        let version =
+            match state
+                .mcp_sessions
+                .touch(session_id, &auth.owner, protocol_header(&headers))
+            {
+                Ok(version) => version,
+                Err(error) => return session_error(error),
+            };
+        if version != LATEST_PROTOCOL_VERSION {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                -32001,
+                "SSE resume cursor unavailable",
+            );
+        }
+        let Some(cursor) = cursor.to_str().ok() else {
+            return json_error(StatusCode::BAD_REQUEST, -32600, "Invalid SSE resume cursor");
+        };
+        let (sender, receiver) = mpsc::channel(2);
+        return match state.replay.resume(session_id, &auth.owner, cursor, sender) {
+            Ok(lease) => sse_response_with_lease(receiver, Some(session_id), Some(lease)),
+            Err(ResumeError::Missing) => json_error(
+                StatusCode::NOT_FOUND,
+                -32001,
+                "SSE resume cursor unavailable; inspect request outcome before retrying",
+            ),
+            Err(ResumeError::Conflict) => json_error(
+                StatusCode::CONFLICT,
+                -32000,
+                "SSE response stream is still connected",
+            ),
+        };
+    }
     let (sender, receiver) = mpsc::channel(8);
     match state.mcp_sessions.attach_sse(
         session_id,
@@ -439,6 +485,9 @@ pub async fn endpoint(
             {
                 return session_error(error);
             }
+            if let Some(session) = &response_session {
+                state.replay.cancel(session, &key);
+            }
         }
         return StatusCode::ACCEPTED.into_response();
     }
@@ -477,14 +526,26 @@ pub async fn endpoint(
         }
     };
     let ctx = CallContext { auth, cancelled };
-    let (sender, receiver) = mpsc::channel(1);
+    let (sender, receiver) = mpsc::channel(2);
+    let reserved = if negotiated_protocol == LATEST_PROTOCOL_VERSION && method == "tools/call" {
+        state
+            .replay
+            .reserve(&call_session, &ctx.auth.owner, &key, sender.clone())
+    } else {
+        None
+    };
+    let (replay_id, lease) = match reserved {
+        Some((id, lease)) => (Some(id), Some(lease)),
+        None => (None, None),
+    };
     let protocol = negotiated_protocol.to_string();
     let method = method.to_string();
     tokio::spawn(async move {
-        let _call_guard = McpCallGuard {
+        let mut call_guard = McpCallGuard {
             state: state.clone(),
             session_id: call_session,
             request: key,
+            replay_id,
         };
         if !ctx.active(&state) {
             return;
@@ -500,11 +561,15 @@ pub async fn endpoint(
             };
             sse_event(&response)
         };
-        if ctx.active(&state) {
+        if let Some(id) = call_guard.replay_id.take() {
+            state
+                .replay
+                .finish(&id, ctx.active(&state).then_some(response_event));
+        } else if ctx.active(&state) {
             let _ = sender.send(Ok(response_event)).await;
         }
     });
-    sse_response(receiver, response_session.as_deref())
+    sse_response_with_lease(receiver, response_session.as_deref(), lease)
 }
 
 pub async fn delete_endpoint(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -531,6 +596,7 @@ pub async fn delete_endpoint(State(state): State<Arc<AppState>>, headers: Header
     {
         return session_error(error);
     }
+    state.replay.remove_session(session_id);
     StatusCode::OK.into_response()
 }
 

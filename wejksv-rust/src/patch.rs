@@ -1,11 +1,11 @@
 use crate::{
-    storage::{atomic_write, read_bounded},
+    storage::{atomic_write_checked, check_file_state, delete_checked, file_state},
     tools::{MAX_TEXT_BYTES, Paths},
 };
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -252,7 +252,7 @@ fn plan(paths: &Paths, ops: &[Operation]) -> Result<Vec<Change>> {
             }
         }
         let change = if op.kind == "add" {
-            if source.exists() {
+            if file_state(&source, MAX_TEXT_BYTES)?.is_some() {
                 bail!("{}", source.display())
             }
             let payload = if op.content.is_empty() {
@@ -279,7 +279,8 @@ fn plan(paths: &Paths, ops: &[Operation]) -> Result<Vec<Change>> {
             if !source.is_file() {
                 bail!("{}", source.display())
             }
-            let original = read_bounded(&source, MAX_TEXT_BYTES)?;
+            let original = file_state(&source, MAX_TEXT_BYTES)?
+                .ok_or_else(|| anyhow::anyhow!("patch source disappeared"))?;
             if op.kind == "delete" {
                 let removals = String::from_utf8_lossy(&original).lines().count();
                 Change {
@@ -343,7 +344,9 @@ pub(crate) fn affected_paths(paths: &Paths, patch: &str) -> Result<Vec<PathBuf>>
         .collect())
 }
 
-pub fn apply(paths: &Paths, patch: &str, digest: Option<&str>) -> Result<Value> {
+pub type PatchHistory = Vec<(PathBuf, Option<Vec<u8>>, Option<Vec<u8>>)>;
+type AppliedChange<'a> = (&'a Path, Option<&'a [u8]>, Option<&'a [u8]>);
+pub fn apply(paths: &Paths, patch: &str, digest: Option<&str>) -> Result<(Value, PatchHistory)> {
     let ops = parse(patch)?;
     let affected: Vec<PathBuf> = ops
         .iter()
@@ -360,50 +363,36 @@ pub fn apply(paths: &Paths, patch: &str, digest: Option<&str>) -> Result<Value> 
         .collect::<Vec<_>>();
     paths.require_context(&references, &affected, digest)?;
     let changes = plan(paths, &ops)?;
-    let mut snapshots: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
     for c in &changes {
-        let current = if c.source.is_file() {
-            Some(read_bounded(&c.source, MAX_TEXT_BYTES)?)
-        } else {
-            None
-        };
-        if current != c.original {
-            bail!(
-                "File changed after patch validation: {}",
-                c.source.display()
-            )
-        }
-        snapshots
-            .entry(c.source.clone())
-            .or_insert(c.original.clone());
+        check_file_state(&c.source, c.original.as_deref())?;
         if let Some(d) = &c.destination {
-            if d.exists() || fs::symlink_metadata(d).is_ok() {
-                bail!(
-                    "Move destination appeared after patch validation: {}",
-                    d.display()
-                )
-            }
-            snapshots.entry(d.clone()).or_insert(None);
+            check_file_state(d, None)?;
         }
     }
-    let mut changed = Vec::new();
+    let mut changed: Vec<AppliedChange<'_>> = Vec::new();
     let result = (|| -> Result<()> {
         for c in &changes {
+            paths.require_write(&c.source)?;
             match c.kind {
                 "delete" => {
-                    fs::remove_file(&c.source)?;
-                    changed.push(c.source.clone());
+                    delete_checked(&c.source, c.original.as_deref().unwrap())?;
+                    changed.push((&c.source, c.original.as_deref(), None));
                 }
                 "move" => {
                     let d = c.destination.as_ref().unwrap();
-                    atomic_write(d, c.payload.as_ref().unwrap())?;
-                    changed.push(d.clone());
-                    fs::remove_file(&c.source)?;
-                    changed.push(c.source.clone());
+                    paths.require_write(d)?;
+                    atomic_write_checked(d, c.payload.as_deref().unwrap(), None)?;
+                    changed.push((d, None, c.payload.as_deref()));
+                    delete_checked(&c.source, c.original.as_deref().unwrap())?;
+                    changed.push((&c.source, c.original.as_deref(), None));
                 }
                 _ => {
-                    atomic_write(&c.source, c.payload.as_ref().unwrap())?;
-                    changed.push(c.source.clone());
+                    atomic_write_checked(
+                        &c.source,
+                        c.payload.as_deref().unwrap(),
+                        c.original.as_deref(),
+                    )?;
+                    changed.push((&c.source, c.original.as_deref(), c.payload.as_deref()));
                 }
             }
         }
@@ -414,18 +403,11 @@ pub fn apply(paths: &Paths, patch: &str, digest: Option<&str>) -> Result<Value> 
             bail!("Patch failed before any files were changed: {error}")
         }
         let mut rollback_errors = Vec::new();
-        for path in changed.into_iter().rev() {
-            let original = snapshots.get(&path).cloned().unwrap_or(None);
-            let restored = match original {
-                Some(data) => atomic_write(&path, &data),
-                None => {
-                    if path.exists() {
-                        fs::remove_file(&path).map_err(Into::into)
-                    } else {
-                        Ok(())
-                    }
-                }
-            };
+        for (path, original, written) in changed.into_iter().rev() {
+            let restored = (|| {
+                paths.require_write(path)?;
+                restore_if_unchanged(path, original, written)
+            })();
             if let Err(e) = restored {
                 rollback_errors.push(format!("{}: {e}", path.display()))
             }
@@ -438,15 +420,57 @@ pub fn apply(paths: &Paths, patch: &str, digest: Option<&str>) -> Result<Value> 
             rollback_errors.join("; ")
         )
     }
+    let history = changed
+        .into_iter()
+        .map(|(path, before, after)| {
+            (
+                path.to_path_buf(),
+                before.map(<[u8]>::to_vec),
+                after.map(<[u8]>::to_vec),
+            )
+        })
+        .collect();
     let files:Vec<Value>=changes.iter().map(|c|json!({"path":c.destination.as_ref().unwrap_or(&c.source).display().to_string(),"previous_path":c.destination.as_ref().map(|_|c.source.display().to_string()),"operation":c.kind,"additions":c.additions,"removals":c.removals})).collect();
-    Ok(
+    Ok((
         json!({"status":"applied","file_count":files.len(),"additions":changes.iter().map(|c|c.additions).sum::<usize>(),"removals":changes.iter().map(|c|c.removals).sum::<usize>(),"files":files}),
-    )
+        history,
+    ))
+}
+
+pub(crate) fn restore_if_unchanged(
+    path: &Path,
+    before: Option<&[u8]>,
+    written: Option<&[u8]>,
+) -> Result<()> {
+    if let Some(before) = before {
+        atomic_write_checked(path, before, written)
+    } else if let Some(written) = written {
+        delete_checked(path, written)
+    } else {
+        check_file_state(path, None)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rollback_preserves_external_changes_and_recreated_paths() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("webjk-patch-drift-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let path = root.join("file");
+        fs::write(&path, b"external")?;
+        assert!(restore_if_unchanged(&path, Some(b"before"), Some(b"our-edit")).is_err());
+        assert!(restore_if_unchanged(&path, Some(b"before"), None).is_err());
+        assert!(restore_if_unchanged(&path, None, Some(b"our-edit")).is_err());
+        assert_eq!(fs::read(&path)?, b"external");
+        fs::write(&path, b"our-edit")?;
+        restore_if_unchanged(&path, Some(b"before"), Some(b"our-edit"))?;
+        assert_eq!(fs::read(&path)?, b"before");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[test]
     fn parses_add() {
         let ops = parse("*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch").unwrap();

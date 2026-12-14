@@ -1,6 +1,6 @@
 [package]
 name = "wejksv"
-version = "0.9.19"
+version = "0.9.20"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -24,7 +24,7 @@ tokio = { version = "1.49", features = ["io-util", "macros", "net", "process", "
 tokio-stream = "0.1"
 url = "2.5"
 uuid = { version = "1.21", features = ["v4"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
 [profile.release]
 codegen-units = 1

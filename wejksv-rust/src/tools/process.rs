@@ -26,7 +26,7 @@ const PROCESS_TAIL_LIMIT: usize = 200_000;
 
 pub fn process_isolation_mode() -> &'static str {
     if cfg!(windows) {
-        "job_object_with_process_tree_fallback"
+        "job_object_before_resume"
     } else {
         "process_tree"
     }
@@ -90,8 +90,7 @@ pub(super) async fn command_limited(
         .kill_on_drop(true)
         .creation_flags_no_window();
     sanitize_env(&mut command);
-    let mut child = command.spawn()?;
-    let job = ProcessJobObject::attach(child.id().unwrap_or(0)).ok();
+    let (mut child, job) = spawn_managed(&mut command)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
     let mut stdout = child
         .stdout
@@ -441,18 +440,15 @@ pub(super) struct ProcessJobObject {
 
 #[cfg(windows)]
 impl ProcessJobObject {
-    pub(super) fn attach(pid: u32) -> Result<Self> {
-        use windows_sys::Win32::System::{
-            JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                SetInformationJobObject,
-            },
-            Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
+    fn attach(child: &Child) -> Result<Self> {
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
         };
-        if pid == 0 {
-            bail!("cannot attach a zero process id to a Job Object")
-        }
+        let process = child
+            .raw_handle()
+            .context("child process handle unavailable")?;
         let raw_job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if raw_job.is_null() {
             return Err(std::io::Error::last_os_error().into());
@@ -471,14 +467,9 @@ impl ProcessJobObject {
         if configured == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        let raw_process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
-        if raw_process.is_null() {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let process = unsafe { OwnedHandle::from_raw_handle(raw_process as _) };
-        let assigned = unsafe {
-            AssignProcessToJobObject(handle.as_raw_handle() as _, process.as_raw_handle() as _)
-        };
+        // The child handle is owned by Tokio, so the PID cannot be substituted.
+        let assigned =
+            unsafe { AssignProcessToJobObject(handle.as_raw_handle() as _, process as _) };
         if assigned == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -496,12 +487,102 @@ pub(super) struct ProcessJobObject;
 
 #[cfg(not(windows))]
 impl ProcessJobObject {
-    pub(super) fn attach(_pid: u32) -> Result<Self> {
-        Ok(Self)
-    }
     fn terminate(&self) -> bool {
         false
     }
+}
+
+// Stable Rust does not expose PROC_THREAD_ATTRIBUTE_JOB_LIST or the primary
+// thread handle. Launch suspended, attach the owned process handle, then
+// resume its single primary thread. No command runs if setup fails.
+pub(super) fn spawn_managed(command: &mut Command) -> Result<(Child, Option<ProcessJobObject>)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        command
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .kill_on_drop(true);
+        let mut child = command.spawn()?;
+        let result = (|| {
+            let job =
+                ProcessJobObject::attach(&child).context("could not isolate suspended child")?;
+            resume_primary_thread(child.id().context("child process id unavailable")?)?;
+            Ok(job)
+        })();
+        match result {
+            Ok(job) => Ok((child, Some(job))),
+            Err(error) => {
+                // kill_on_drop remains enabled even if the immediate kill fails.
+                let _ = child.start_kill();
+                Err(error)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok((command.kill_on_drop(true).spawn()?, None))
+    }
+}
+
+#[cfg(windows)]
+fn resume_primary_thread(pid: u32) -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                Thread32Next,
+            },
+            Threading::{
+                GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
+                THREAD_SUSPEND_RESUME,
+            },
+        },
+    };
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut ok = unsafe { Thread32First(snapshot.as_raw_handle() as _, &mut entry) };
+    let mut thread_id = None;
+    while ok != 0 {
+        if entry.dwSize < std::mem::size_of::<THREADENTRY32>() as u32 {
+            bail!("incomplete thread snapshot");
+        }
+        if entry.th32OwnerProcessID == pid && thread_id.replace(entry.th32ThreadID).is_some() {
+            bail!("suspended child has more than one thread");
+        }
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        ok = unsafe { Thread32Next(snapshot.as_raw_handle() as _, &mut entry) };
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+        return Err(error.into());
+    }
+    let id = thread_id.context("suspended child primary thread missing")?;
+    let raw = unsafe {
+        OpenThread(
+            THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+            0,
+            id,
+        )
+    };
+    if raw.is_null() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let thread = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+    if unsafe { GetProcessIdOfThread(thread.as_raw_handle() as _) } != pid {
+        bail!("suspended child primary thread changed");
+    }
+    if unsafe { ResumeThread(thread.as_raw_handle() as _) } != 1 {
+        bail!("could not resume suspended child exactly once");
+    }
+    Ok(())
 }
 
 struct ProcessJob {
@@ -585,12 +666,9 @@ impl Processes {
         }
         let output_limit = max.clamp(1000, MAX_TOOL_OUTPUT);
         let started = Instant::now();
-        let mut child = powershell(command, cwd)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let pid = child.id().unwrap_or(0);
-        let job_object = ProcessJobObject::attach(pid).ok();
+        let mut cmd = powershell(command, cwd);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (mut child, job_object) = spawn_managed(&mut cmd)?;
         let process_isolation = if job_object.is_some() {
             "job_object"
         } else {
@@ -656,12 +734,10 @@ impl Processes {
             bail!("{} is not a directory", cwd.display())
         }
         self.cleanup_stale();
-        let mut child = powershell(command, cwd)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut cmd = powershell(command, cwd);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (mut child, job_object) = spawn_managed(&mut cmd)?;
         let pid = child.id().unwrap_or(0);
-        let job_object = ProcessJobObject::attach(pid).ok();
         let id = Uuid::new_v4().simple().to_string();
         let output = Arc::new(Mutex::new(
             Capture::new(0, PROCESS_TAIL_LIMIT)
@@ -988,12 +1064,40 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn descendant_is_contained_before_parent_first_instruction() -> Result<()> {
+        let root = env::temp_dir().join(format!("webjk-job-containment-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let target = root.join("unexpected.txt");
+        let processes = Processes::new(root.join("output"));
+        let script = format!(
+            "Start-Sleep -Milliseconds 1200; [IO.File]::WriteAllText('{}','escaped')",
+            target.display().to_string().replace("'", "''")
+        );
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            script
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let command = format!(
+            "Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','{encoded}'; Write-Output parent-done"
+        );
+        let result = processes.run(&command, &root, 8, 2000).await?;
+        assert_eq!(result["return_code"], 0);
+        assert_eq!(result["process_isolation"], "job_object");
+        assert!(result["stdout"].as_str().unwrap().contains("parent-done"));
+        tokio::time::sleep(Duration::from_millis(1700)).await;
+        assert!(!target.exists(), "descendant escaped the Job Object");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn child_wait_deadline_covers_exit_even_after_output_read() -> Result<()> {
-        let mut child = powershell("Start-Sleep -Seconds 5", &env::temp_dir())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let object = ProcessJobObject::attach(child.id().unwrap_or(0)).ok();
+        let mut cmd = powershell("Start-Sleep -Seconds 5", &env::temp_dir());
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let (mut child, object) = spawn_managed(&mut cmd)?;
         let start = Instant::now();
         let mut timed_out = false;
         finish_limited_child(

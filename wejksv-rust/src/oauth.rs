@@ -860,7 +860,10 @@ pub async fn revoke(
             }
             Ok(owner)
         }) {
-            Ok(Some(owner)) => state.mcp_sessions.close_owner(&owner),
+            Ok(Some(owner)) => {
+                state.mcp_sessions.close_owner(&owner);
+                state.replay.remove_owner(&owner);
+            }
             Ok(None) => {}
             Err(error) => {
                 eprintln!("warning: OAuth revocation could not be saved: {error}");

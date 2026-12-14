@@ -3,15 +3,18 @@ use crate::{
     config::PathRule,
     instructions,
     state::now,
-    storage::{atomic_write, read_bounded, read_optional_json, sha256},
+    storage::{
+        atomic_write, atomic_write_checked, check_file_state, file_state, read_bounded,
+        read_optional_json, sha256,
+    },
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use parking_lot::Mutex;
 use path_clean::PathClean;
 use process::{
-    Capture, NoWindow, ProcessJobObject, Utf8StreamDecoder, command_limited, drain_capture,
-    finish_limited_child, git_piece, sanitize_env, spawn_capture,
+    Capture, NoWindow, Utf8StreamDecoder, command_limited, drain_capture, finish_limited_child,
+    git_piece, sanitize_env, spawn_capture, spawn_managed,
 };
 pub use process::{Processes, environment_self_check, process_isolation_mode};
 #[cfg(test)]
@@ -330,6 +333,39 @@ impl Paths {
             return Ok(());
         }
         bail!("path write access is denied: {}", path.display())
+    }
+
+    fn require_subtree(&self, root: &Path, write: bool) -> Result<()> {
+        if write {
+            self.require_write(root)?;
+        } else {
+            self.require_read(root)?;
+        }
+        let canonical = Self::policy_path(root);
+        for rule in self.path_rules.iter() {
+            if if write { rule.write } else { rule.read } {
+                continue;
+            }
+            if path_within(&rule.path, root)
+                || path_within(&Self::policy_path(&rule.path), &canonical)
+            {
+                bail!(
+                    "recursive {} would include a restricted path: {}",
+                    if write { "write" } else { "read" },
+                    rule.path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn require_nonoverlapping_paths(&self, source: &Path, destination: &Path) -> Result<()> {
+        let source = Self::policy_path(source);
+        let destination = Self::policy_path(destination);
+        if path_within(&source, &destination) || path_within(&destination, &source) {
+            bail!("source and destination must not overlap")
+        }
+        Ok(())
     }
 
     pub fn scoped_path(&self, root: &Path, value: &str) -> Result<PathBuf> {
@@ -737,9 +773,14 @@ impl Paths {
         } else if !target.parent().is_some_and(Path::is_dir) {
             bail!("{}", target.parent().unwrap_or(Path::new("")).display())
         }
-        let before = snapshot_before(std::slice::from_ref(&target))?;
-        atomic_write(&target, content.as_bytes())?;
-        let undo_id = self.edits.record(before)?;
+        let before = file_state(&target, MAX_TEXT_BYTES)?;
+        self.require_write(&target)?;
+        atomic_write_checked(&target, content.as_bytes(), before.as_deref())?;
+        let undo_id = self.edits.record(vec![(
+            target.clone(),
+            before,
+            Some(content.as_bytes().to_vec()),
+        )]);
         let undo_available = undo_id.is_some();
         Ok(
             json!({"path":target.display().to_string(),"bytes_written":content.len(),"undo_id":undo_id,"undo_available":undo_available}),
@@ -788,9 +829,13 @@ impl Paths {
                 target.display()
             );
         }
-        let before = vec![(target.clone(), Some(text.into_bytes()))];
-        atomic_write(&target, updated.as_bytes())?;
-        let undo_id = self.edits.record(before)?;
+        self.require_write(&target)?;
+        atomic_write_checked(&target, updated.as_bytes(), Some(text.as_bytes()))?;
+        let undo_id = self.edits.record(vec![(
+            target.clone(),
+            Some(text.into_bytes()),
+            Some(updated.into_bytes()),
+        )]);
         let undo_available = undo_id.is_some();
         Ok(
             json!({"path":target.display().to_string(),"replacements":replacements,"undo_id":undo_id,"undo_available":undo_available}),
@@ -822,8 +867,13 @@ impl Paths {
         if !source.exists() {
             bail!("{}", source.display())
         }
-        if source == destination {
-            bail!("source and destination must be different")
+        self.require_nonoverlapping_paths(&source, &destination)?;
+        if source.is_dir() {
+            self.require_subtree(&source, false)?;
+            self.require_subtree(&destination, true)?;
+        }
+        if destination.is_dir() {
+            self.require_subtree(&destination, true)?;
         }
         if path_lexists(&destination) && !overwrite {
             bail!("{} already exists", destination.display())
@@ -831,17 +881,19 @@ impl Paths {
         if let Some(p) = destination.parent() {
             fs::create_dir_all(p)?
         }
-        let backup = backup_existing(&destination)?;
-        let copied = copy_path_data(&source, &destination);
-        if let Err(error) = copied {
-            let _ = remove_path_if_exists(&destination);
-            restore_backup(&destination, backup.as_deref())?;
-            return Err(error);
+        let stage = CopyStage::new(&source, &destination)?;
+        self.require_write(&destination)?;
+        if destination.is_dir() {
+            self.require_subtree(&destination, true)?;
         }
-        discard_backup(backup.as_deref())?;
-        Ok(
-            json!({"source":source.display().to_string(),"destination":destination.display().to_string(),"copied":true}),
-        )
+        let backup = backup_existing(&destination, overwrite)?;
+        if let Err(error) = publish_new_path(&stage.payload, &destination) {
+            restore_backup(&destination, backup.as_deref())?;
+            return Err(error.into());
+        }
+        let mut result = json!({"source":source.display().to_string(),"destination":destination.display().to_string(),"copied":true});
+        finish_backup(&mut result, backup.as_deref());
+        Ok(result)
     }
     pub fn move_path(
         &self,
@@ -859,8 +911,14 @@ impl Paths {
         if !source.exists() {
             bail!("{}", source.display())
         }
-        if source == destination {
-            bail!("source and destination must be different")
+        self.require_nonoverlapping_paths(&source, &destination)?;
+        if source.is_dir() {
+            self.require_subtree(&source, false)?;
+            self.require_subtree(&source, true)?;
+            self.require_subtree(&destination, true)?;
+        }
+        if destination.is_dir() {
+            self.require_subtree(&destination, true)?;
         }
         if path_lexists(&destination) && !overwrite {
             bail!("{} already exists", destination.display())
@@ -868,16 +926,27 @@ impl Paths {
         if let Some(p) = destination.parent() {
             fs::create_dir_all(p)?
         }
-        let backup = backup_existing(&destination)?;
-        if let Err(error) = move_path_data(&source, &destination) {
-            let _ = remove_path_if_exists(&destination);
-            restore_backup(&destination, backup.as_deref())?;
-            return Err(error);
+        let backup = backup_existing(&destination, overwrite)?;
+        let moved = move_path_data(&source, &destination);
+        let mut result = json!({"source":source.display().to_string(),"destination":destination.display().to_string(),"moved":true});
+        match moved {
+            Ok(None) => finish_backup(&mut result, backup.as_deref()),
+            Ok(Some(warning)) => {
+                // Cross-volume copy succeeded, but source cleanup did not.
+                // Preserve both destination and backup; never erase the last complete copy.
+                result["moved"] = json!(false);
+                result["copied"] = json!(true);
+                result["warning"] = json!(warning);
+                if let Some(backup) = backup {
+                    result["preserved_backup"] = json!(backup);
+                }
+            }
+            Err(error) => {
+                restore_backup(&destination, backup.as_deref())?;
+                return Err(error);
+            }
         }
-        discard_backup(backup.as_deref())?;
-        Ok(
-            json!({"source":source.display().to_string(),"destination":destination.display().to_string(),"moved":true}),
-        )
+        Ok(result)
     }
     pub fn delete(
         &self,
@@ -903,6 +972,9 @@ impl Paths {
         if target.is_dir() && !recursive {
             bail!("recursive=true is required to delete a directory")
         }
+        if target.is_dir() {
+            self.require_subtree(&target, true)?;
+        }
         remove_path(&target)?;
         Ok(json!({"deleted":expected}))
     }
@@ -917,6 +989,9 @@ impl Paths {
     ) -> Result<Value> {
         let target = self.resolve(path);
         self.require_read(&target)?;
+        if target.is_dir() {
+            self.require_subtree(&target, false)?;
+        }
         let (rg_targets, mut skipped_reserved) = ripgrep_targets(&target)?;
         if rg_targets.is_empty() {
             return self.attach_context(
@@ -951,8 +1026,7 @@ impl Paths {
             .kill_on_drop(true)
             .creation_flags_no_window();
         sanitize_env(&mut cmd);
-        let mut child = cmd.spawn()?;
-        let job = ProcessJobObject::attach(child.id().unwrap_or(0)).ok();
+        let (mut child, job) = spawn_managed(&mut cmd)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut stdout = child
             .stdout
@@ -1086,6 +1160,7 @@ impl Paths {
             )
         }
         let repo = root.stdout.trim().to_string();
+        self.require_subtree(Path::new(&repo), false)?;
         let limit = max.clamp(1000, MAX_TOOL_OUTPUT);
         let mut remaining = limit;
         let mut any = false;
@@ -1120,9 +1195,8 @@ impl Paths {
         for path in &affected {
             self.require_write(path)?;
         }
-        let before = snapshot_before(&affected)?;
-        let mut result = crate::patch::apply(self, patch, digest)?;
-        let undo_id = self.edits.record(before)?;
+        let (mut result, history) = crate::patch::apply(self, patch, digest)?;
+        let undo_id = self.edits.record(history);
         let undo_available = undo_id.is_some();
         let object = result.as_object_mut().unwrap();
         object.insert("undo_id".into(), json!(undo_id));
@@ -1166,42 +1240,26 @@ fn file_sha256(path: &Path) -> Result<Option<String>> {
     Ok(Some(sha256(&read_bounded(path, MAX_TEXT_BYTES)?)))
 }
 
-fn snapshot_before(paths: &[PathBuf]) -> Result<Vec<(PathBuf, Option<Vec<u8>>)>> {
-    let mut unique = HashMap::new();
-    for path in paths {
-        let key = path.clean().display().to_string().to_lowercase();
-        if unique.contains_key(&key) {
-            continue;
-        }
-        let content = if path_lexists(path) {
-            if !path.is_file() {
-                bail!("Undo history supports files only: {}", path.display())
-            }
-            Some(read_bounded(path, MAX_TEXT_BYTES)?)
-        } else {
-            None
-        };
-        unique.insert(key, (path.clone(), content));
-    }
-    Ok(unique.into_values().collect())
-}
-
 impl EditHistory {
-    fn record(&self, before: Vec<(PathBuf, Option<Vec<u8>>)>) -> Result<Option<String>> {
+    fn record(&self, history: crate::patch::PatchHistory) -> Option<String> {
+        self.record_inner(history).ok().flatten()
+    }
+    fn record_inner(&self, before: crate::patch::PatchHistory) -> Result<Option<String>> {
         if self.unavailable.load(Ordering::Acquire) {
             return Ok(None);
         }
         let stored_bytes = before
             .iter()
-            .filter_map(|(_, content)| content.as_ref().map(Vec::len))
+            .filter_map(|(_, content, _)| content.as_ref().map(Vec::len))
             .sum::<usize>();
         if stored_bytes > MAX_UNDO_BYTES {
             return Ok(None);
         }
         let mut changes = Vec::with_capacity(before.len());
-        for (path, content) in before {
+        for (path, content, expected) in before {
+            check_file_state(&path, expected.as_deref())?;
             changes.push(UndoChange {
-                after_sha256: file_sha256(&path)?,
+                after_sha256: expected.as_ref().map(|bytes| sha256(bytes)),
                 path,
                 before: content,
             });
@@ -1279,35 +1337,34 @@ impl EditHistory {
                 )
             }
         }
-        let rollback = snapshot_before(&paths)?;
+        let mut restored_changes = Vec::new();
         let restored = (|| -> Result<()> {
             for change in &record.changes {
-                match &change.before {
-                    Some(content) => atomic_write(&change.path, content)?,
-                    None => {
-                        if path_lexists(&change.path) {
-                            fs::remove_file(&change.path)?;
-                        }
-                    }
+                let original = file_state(&change.path, MAX_TEXT_BYTES)?;
+                if original.as_ref().map(|bytes| sha256(bytes)) != change.after_sha256 {
+                    bail!(
+                        "Refusing undo because file changed: {}",
+                        change.path.display()
+                    );
                 }
+                crate::patch::restore_if_unchanged(
+                    &change.path,
+                    change.before.as_deref(),
+                    original.as_deref(),
+                )?;
+                restored_changes.push((change, original));
             }
             Ok(())
         })();
         if let Err(error) = restored {
             let mut failures = Vec::new();
-            for (path, content) in rollback {
-                let result = match content {
-                    Some(content) => atomic_write(&path, &content),
-                    None => {
-                        if path_lexists(&path) {
-                            fs::remove_file(&path).map_err(anyhow::Error::from)
-                        } else {
-                            Ok(())
-                        }
-                    }
-                };
-                if let Err(rollback_error) = result {
-                    failures.push(format!("{}: {rollback_error}", path.display()));
+            for (change, original) in restored_changes.into_iter().rev() {
+                if let Err(rollback_error) = crate::patch::restore_if_unchanged(
+                    &change.path,
+                    original.as_deref(),
+                    change.before.as_deref(),
+                ) {
+                    failures.push(format!("{}: {rollback_error}", change.path.display()));
                 }
             }
             if !failures.is_empty() {
@@ -1325,13 +1382,19 @@ impl EditHistory {
         {
             inner.stored_bytes = inner.stored_bytes.saturating_sub(removed.stored_bytes);
         }
-        let _ = self.persist_locked(&inner);
-        Ok(json!({
+        let persisted = self.persist_locked(&inner).is_ok();
+        let mut result = json!({
             "undone":record.id,
             "created_at":record.created_at,
             "file_count":record.changes.len(),
             "files":record.changes.iter().map(|change|change.path.display().to_string()).collect::<Vec<_>>()
-        }))
+        });
+        if !persisted {
+            result["warning"] = json!(
+                "undo completed, but history update failed; inspect durable state before retrying"
+            );
+        }
+        Ok(result)
     }
 
     fn paths(&self, edit_id: Option<&str>) -> Result<Vec<PathBuf>> {
@@ -1456,8 +1519,11 @@ fn ripgrep_targets(target: &Path) -> Result<(Vec<PathBuf>, bool)> {
             let path = entry.path();
             if windows_reserved(&path) {
                 skipped = true
-            } else if !entry.file_name().to_string_lossy().starts_with('.') {
-                all.push(path)
+            } else if !entry.file_name().to_string_lossy().starts_with('.')
+                && entry.file_type().is_ok_and(|t| !t.is_symlink())
+                && fs::symlink_metadata(&path).is_ok_and(|meta| !is_reparse(&meta))
+            {
+                all.push(path);
             }
         }
         if skipped {
@@ -1541,62 +1607,180 @@ fn remove_path_if_exists(path: &Path) -> Result<()> {
 fn path_lexists(path: &Path) -> bool {
     path.exists() || fs::symlink_metadata(path).is_ok()
 }
-fn backup_existing(path: &Path) -> Result<Option<PathBuf>> {
+// Windows MoveFileEx without REPLACE_EXISTING atomically refuses a newly
+// occupied destination. The non-Windows development fallback is best-effort.
+fn publish_new_path(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        let from: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+        let to: Vec<u16> = destination
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        retry_transient_file_lock(|| {
+            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        if path_lexists(destination) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(source, destination)
+    }
+}
+fn backup_existing(path: &Path, overwrite: bool) -> Result<Option<PathBuf>> {
     if !path_lexists(path) {
         return Ok(None);
+    }
+    if !overwrite {
+        bail!("{} already exists", path.display());
     }
     let name = path
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("path");
     let backup = path.with_file_name(format!(".{name}.webjk-backup-{}", Uuid::new_v4().simple()));
-    retry_transient_file_lock(|| fs::rename(path, &backup))?;
+    publish_new_path(path, &backup)?;
     Ok(Some(backup))
 }
 fn restore_backup(path: &Path, backup: Option<&Path>) -> Result<()> {
     if let Some(backup) = backup {
-        retry_transient_file_lock(|| fs::rename(backup, path))?;
+        publish_new_path(backup, path).with_context(|| {
+            format!(
+                "destination changed; previous data preserved at {}",
+                backup.display()
+            )
+        })?;
     }
     Ok(())
 }
-fn discard_backup(backup: Option<&Path>) -> Result<()> {
-    if let Some(backup) = backup {
-        remove_path_if_exists(backup)?;
+fn finish_backup(result: &mut Value, backup: Option<&Path>) {
+    if let Some(backup) = backup
+        && let Err(error) = remove_path_if_exists(backup)
+    {
+        result["warning"] = json!(format!(
+            "operation completed; backup cleanup failed: {error}"
+        ));
+        result["preserved_backup"] = json!(backup);
     }
-    Ok(())
 }
+
+struct CopyStage {
+    root: PathBuf,
+    payload: PathBuf,
+}
+impl CopyStage {
+    fn new(source: &Path, destination: &Path) -> Result<Self> {
+        validate_copy_tree(source)?;
+        let root = destination.with_file_name(format!(".webjk-copy-{}", Uuid::new_v4().simple()));
+        fs::create_dir(&root)?;
+        let stage = Self {
+            payload: root.join("payload"),
+            root,
+        };
+        copy_path_data(source, &stage.payload)?;
+        Ok(stage)
+    }
+}
+impl Drop for CopyStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 fn copy_path_data(source: &Path, destination: &Path) -> Result<()> {
-    if source.is_dir() {
+    let meta = fs::symlink_metadata(source)?;
+    if is_reparse(&meta) {
+        bail!("copy source is a reparse point: {}", source.display());
+    }
+    if meta.is_dir() {
         copy_dir(source, destination)
-    } else {
+    } else if meta.is_file() {
+        // Staging path is ours, so preserve the native fast copy behavior.
         fs::copy(source, destination)?;
         Ok(())
+    } else {
+        bail!("unsupported copy source: {}", source.display())
     }
 }
-fn move_path_data(source: &Path, destination: &Path) -> Result<()> {
-    match retry_transient_file_lock(|| fs::rename(source, destination)) {
-        Ok(()) => Ok(()),
+fn move_path_data(source: &Path, destination: &Path) -> Result<Option<String>> {
+    match publish_new_path(source, destination) {
+        Ok(()) => Ok(None),
         #[cfg(windows)]
         Err(error) if error.raw_os_error() == Some(17) => {
-            copy_path_data(source, destination)?;
-            if let Err(remove_error) = remove_path(source) {
-                let _ = remove_path_if_exists(destination);
-                return Err(remove_error);
+            let stage = CopyStage::new(source, destination)?;
+            publish_new_path(&stage.payload, destination)?;
+            if let Err(error) = remove_path(source) {
+                return Ok(Some(format!(
+                    "copy completed; source cleanup failed: {error}; destination kept"
+                )));
             }
-            Ok(())
+            Ok(None)
         }
         Err(error) => Err(error.into()),
     }
 }
+fn is_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn validate_copy_tree(source: &Path) -> Result<()> {
+    let mut pending = vec![source.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path)?;
+        if is_reparse(&meta) {
+            bail!(
+                "recursive copy does not follow reparse points: {}",
+                path.display()
+            );
+        }
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        } else if !meta.is_file() {
+            bail!("unsupported copy source: {}", path.display());
+        }
+    }
+    Ok(())
+}
+
 fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for item in fs::read_dir(src)? {
-        let item = item?;
-        let to = dst.join(item.file_name());
-        if item.path().is_dir() {
-            copy_dir(&item.path(), &to)?
+    let mut pending = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((source, destination)) = pending.pop() {
+        let meta = fs::symlink_metadata(&source)?;
+        if is_reparse(&meta) {
+            bail!(
+                "recursive copy does not follow reparse points: {}",
+                source.display()
+            );
+        }
+        if meta.is_dir() {
+            fs::create_dir(&destination)?;
+            for item in fs::read_dir(&source)? {
+                let item = item?;
+                pending.push((item.path(), destination.join(item.file_name())));
+            }
+        } else if meta.is_file() {
+            fs::copy(&source, &destination)?;
         } else {
-            fs::copy(item.path(), to)?;
+            bail!("unsupported copy source: {}", source.display());
         }
     }
     Ok(())
@@ -1894,6 +2078,84 @@ mod tests {
         let artifact = PathBuf::from(result["stdout_artifact_path"].as_str().unwrap());
         assert!(artifact.is_file());
         assert_eq!(fs::read_to_string(&artifact)?.chars().count(), 1500);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn staged_copy_and_backup_preserve_concurrent_destination() -> Result<()> {
+        let root = env::temp_dir().join(format!("webjk-copy-conflict-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, b"source")?;
+        fs::write(&destination, b"original")?;
+        let stage = CopyStage::new(&source, &destination)?;
+        let backup = backup_existing(&destination, true)?.unwrap();
+        fs::write(&destination, b"external")?;
+        assert!(publish_new_path(&stage.payload, &destination).is_err());
+        assert!(restore_backup(&destination, Some(&backup)).is_err());
+        assert_eq!(fs::read(&destination)?, b"external");
+        assert_eq!(fs::read(&backup)?, b"original");
+        drop(stage);
+        assert_eq!(fs::read(&source)?, b"source");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_operations_cannot_bypass_nested_rules_or_overlap() -> Result<()> {
+        let root = env::temp_dir().join(format!("webjk-recursive-policy-{}", Uuid::new_v4()));
+        let source = root.join("source");
+        let private = source.join("private");
+        let dest = root.join("destination");
+        fs::create_dir_all(&private)?;
+        fs::write(private.join("secret.txt"), "keep")?;
+        let paths = Paths::new_with_rules(
+            root.clone(),
+            &root,
+            root.join("state"),
+            vec![PathRule {
+                path: private.clone(),
+                read: false,
+                write: false,
+            }],
+        );
+        let src = source.to_str().unwrap();
+        let dst = dest.to_str().unwrap();
+        assert!(paths.copy(src, dst, false, None).is_err());
+        assert!(paths.move_path(src, dst, false, None).is_err());
+        assert!(paths.delete(src, true, src, None).is_err());
+        assert!(!dest.exists());
+        assert_eq!(fs::read_to_string(private.join("secret.txt"))?, "keep");
+        let unrestricted = Paths::new(root.clone(), &root, root.join("state2"));
+        let child = source.join("nested");
+        assert!(
+            unrestricted
+                .copy(src, child.to_str().unwrap(), false, None)
+                .is_err()
+        );
+        assert!(
+            unrestricted
+                .move_path(src, child.to_str().unwrap(), false, None)
+                .is_err()
+        );
+        assert!(!child.exists());
+        let projected = Paths::new_with_rules(
+            root.clone(),
+            &root,
+            root.join("state3"),
+            vec![PathRule {
+                path: dest.join("private"),
+                read: true,
+                write: false,
+            }],
+        );
+        assert!(projected.copy(src, dst, false, None).is_err());
+        assert!(projected.move_path(src, dst, false, None).is_err());
+        assert!(!dest.exists());
+        unrestricted.copy(src, dst, false, None)?;
+        assert_eq!(fs::read_to_string(dest.join("private/secret.txt"))?, "keep");
         fs::remove_dir_all(root)?;
         Ok(())
     }

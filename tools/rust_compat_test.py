@@ -1072,6 +1072,58 @@ async def exercise_cancel_and_idle_shutdown(server: Server) -> None:
         print("Lifecycle PASS: typed IDs, duplicate rejection, cancel, retained active call, idle gate, diagnostic revision")
 
 
+async def exercise_sse_resume(server: Server) -> None:
+    async with httpx2.AsyncClient(timeout=12) as client:
+        url = f"{server.base}/wjk"
+        headers = {"Accept": "application/json, text/event-stream"}
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                           "clientInfo": {"name": "resume-test", "version": "1"}}}
+        initialized = await client.post(url, headers=headers, json=init)
+        assert initialized.status_code == 200
+        session = initialized.headers["mcp-session-id"]
+        headers.update({"Mcp-Session-Id": session, "Mcp-Protocol-Version": "2025-11-25"})
+        marker = server.root / "resume-marker.txt"
+        command = ("Start-Sleep -Milliseconds 1600; "
+                   f"[IO.File]::AppendAllText('{marker}', 'once'); Write-Output resumed")
+        call = {"jsonrpc": "2.0", "id": "resume-request", "method": "tools/call",
+                "params": {"name": "exec_command", "arguments": {
+                    "cwd": str(server.root), "command": command, "timeout_seconds": 8}}}
+        cursor = None
+        async with client.stream("POST", url, headers=headers, json=call) as stream:
+            assert stream.status_code == 200
+            async for line in stream.aiter_lines():
+                if line.startswith("id: "):
+                    cursor = line[4:]
+                    break
+        assert cursor and cursor.endswith(":0")
+        other = await client.post(url, headers={"Accept": headers["Accept"]}, json=init)
+        other_headers = {**headers, "Mcp-Session-Id": other.headers["mcp-session-id"],
+                         "Last-Event-ID": cursor}
+        assert (await client.get(url, headers=other_headers)).status_code == 404
+        resume_headers = {**headers, "Last-Event-ID": cursor}
+        # A transport may take a moment to observe the disconnected POST.
+        with anyio.fail_after(6):
+            while True:
+                response = await client.get(url, headers=resume_headers)
+                if response.status_code != 409:
+                    break
+                await anyio.sleep(.05)
+        assert response.status_code == 200, response.text
+        result = parse_sse_json(response)
+        assert result["id"] == "resume-request"
+        assert "resumed" in result["result"]["structuredContent"]["stdout"]
+        assert marker.read_text(encoding="utf-8") == "once"
+        replayed = await client.get(url, headers=resume_headers)
+        assert replayed.status_code == 200 and replayed.content == response.content
+        assert marker.read_text(encoding="utf-8") == "once"
+        terminal = await client.get(url, headers={**headers, "Last-Event-ID": cursor[:-1]+"1"})
+        assert terminal.status_code == 200 and not terminal.content
+        assert (await client.delete(url, headers=headers)).status_code == 200
+        assert (await client.get(url, headers=resume_headers)).status_code == 404
+        print("SSE resume PASS: disconnected POST, pending/terminal redelivery, cross-session rejection, exactly one effect")
+
+
 async def exercise_graceful_shutdown(server: Server) -> None:
     assert server.process is not None
     async with httpx2.AsyncClient(timeout=5) as client:
@@ -1094,6 +1146,7 @@ async def run(executable: Path, expected_version: str) -> None:
         with Server(executable, base / "oauth", oauth=True) as server:
             await exercise_oauth(server)
         with Server(executable, base / "shutdown") as server:
+            await exercise_sse_resume(server)
             await exercise_cancel_and_idle_shutdown(server)
             await exercise_graceful_shutdown(server)
 

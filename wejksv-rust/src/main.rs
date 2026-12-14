@@ -4,6 +4,7 @@ mod mcp;
 mod oauth;
 mod patch;
 mod receipts;
+mod replay;
 mod state;
 mod storage;
 mod tool_error;
@@ -47,6 +48,7 @@ pub(crate) struct AppState {
     pub diagnostics: state::Diagnostics,
     pub connections: state::Connections,
     pub mcp_sessions: state::McpSessions,
+    pub replay: replay::ReplayStore,
     pub chats: state::ChatSessions,
     pub browser: state::BrowserClients,
     pub paths: tools::Paths,
@@ -115,6 +117,7 @@ async fn run(args: Args) -> Result<()> {
         diagnostics: state::Diagnostics::load(data_dir.join("state").join("diagnostics.json")),
         connections: Default::default(),
         mcp_sessions: Default::default(),
+        replay: Default::default(),
         chats: Default::default(),
         browser: Default::default(),
         paths,
@@ -128,6 +131,16 @@ async fn run(args: Args) -> Result<()> {
         tool_catalog,
         oauth,
         shutdown: tokio::sync::Notify::new(),
+    });
+    let weak_state = Arc::downgrade(&app_state);
+    let replay_cleanup = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            let Some(state) = weak_state.upgrade() else {
+                break;
+            };
+            state.replay.prune();
+        }
     });
     let app = Router::new()
         .route("/healthz", get(health))
@@ -173,6 +186,7 @@ async fn run(args: Args) -> Result<()> {
         .with_graceful_shutdown(shutdown(app_state.clone()))
         .await;
     app_state.mcp_sessions.wait_idle().await;
+    replay_cleanup.abort();
     app_state.processes.shutdown().await;
     let _ = fs::remove_file(data_dir.join("wejksv.pid"));
     result?;

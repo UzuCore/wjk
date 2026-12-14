@@ -55,7 +55,54 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Snapshot only an ordinary file. A dangling link is not a missing file.
+pub fn file_state(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = meta.file_type().is_symlink();
+    if reparse || !meta.is_file() {
+        bail!("expected an ordinary file: {}", path.display());
+    }
+    Ok(Some(read_bounded(path, limit)?))
+}
+
+pub fn check_file_state(path: &Path, expected: Option<&[u8]>) -> Result<()> {
+    let limit = expected.map_or(0, <[u8]>::len);
+    if file_state(path, limit)
+        .ok()
+        .as_ref()
+        .map(|state| state.as_deref())
+        != Some(expected)
+    {
+        bail!("File changed after validation: {}", path.display());
+    }
+    Ok(())
+}
+
+pub fn delete_checked(path: &Path, expected: &[u8]) -> Result<()> {
+    check_file_state(path, Some(expected))?;
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+pub fn atomic_write_checked(path: &Path, payload: &[u8], expected: Option<&[u8]>) -> Result<()> {
+    atomic_write_impl(path, payload, Some(expected))
+}
+
 pub fn atomic_write(path: &Path, payload: &[u8]) -> Result<()> {
+    atomic_write_impl(path, payload, None)
+}
+
+fn atomic_write_impl(path: &Path, payload: &[u8], expected: Option<Option<&[u8]>>) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -70,6 +117,9 @@ pub fn atomic_write(path: &Path, payload: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut owns_temp = false;
     let result = (|| -> Result<()> {
+        if let Some(expected) = expected {
+            check_file_state(path, expected)?;
+        }
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -88,11 +138,19 @@ pub fn atomic_write(path: &Path, payload: &[u8]) -> Result<()> {
             let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             let mut moved = false;
             for attempt in 0..20 {
+                if let Some(expected) = expected {
+                    check_file_state(path, expected)?;
+                }
                 let ok = unsafe {
                     MoveFileExW(
                         from.as_ptr(),
                         to.as_ptr(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                        MOVEFILE_WRITE_THROUGH
+                            | if expected == Some(None) {
+                                0
+                            } else {
+                                MOVEFILE_REPLACE_EXISTING
+                            },
                     )
                 };
                 if ok != 0 {
@@ -110,7 +168,17 @@ pub fn atomic_write(path: &Path, payload: &[u8]) -> Result<()> {
             }
         }
         #[cfg(not(windows))]
-        fs::rename(&temp, path)?;
+        {
+            if let Some(expected) = expected {
+                check_file_state(path, expected)?;
+            }
+            if expected == Some(None) {
+                fs::hard_link(&temp, path)?;
+                fs::remove_file(&temp)?;
+            } else {
+                fs::rename(&temp, path)?;
+            }
+        }
         Ok(())
     })();
     if result.is_err() && owns_temp {
@@ -122,6 +190,24 @@ pub fn atomic_write(path: &Path, payload: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_write_rejects_changed_or_new_destination() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("webjk-checked-write-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let path = root.join("file");
+        atomic_write_checked(&path, b"first", None)?;
+        assert!(atomic_write_checked(&path, b"clobber", None).is_err());
+        assert!(atomic_write_checked(&path, b"clobber", Some(b"stale")).is_err());
+        assert!(delete_checked(&path, b"stale").is_err());
+        assert_eq!(fs::read(&path)?, b"first");
+        atomic_write_checked(&path, b"second", Some(b"first"))?;
+        delete_checked(&path, b"second")?;
+        assert!(!path.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn bounded_read_and_optional_json_preserve_invalid_data() {
