@@ -135,10 +135,15 @@ pub fn sha256(payload: &[u8]) -> String {
 }
 
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    sha256_file_checked(path, || Ok(())).map_err(std::io::Error::other)
+}
+
+pub fn sha256_file_checked(path: &Path, mut check: impl FnMut() -> Result<()>) -> Result<String> {
     let mut reader = BufReader::new(fs::File::open(path)?);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024].into_boxed_slice();
     loop {
+        check()?;
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -257,13 +262,20 @@ pub fn atomic_write_checked(path: &Path, payload: &[u8], expected: Option<&[u8]>
         path,
         || check_file_state(path, expected),
         expected.is_none(),
+        expected.is_some(),
         |file| Ok(file.write_all(payload)?),
     )
 }
 
 pub fn atomic_write(path: &Path, payload: &[u8]) -> Result<()> {
     use std::io::Write;
-    atomic_write_impl(path, || Ok(()), false, |file| Ok(file.write_all(payload)?))
+    atomic_write_impl(
+        path,
+        || Ok(()),
+        false,
+        false,
+        |file| Ok(file.write_all(payload)?),
+    )
 }
 
 /// Publish a new, durably flushed file with no replace-existing semantics.
@@ -272,13 +284,14 @@ pub fn atomic_write_new_with(
     path: &Path,
     writer: impl FnOnce(&mut fs::File) -> Result<()>,
 ) -> Result<()> {
-    atomic_write_impl(path, || check_file_state(path, None), true, writer)
+    atomic_write_impl(path, || check_file_state(path, None), true, false, writer)
 }
 
 fn atomic_write_impl(
     path: &Path,
     validate: impl Fn() -> Result<()>,
     no_replace: bool,
+    preserve_metadata: bool,
     writer: impl FnOnce(&mut fs::File) -> Result<()>,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -300,6 +313,16 @@ fn atomic_write_impl(
             .create_new(true)
             .open(&temp)?;
         owns_temp = true;
+        #[cfg(windows)]
+        if preserve_metadata {
+            // Restrict the staged payload before writing it. Do not silently
+            // fall back to a file with the parent directory's permissions.
+            copy_dacl(path, &temp)?;
+        }
+        #[cfg(not(windows))]
+        if preserve_metadata {
+            file.set_permissions(fs::metadata(path)?.permissions())?;
+        }
         writer(&mut file)?;
         file.sync_all()?;
         drop(file);
@@ -311,6 +334,10 @@ fn atomic_write_impl(
             };
             let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
             let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            if preserve_metadata {
+                validate()?;
+                return replace_preserving(path, &temp, &to, &from);
+            }
             let mut moved = false;
             for attempt in 0..20 {
                 validate()?;
@@ -448,6 +475,7 @@ impl JsonStore {
                 Ok(())
             },
             expected.is_none(),
+            false,
             |file| {
                 let mut output = Output {
                     file,
@@ -471,6 +499,150 @@ impl JsonStore {
         }
         result
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn copy_dacl(source: &Path, destination: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetFileSecurityW, GetSecurityDescriptorControl,
+        PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, SetFileSecurityW,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut required = 0u32;
+    unsafe {
+        GetFileSecurityW(
+            source.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut required,
+        );
+    }
+    if required == 0 || required > 1024 * 1024 {
+        bail!("could not read bounded source DACL");
+    }
+    // SECURITY_DESCRIPTOR requires native alignment.
+    let mut descriptor = vec![0usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
+    let ptr = descriptor.as_mut_ptr().cast();
+    if unsafe {
+        GetFileSecurityW(
+            source.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            ptr,
+            required,
+            &mut required,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(ptr, &mut control, &mut revision) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let flags = DACL_SECURITY_INFORMATION
+        | if control & SE_DACL_PROTECTED != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+    if unsafe { SetFileSecurityW(destination.as_ptr(), flags, ptr) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_preserving(
+    path: &Path,
+    temp: &Path,
+    target_wide: &[u16],
+    temp_wide: &[u16],
+) -> Result<()> {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+        MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW, SetFileAttributesW,
+    };
+    let attrs = fs::metadata(path)?.file_attributes();
+    if attrs & FILE_ATTRIBUTE_READONLY != 0 {
+        bail!("refusing to replace a read-only file: {}", path.display());
+    }
+    let basic = attrs
+        & (FILE_ATTRIBUTE_HIDDEN
+            | FILE_ATTRIBUTE_SYSTEM
+            | FILE_ATTRIBUTE_ARCHIVE
+            | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
+    if unsafe {
+        SetFileAttributesW(
+            temp_wide.as_ptr(),
+            if basic == 0 {
+                FILE_ATTRIBUTE_NORMAL
+            } else {
+                basic
+            },
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let backup = path.with_file_name(format!(
+        ".webjk-replace-{}.bak",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let backup_wide: Vec<u16> = backup.as_os_str().encode_wide().chain(Some(0)).collect();
+    // ReplaceFile merges creation time, DACLs, compression/encryption and named
+    // streams. Never ignore ACL/merge errors. A backup protects the original
+    // against the API's documented partial-rename failure modes.
+    if unsafe {
+        ReplaceFileW(
+            target_wide.as_ptr(),
+            temp_wide.as_ptr(),
+            backup_wide.as_ptr(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } == 0
+    {
+        let error = std::io::Error::last_os_error();
+        if fs::symlink_metadata(&backup).is_ok() {
+            // No replace-existing flag: a newly created target is never clobbered.
+            if unsafe {
+                MoveFileExW(
+                    backup_wide.as_ptr(),
+                    target_wide.as_ptr(),
+                    MOVEFILE_WRITE_THROUGH,
+                )
+            } == 0
+            {
+                bail!(
+                    "file replacement failed: {error}; original preserved at {}",
+                    backup.display()
+                );
+            }
+        }
+        return Err(error.into());
+    }
+    if let Err(error) = fs::remove_file(&backup) {
+        // The new file is already published. Do not report a failed mutation
+        // and cause a retry; retain the complete old file for manual cleanup.
+        eprintln!(
+            "warning: replaced file backup retained at {}: {error}",
+            backup.display()
+        );
+    }
+    debug_assert!(!temp.exists());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -613,6 +785,97 @@ mod tests {
         atomic_write_checked(&path, b"second", Some(b"first"))?;
         delete_checked(&path, b"second")?;
         assert!(!path.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_replace_preserves_ntfs_streams_creation_and_protected_dacl() -> Result<()> {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, GetFileSecurityW, GetSecurityDescriptorControl,
+            SE_DACL_PROTECTED,
+        };
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        fn descriptor(path: &Path) -> Result<(Vec<u8>, u16)> {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut size = 0;
+            unsafe {
+                GetFileSecurityW(
+                    wide.as_ptr(),
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut size,
+                );
+            }
+            let mut data = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+            let ptr = data.as_mut_ptr().cast();
+            if unsafe {
+                GetFileSecurityW(
+                    wide.as_ptr(),
+                    DACL_SECURITY_INFORMATION,
+                    ptr,
+                    size,
+                    &mut size,
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let mut control = 0;
+            let mut revision = 0;
+            assert_ne!(
+                unsafe { GetSecurityDescriptorControl(ptr, &mut control, &mut revision) },
+                0
+            );
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), size as usize) };
+            Ok((bytes.to_vec(), control))
+        }
+        let root = std::env::temp_dir().join(format!("webjk-metadata-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let path = root.join("file.txt");
+        let stream = root.join("file.txt:fixture");
+        fs::write(&path, b"old")?;
+        fs::write(&stream, b"named stream")?;
+        let output = std::process::Command::new("icacls.exe")
+            .arg(&path)
+            .arg("/inheritance:d")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let before = descriptor(&path)?;
+        assert_ne!(before.1 & SE_DACL_PROTECTED, 0);
+        let created = fs::metadata(&path)?.creation_time();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        assert_ne!(
+            unsafe {
+                windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+                    wide.as_ptr(),
+                    FILE_ATTRIBUTE_HIDDEN,
+                )
+            },
+            0
+        );
+        atomic_write_checked(&path, b"updated", Some(b"old"))?;
+        assert_eq!(fs::read(&path)?, b"updated");
+        assert_eq!(fs::read(&stream)?, b"named stream");
+        assert_eq!(fs::metadata(&path)?.creation_time(), created);
+        assert_ne!(
+            fs::metadata(&path)?.file_attributes() & FILE_ATTRIBUTE_HIDDEN,
+            0
+        );
+        assert_eq!(descriptor(&path)?, before);
+        let mut permissions = fs::metadata(&path)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions.clone())?;
+        assert!(atomic_write_checked(&path, b"denied", Some(b"updated")).is_err());
+        assert_eq!(fs::read(&path)?, b"updated");
+        assert!(fs::metadata(&path)?.permissions().readonly());
+        permissions.set_readonly(false);
+        fs::set_permissions(&path, permissions)?;
+        assert_eq!(fs::read_dir(&root)?.count(), 1);
         fs::remove_dir_all(root)?;
         Ok(())
     }

@@ -8,6 +8,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -1086,6 +1087,7 @@ async def exercise_compact(server: Server, expected_version: str) -> None:
                     assert anyio.current_time() < deadline
                     await anyio.sleep(0.1)
                 print("Managed stdin and batch process status PASS", flush=True)
+                await exercise_transfer_and_argv(session, project, "compact", digest)
 
                 non_git = server.root / "not-a-git-repository"
                 non_git.mkdir()
@@ -1117,6 +1119,111 @@ async def exercise_compact(server: Server, expected_version: str) -> None:
     assert report["ok"], report
 
 
+async def exercise_transfer_and_argv(session: ClientSession, root: Path, mode: str, digest: str | None = None) -> None:
+    fixture = root / "phase04-transfer"
+    fixture.mkdir()
+    source = fixture / "source"
+    source.mkdir()
+    payload = source / "large.bin"
+    with payload.open("wb") as stream:
+        for _ in range(128):
+            stream.write(b"phase04!" * 131072)
+    ads = Path(str(payload) + ":webjk-fixture")
+    ads.write_bytes(b"alternate stream")
+    stamp = 1577836800
+    os.utime(source, (stamp, stamp))
+    destination = fixture / "destination"
+    transfer_tool = "path_operation" if mode == "compact" else "copy_path"
+    args = {"transfer_action": "start", "destination": str(destination),
+            "request_id": "phase04-copy-test", "overwrite": False}
+    args.update({"operation": "copy", "path": str(source)} if mode == "compact" else {"source": str(source)})
+    if digest:
+        args["instructions_digest"] = digest
+    started = await session.call_tool(transfer_tool, args)
+    assert not started.is_error, started
+    row = started.structured_content
+    transfer_id = row["transfer_id"]
+    deadline = anyio.current_time() + 40
+    previous = 0
+    while not row["finished"]:
+        assert anyio.current_time() < deadline, row
+        assert row["copied_bytes"] >= previous, row
+        previous = row["copied_bytes"]
+        await anyio.sleep(0.025)
+        status = await session.call_tool(transfer_tool, {"transfer_action": "status", "transfer_id": transfer_id})
+        assert not status.is_error, status
+        row = status.structured_content
+    assert row["status"] == "completed" and row["result"]["copied"] is True, row
+    assert row["total_files"] == row["copied_files"] == 1, row
+    assert row["total_bytes"] == row["copied_bytes"] == payload.stat().st_size, row
+    copied = destination / "large.bin"
+    with payload.open("rb") as stream:
+        before = hashlib.file_digest(stream, "sha256").hexdigest()
+    with copied.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == before
+    assert Path(str(copied) + ":webjk-fixture").read_bytes() == b"alternate stream"
+    assert abs(destination.stat().st_mtime - stamp) < 2, destination.stat()
+    replay = await session.call_tool(transfer_tool, args)
+    assert not replay.is_error and replay.structured_content["transfer_id"] == transfer_id, replay
+    if mode == "compact":
+        cancel_source = fixture / "cancel-source"
+        cancel_source.mkdir()
+        for index in range(1600):
+            (cancel_source / f"{index:04}.bin").write_bytes(b"x" * 32768)
+        cancel_destination = fixture / "cancel-destination"
+        cancel_destination.write_bytes(b"previous destination")
+        cancel_args = {"operation":"copy", "path":str(cancel_source), "destination":str(cancel_destination),
+                       "overwrite":True, "transfer_action":"start", "request_id":"phase04-cancel-test"}
+        if digest:
+            cancel_args["instructions_digest"] = digest
+        queued = await session.call_tool(transfer_tool, cancel_args)
+        assert not queued.is_error, queued
+        cancel_id = queued.structured_content["transfer_id"]
+        cancel = await session.call_tool(transfer_tool, {"transfer_action":"cancel","transfer_id":cancel_id})
+        assert not cancel.is_error and cancel.structured_content["cancel_accepted"], cancel
+        deadline = anyio.current_time() + 20
+        row = cancel.structured_content
+        while not row["finished"]:
+            assert anyio.current_time() < deadline, row
+            await anyio.sleep(0.025)
+            status = await session.call_tool(transfer_tool, {"transfer_action":"status","transfer_id":cancel_id})
+            assert not status.is_error, status
+            row = status.structured_content
+        assert row["status"] == "cancelled" and row["result"]["published"] is False, row
+        assert cancel_destination.read_bytes() == b"previous destination"
+        assert len(list(cancel_source.iterdir())) == 1600
+        assert not list(fixture.glob(".webjk-copy-*")), list(fixture.iterdir())
+    command_tool = "exec_command" if mode == "compact" else "run_command"
+    values = ["", "a b", 'quoted "value"', "한글🙂", "C:\\path with space\\", "& | > $HOME %PATH%"]
+    launch = {"program":sys.executable, "arguments":["-c","import json,sys; print(json.dumps(sys.argv[1:]))",*values], "cwd":str(root)}
+    if digest:
+        launch["instructions_digest"] = digest
+    direct = await session.call_tool(command_tool, launch)
+    assert not direct.is_error, direct
+    result = direct.structured_content
+    assert result["execution_mode"] == "direct" and result["return_code"] == 0, result
+    assert json.loads(result["stdout"].strip()) == values, result
+    timeout_args = {"program":sys.executable,"arguments":["-c","import time; time.sleep(30)"],
+                    "cwd":str(root),"max_runtime_seconds":1}
+    if digest:
+        timeout_args["instructions_digest"] = digest
+    if mode == "compact":
+        timeout_args["background"] = True
+    timeout = await session.call_tool("exec_command" if mode == "compact" else "start_process", timeout_args)
+    assert not timeout.is_error, timeout
+    job = timeout.structured_content
+    deadline = anyio.current_time() + 10
+    while job["status"] == "running":
+        assert anyio.current_time() < deadline, job
+        await anyio.sleep(0.15)
+        status = await session.call_tool("process_control" if mode == "compact" else "process_status",
+                                         {"action":"status","process_id":job["process_id"]})
+        assert not status.is_error, status
+        job = status.structured_content
+    assert job["status"] == "timed_out" and job["timed_out"] is True, job
+    print(f"Phase04 {mode}: 128MiB transfer, SHA256/ADS/directory time, replay, direct argv, runtime deadline PASS", flush=True)
+
+
 async def exercise_full(server: Server) -> None:
     async with streamable_http_client(f"{server.base}/wjk") as (read, write):
         async with ClientSession(read, write) as session:
@@ -1132,6 +1239,7 @@ async def exercise_full(server: Server) -> None:
             assert "write_text_file" in names
             assert "run_command" in names
             assert "exec_command" not in names
+            await exercise_transfer_and_argv(session, server.root, "full")
             promoted = await session.call_tool("run_command",{
                 "command":"Start-Sleep -Seconds 2; Write-Output full-finish",
                 "cwd":str(server.root),"background_after_seconds":1,

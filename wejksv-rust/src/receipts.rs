@@ -148,7 +148,7 @@ impl MutationReceipts {
         }
     }
 
-    fn validate_id(request_id: &str) -> Result<()> {
+    pub(crate) fn validate_id(request_id: &str) -> Result<()> {
         if !(8..=80).contains(&request_id.len())
             || !request_id
                 .bytes()

@@ -667,6 +667,26 @@ fn output_obj(properties: Value, required: &[&str]) -> Value {
     })
 }
 
+fn transfer_output() -> Value {
+    let row = output_obj(
+        json!({
+            "transfer_id":{"type":"string"}, "request_id":{"type":"string"},
+            "status":{"type":"string"}, "finished":{"type":"boolean"},
+            "cancel_requested":{"type":"boolean"}, "cancellable":{"type":"boolean"},
+            "total_bytes":{"type":"integer"}, "copied_bytes":{"type":"integer"},
+            "total_files":{"type":"integer"}, "copied_files":{"type":"integer"}
+        }),
+        &[
+            "transfer_id",
+            "status",
+            "finished",
+            "total_bytes",
+            "copied_bytes",
+        ],
+    );
+    json!({"type":"object","anyOf":[row.clone(),output_obj(json!({"transfers":{"type":"array","items":row}}),&["transfers"])]})
+}
+
 fn output_nullable(ty: &str) -> Value {
     json!({"anyOf":[{"type":ty},{"type":"null"}]})
 }
@@ -677,7 +697,7 @@ fn process_output(include_output: bool) -> Value {
         "command":{"type":"string"},
         "cwd":{"type":"string"},
         "pid":{"type":"integer"},
-        "status":{"type":"string","enum":["running","completed","failed","stopped"]},
+        "status":{"type":"string","enum":["running","completed","failed","stopped","timed_out"]},
         "return_code":output_nullable("integer"),
         "started_at":{"type":"integer"},
         "ended_at":output_nullable("integer"),
@@ -1121,22 +1141,23 @@ fn tool_output_schema(name: &str) -> Value {
             json!({"path":{"type":"string"},"created":{"type":"boolean"}}),
             &["path", "created"],
         ),
-        "copy_path" => output_obj(
+        "copy_path" => json!({"type":"object","anyOf":[output_obj(
             json!({"source":{"type":"string"},"destination":{"type":"string"},"copied":{"type":"boolean"}}),
             &["source", "destination", "copied"],
-        ),
-        "move_path" => output_obj(
+        ),transfer_output()]}),
+        "move_path" => json!({"type":"object","anyOf":[output_obj(
             json!({"source":{"type":"string"},"destination":{"type":"string"},"moved":{"type":"boolean"}}),
             &["source", "destination", "moved"],
-        ),
+        ),transfer_output()]}),
         "delete_path" => output_obj(json!({"deleted":{"type":"string"}}), &["deleted"]),
         "path_operation" => json!({
             "type":"object",
-            "oneOf":[
+            "anyOf":[
                 output_obj(json!({"path":{"type":"string"},"created":{"type":"boolean"}}), &["path","created"]),
                 output_obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"copied":{"type":"boolean"}}), &["source","destination","copied"]),
                 output_obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"moved":{"type":"boolean"}}), &["source","destination","moved"]),
-                output_obj(json!({"deleted":{"type":"string"}}), &["deleted"])
+                output_obj(json!({"deleted":{"type":"string"}}), &["deleted"]),
+                transfer_output()
             ]
         }),
         "run_command" | "exec_command" => {
@@ -1329,8 +1350,8 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
         write.clone(),
     ));
     if !full {
-        all.push(descriptor("path_operation","Create a directory, copy, move, or delete a local path.",obj(json!({"operation":{"type":"string","enum":["mkdir","copy","move","delete"]},"path":{"type":"string"},"destination":nullable("string",Value::Null),"overwrite":{"type":"boolean","default":false},"recursive":{"type":"boolean","default":false},"parents":{"type":"boolean","default":true},"confirm_path":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["operation","path"]),destructive));
-        all.push(descriptor("exec_command","Run PowerShell. For long work use background=true or background_after_seconds (1-20). For a managed background process, enable_stdin=true opens a UTF-8 input pipe; not a terminal or interactive GUI.",obj(json!({"background_after_seconds":nullable("integer",Value::Null),"command":{"type":"string"},"cwd":nullable("string",Value::Null),"background":{"type":"boolean","default":false},"enable_stdin":{"type":"boolean","default":false},"timeout_seconds":{"type":"integer","default":120},"max_output_chars":{"type":"integer","default":100000},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute));
+        all.push(descriptor("path_operation","Create, copy, move or delete a path. For copy/move, transfer_action=start requires request_id and returns a transfer_id; status/cancel/list inspect managed transfers.",obj(json!({"operation":{"type":"string","enum":["mkdir","copy","move","delete"]},"path":{"type":"string"},"destination":nullable("string",Value::Null),"overwrite":{"type":"boolean","default":false},"recursive":{"type":"boolean","default":false},"parents":{"type":"boolean","default":true},"confirm_path":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list"]},"transfer_id":{"type":"string"}}),&[]),destructive));
+        all.push(descriptor("exec_command","Run PowerShell using command, or launch a .exe directly with program and literal arguments. For long work use background or background_after_seconds. Managed jobs support enable_stdin and max_runtime_seconds.",command_input(true,true),execute));
         let mut control = process_status_properties();
         control["action"] =
             json!({"type":"string","enum":["list","status","stop","input","status_batch"]});
@@ -1339,11 +1360,11 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
         all.push(descriptor("write_text_file","Write one UTF-8 text file atomically.",obj(json!({"path":{"type":"string"},"content":{"type":"string"},"create_parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","content"]),write.clone()));
         all.push(descriptor("replace_text","Replace exact text atomically. Optional expected_occurrences rejects a different total match count before any write.",obj(json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"count":{"type":"integer","default":0},"expected_occurrences":{"type":"integer","minimum":0},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","old","new"]),write.clone()));
         all.push(descriptor("make_directory","Create a directory.",obj(json!({"path":{"type":"string"},"parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path"]),write.clone()));
-        all.push(descriptor("move_path","Move a file or directory.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["source","destination"]),destructive.clone()));
-        all.push(descriptor("copy_path","Copy a file or directory.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["source","destination"]),write.clone()));
+        all.push(descriptor("move_path","Move a file or directory. Optional transfer_action=start/status/cancel/list manages long transfers; start requires request_id.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list"]},"transfer_id":{"type":"string"}}),&[]),destructive.clone()));
+        all.push(descriptor("copy_path","Copy a file or directory. Optional transfer_action=start/status/cancel/list manages long transfers; start requires request_id.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list"]},"transfer_id":{"type":"string"}}),&[]),write.clone()));
         all.push(descriptor("delete_path","Delete a confirmed path.",obj(json!({"path":{"type":"string"},"recursive":{"type":"boolean","default":false},"confirm_path":{"type":"string"},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","confirm_path"]),destructive.clone()));
-        all.push(descriptor("run_command","Run a bounded PowerShell command. Optional background_after_seconds (1-20) returns the same managed process if it is still running; enable_stdin opens its input pipe.",obj(json!({"background_after_seconds":nullable("integer",Value::Null),"command":{"type":"string"},"cwd":nullable("string",Value::Null),"enable_stdin":{"type":"boolean","default":false},"timeout_seconds":{"type":"integer","default":120},"max_output_chars":{"type":"integer","default":100000},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute.clone()));
-        all.push(descriptor("start_process","Start a background PowerShell process; optionally enable its UTF-8 stdin pipe.",obj(json!({"command":{"type":"string"},"cwd":nullable("string",Value::Null),"enable_stdin":{"type":"boolean","default":false},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute));
+        all.push(descriptor("run_command","Run a bounded PowerShell command or a direct .exe with literal arguments. Optional background_after_seconds returns the managed process; enable_stdin and max_runtime_seconds apply to managed jobs.",command_input(false,true),execute.clone()));
+        all.push(descriptor("start_process","Start a background PowerShell command or direct .exe. Optional UTF-8 stdin and max_runtime_seconds.",command_input(false,false),execute));
         all.push(descriptor("process_status","Inspect a background process, or opt in to input/status_batch actions. Input requires an enabled stdin pipe; no implicit newline.",obj(process_status_properties(),&[]),annotation(false,true,false)));
         all.push(descriptor(
             "list_processes",
@@ -1414,6 +1435,100 @@ fn checked_bool(a: &Value, key: &str) -> Result<bool> {
             .as_bool()
             .ok_or_else(|| option_type_error(key, "a boolean")),
     }
+}
+
+fn command_input(background: bool, synchronous: bool) -> Value {
+    let mut props = json!({
+        "command":{"type":"string","description":"PowerShell script; mutually exclusive with program"},
+        "program":{"type":"string","description":"Direct Windows .exe path or name"},
+        "arguments":{"type":"array","items":{"type":"string"},"maxItems":256},
+        "cwd":nullable("string",Value::Null),"enable_stdin":{"type":"boolean","default":false},
+        "max_runtime_seconds":{"type":"integer","minimum":1,"maximum":86400},
+        "instructions_digest":nullable("string",Value::Null)
+    });
+    if background {
+        props["background"] = json!({"type":"boolean","default":false});
+    }
+    if synchronous {
+        props["background_after_seconds"] = nullable("integer", Value::Null);
+        props["timeout_seconds"] = json!({"type":"integer","default":120});
+        props["max_output_chars"] = json!({"type":"integer","default":100000});
+    }
+    let mut schema = obj(props, &[]);
+    schema["oneOf"] = json!([{"required":["command"],"not":{"required":["program"]}},{"required":["program"],"not":{"required":["command"]}}]);
+    schema
+}
+
+enum ParsedLaunch {
+    PowerShell(String),
+    Direct(String, Vec<String>),
+}
+impl ParsedLaunch {
+    fn launch(&self) -> crate::tools::Launch<'_> {
+        match self {
+            Self::PowerShell(command) => crate::tools::Launch::PowerShell(command),
+            Self::Direct(program, arguments) => crate::tools::Launch::Direct { program, arguments },
+        }
+    }
+}
+fn parse_launch(p: &crate::tools::Paths, a: &Value, cwd: &std::path::Path) -> Result<ParsedLaunch> {
+    let command = checked_str(a, "command")?;
+    let program = checked_str(a, "program")?;
+    match (command, program) {
+        (Some(command), None) => {
+            if a.get("arguments").is_some_and(|value| !value.is_null()) {
+                bail!("arguments requires direct program mode");
+            }
+            Ok(ParsedLaunch::PowerShell(command.to_owned()))
+        }
+        (None, Some(program)) => {
+            if program.contains('\0') || program.len() > 32768 {
+                bail!("invalid program path");
+            }
+            let arguments = match a.get("arguments") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(value) => {
+                    let args = value
+                        .as_array()
+                        .filter(|args| args.len() <= 256)
+                        .ok_or_else(|| {
+                            option_type_error("arguments", "an array of at most 256 strings")
+                        })?;
+                    args.iter()
+                        .map(|arg| {
+                            arg.as_str()
+                                .map(str::to_owned)
+                                .ok_or_else(|| option_type_error("arguments", "strings"))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                }
+            };
+            let program = if program.contains(['/', '\\', ':']) {
+                let joined = cwd.join(program);
+                let path =
+                    p.resolve(Some(joined.to_str().context("program path is not UTF-8")?))?;
+                p.require_read(&path)?;
+                if !path.is_file() {
+                    bail!("program is not a file: {}", path.display());
+                }
+                path.display().to_string()
+            } else {
+                program.to_owned()
+            };
+            Ok(ParsedLaunch::Direct(program, arguments))
+        }
+        _ => bail!("specify exactly one of command or program"),
+    }
+}
+fn managed_runtime(a: &Value) -> Result<Option<u64>> {
+    checked_usize(a, "max_runtime_seconds")?
+        .map(|seconds| {
+            if !(1..=86400).contains(&seconds) {
+                bail!("max_runtime_seconds must be between 1 and 86400");
+            }
+            Ok(seconds as u64)
+        })
+        .transpose()
 }
 
 fn process_status_properties() -> Value {
@@ -1946,8 +2061,130 @@ async fn search_files_batch(state: &Arc<AppState>, a: &Value, ctx: &CallContext)
 // Keep blocking filesystem and mutation operations off Tokio's network workers.
 static SYNC_TOOL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
+fn transfer_action(
+    state: &Arc<AppState>,
+    name: &str,
+    args: &Value,
+    ctx: &CallContext,
+    action: &str,
+) -> Result<Value> {
+    let owner = &ctx.auth.owner;
+    let registry = &state.paths.transfers;
+    match action {
+        "list" => Ok(registry.list(owner)),
+        "status" | "cancel" => {
+            let job = registry.get(owner, s(args, "transfer_id")?)?;
+            let accepted = action == "cancel" && job.cancel();
+            let mut row = job.row();
+            if action == "cancel" {
+                row["cancel_accepted"] = json!(accepted);
+            }
+            Ok(row)
+        }
+        "start" => {
+            let operation = match name {
+                "copy_path" => "copy",
+                "move_path" => "move",
+                _ => s(args, "operation")?,
+            };
+            if !matches!(operation, "copy" | "move") {
+                bail!("only copy and move support transfer_action=start");
+            }
+            let source = s(
+                args,
+                if name == "path_operation" {
+                    "path"
+                } else {
+                    "source"
+                },
+            )?;
+            let destination = s(args, "destination")?;
+            let overwrite = checked_bool(args, "overwrite")?;
+            let digest = checked_str(args, "instructions_digest")?;
+            let request_id = s(args, "request_id")?;
+            if source.len() > 32768
+                || destination.len() > 32768
+                || digest.is_some_and(|d| d.len() > 256)
+            {
+                bail!("file transfer arguments exceed bounds");
+            }
+            // Normalize the durable request independently of status requests
+            // and do not retain unrelated caller-supplied values.
+            let canonical = json!({"operation":operation,"source":source,"destination":destination,"overwrite":overwrite,"instructions_digest":digest,"transfer_action":"start"});
+            let (job, fresh) = registry.reserve(owner, request_id, name, &canonical)?;
+            if fresh {
+                let state = state.clone();
+                let auth = ctx.auth.clone();
+                let worker = job.clone();
+                let request_id = request_id.to_owned();
+                tokio::spawn(async move {
+                    let _mutation = state.mutation_lane.lock().await;
+                    let blocking_state = state.clone();
+                    let blocking_job = worker.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let p = &blocking_state.paths;
+                        let a = &blocking_job.args;
+                        p.recovery.require_clear(&auth.owner)?;
+                        if !auth.active(&blocking_state) {
+                            blocking_job.cancel();
+                        }
+                        blocking_state.receipts.execute(
+                            &auth.owner,
+                            Some(&request_id),
+                            &blocking_job.tool,
+                            a,
+                            || {
+                                let operation = s(a, "operation")?;
+                                let result = if operation == "copy" {
+                                    p.copy_with_progress(
+                                        s(a, "source")?,
+                                        s(a, "destination")?,
+                                        b(a, "overwrite", false),
+                                        opt(a, "instructions_digest"),
+                                        Some(&blocking_job),
+                                    )
+                                } else {
+                                    p.move_with_progress(
+                                        s(a, "source")?,
+                                        s(a, "destination")?,
+                                        b(a, "overwrite", false),
+                                        opt(a, "instructions_digest"),
+                                        Some(&blocking_job),
+                                    )
+                                };
+                                match result {
+                                    Err(error)
+                                        if error.is::<crate::tools::transfers::Cancelled>() =>
+                                    {
+                                        Ok(json!({"cancelled":true,"published":false}))
+                                    }
+                                    other => other,
+                                }
+                            },
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        Err(anyhow::anyhow!("transfer worker failed: {error}"))
+                    });
+                    worker.finish(result);
+                });
+            }
+            Ok(job.row())
+        }
+        other => bail!("unknown transfer_action: {other}"),
+    }
+}
+
 async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext) -> Result<Value> {
     ctx.check(state)?;
+    // Polling and cancellation must not wait behind the mutation lane held
+    // by a running transfer.
+    if matches!(name, "path_operation" | "copy_path" | "move_path")
+        && let Some(action) = checked_str(a, "transfer_action")?
+    {
+        return transfer_action(state, name, a, ctx, action);
+    }
     // Workflow verification and receipt-backed changes must not interleave.
     // External commands are intentionally not included in this internal lane.
     let _mutation = if matches!(
@@ -2077,12 +2314,17 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 std::slice::from_ref(&cwd),
                 opt(a, "instructions_digest"),
             )?;
-            let command = s(a, "command")?;
+            let launch = parse_launch(p, a, &cwd)?;
             let enable_stdin = checked_bool(a, "enable_stdin")?;
+            let max_runtime = managed_runtime(a)?;
             if name == "exec_command" && b(a, "background", false) {
-                state
-                    .processes
-                    .start_with_input(&ctx.auth.owner, command, &cwd, enable_stdin)
+                state.processes.start_launch(
+                    &ctx.auth.owner,
+                    launch.launch(),
+                    &cwd,
+                    enable_stdin,
+                    max_runtime,
+                )
             } else if let Some(wait) = a.get("background_after_seconds").filter(|v| !v.is_null()) {
                 let wait = wait
                     .as_u64()
@@ -2093,11 +2335,12 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                             "background_after_seconds must be between 1 and 20",
                         )
                     })?;
-                let started = state.processes.start_with_input(
+                let started = state.processes.start_launch(
                     &ctx.auth.owner,
-                    command,
+                    launch.launch(),
                     &cwd,
                     enable_stdin,
+                    max_runtime,
                 )?;
                 let id = started["process_id"]
                     .as_str()
@@ -2122,10 +2365,15 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                         "used only with a managed background process",
                     ));
                 }
+                if max_runtime.is_some() {
+                    bail!(
+                        "max_runtime_seconds requires a managed background process; use timeout_seconds for synchronous execution"
+                    );
+                }
                 state
                     .processes
-                    .run(
-                        s(a, "command")?,
+                    .run_launch(
+                        launch.launch(),
                         &cwd,
                         u(a, "timeout_seconds", 120),
                         u(a, "max_output_chars", 100000) as usize,
@@ -2143,11 +2391,13 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 std::slice::from_ref(&cwd),
                 opt(a, "instructions_digest"),
             )?;
-            state.processes.start_with_input(
+            let launch = parse_launch(p, a, &cwd)?;
+            state.processes.start_launch(
                 &ctx.auth.owner,
-                s(a, "command")?,
+                launch.launch(),
                 &cwd,
                 checked_bool(a, "enable_stdin")?,
+                managed_runtime(a)?,
             )
         }
         "process_status" => {

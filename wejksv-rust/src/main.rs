@@ -202,6 +202,9 @@ async fn run(args: Args) -> Result<()> {
     process_maintenance.abort();
     app_state.processes.shutdown().await;
     app_state.paths.cancel_searches();
+    while app_state.paths.transfers.count() != 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let _ = fs::remove_file(data_dir.join("wejksv.pid"));
     result?;
     Ok(())
@@ -252,8 +255,9 @@ impl AppState {
             },
             "process_isolation": tools::process_isolation_mode(),
             "child_environment": "sanitized",
-            "running_processes": self.processes.count() + self.paths.active_searches(),
+            "running_processes": self.processes.count() + self.paths.active_searches() + self.paths.transfers.count(),
             "active_searches": self.paths.active_searches(),
+            "active_transfers": self.paths.transfers.count(),
             "mcp_sessions": active_mcp_sse_connections,
             "mcp_session_records": mcp_session_records,
             "active_mcp_sse_connections": active_mcp_sse_connections,
@@ -373,7 +377,9 @@ async fn admin_shutdown(
 ) -> StatusCode {
     let idle = query.get("idle").is_some_and(|v| v == "1");
     if !state.mcp_sessions.begin_shutdown(idle, || {
-        state.processes.count() == 0 && state.paths.active_searches() == 0
+        state.processes.count() == 0
+            && state.paths.active_searches() == 0
+            && state.paths.transfers.count() == 0
     }) {
         return StatusCode::CONFLICT;
     }

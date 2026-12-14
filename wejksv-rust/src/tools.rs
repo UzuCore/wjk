@@ -2,6 +2,7 @@ mod process;
 mod search_json;
 mod search_sessions;
 mod text_window;
+pub(crate) mod transfers;
 use crate::{
     config::PathRule,
     instructions,
@@ -12,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use parking_lot::Mutex;
 use path_clean::PathClean;
+pub(crate) use process::Launch;
 use process::{
     Capture, NoWindow, Utf8StreamDecoder, command_limited, drain_capture, finish_limited_child,
     git_piece, sanitize_env, spawn_capture, spawn_managed,
@@ -236,6 +238,7 @@ pub struct Paths {
     path_rules: Arc<Vec<PathRule>>,
     directory_snapshots: Arc<DirectorySnapshots>,
     search_sessions: Arc<search_sessions::SearchSessions>,
+    pub(crate) transfers: Arc<transfers::Transfers>,
 }
 
 impl Workspaces {
@@ -429,12 +432,14 @@ impl Paths {
             path_rules: Arc::new(path_rules),
             directory_snapshots: Arc::new(DirectorySnapshots::default()),
             search_sessions: Arc::new(search_sessions::SearchSessions::default()),
+            transfers: Arc::new(transfers::Transfers::default()),
         }
     }
 
     pub(crate) fn revoke_directory_snapshots(&self, owner: &str) {
         self.directory_snapshots.revoke(owner);
         self.search_sessions.revoke(owner);
+        self.transfers.revoke(owner);
     }
 
     pub(crate) fn active_searches(&self) -> usize {
@@ -442,9 +447,11 @@ impl Paths {
     }
     pub(crate) fn maintain_searches(&self) {
         self.search_sessions.prune();
+        self.transfers.prune();
     }
     pub(crate) fn cancel_searches(&self) {
         self.search_sessions.cancel_all();
+        self.transfers.cancel_all();
     }
     pub(crate) fn list_search_sessions(&self, owner: &str) -> Value {
         self.search_sessions.list(owner)
@@ -1376,6 +1383,19 @@ impl Paths {
         overwrite: bool,
         digest: Option<&str>,
     ) -> Result<Value> {
+        self.copy_with_progress(src, dst, overwrite, digest, None)
+    }
+    pub(crate) fn copy_with_progress(
+        &self,
+        src: &str,
+        dst: &str,
+        overwrite: bool,
+        digest: Option<&str>,
+        progress: Option<&transfers::Transfer>,
+    ) -> Result<Value> {
+        if let Some(job) = progress {
+            job.phase("scanning")?;
+        }
         let source = self.resolve(Some(src))?;
         let destination = self.resolve(Some(dst))?;
         self.require_read(&source)?;
@@ -1398,10 +1418,20 @@ impl Paths {
         if let Some(p) = destination.parent() {
             fs::create_dir_all(p)?
         }
-        let stage = CopyStage::new(&source, &destination)?;
+        let stage = CopyStage::with_progress(&source, &destination, progress)?;
+        self.require_read(&source)?;
         self.require_write(&destination)?;
+        self.require_nonoverlapping_paths(&source, &destination)?;
+        self.require_context(&[src, dst], &[source.clone(), destination.clone()], digest)?;
+        if source.is_dir() {
+            self.require_subtree(&source, false)?;
+            self.require_subtree(&destination, true)?;
+        }
         if destination.is_dir() {
             self.require_subtree(&destination, true)?;
+        }
+        if let Some(job) = progress {
+            job.begin_publish()?;
         }
         let backup = backup_existing(&destination, overwrite)?;
         if let Err(error) = publish_new_path(&stage.payload, &destination) {
@@ -1419,6 +1449,19 @@ impl Paths {
         overwrite: bool,
         digest: Option<&str>,
     ) -> Result<Value> {
+        self.move_with_progress(src, dst, overwrite, digest, None)
+    }
+    pub(crate) fn move_with_progress(
+        &self,
+        src: &str,
+        dst: &str,
+        overwrite: bool,
+        digest: Option<&str>,
+        progress: Option<&transfers::Transfer>,
+    ) -> Result<Value> {
+        if let Some(job) = progress {
+            job.phase("scanning")?;
+        }
         let source = self.resolve(Some(src))?;
         let destination = self.resolve(Some(dst))?;
         self.require_read(&source)?;
@@ -1443,27 +1486,91 @@ impl Paths {
         if let Some(p) = destination.parent() {
             fs::create_dir_all(p)?
         }
-        let backup = backup_existing(&destination, overwrite)?;
-        let moved = move_path_data(&source, &destination);
         let mut result = json!({"source":source.display().to_string(),"destination":destination.display().to_string(),"moved":true});
-        match moved {
-            Ok(None) => finish_backup(&mut result, backup.as_deref()),
-            Ok(Some(warning)) => {
-                // Cross-volume copy succeeded, but source cleanup did not.
-                // Preserve both destination and backup; never erase the last complete copy.
-                result["moved"] = json!(false);
-                result["copied"] = json!(true);
-                result["warning"] = json!(warning);
-                if let Some(backup) = backup {
-                    result["preserved_backup"] = json!(backup);
+        #[cfg(windows)]
+        let cross_volume = !same_volume(
+            &source,
+            destination.parent().context("missing destination parent")?,
+        )?;
+        #[cfg(not(windows))]
+        let cross_volume = false;
+        if !cross_volume {
+            if let Some(job) = progress {
+                job.begin_publish()?;
+            }
+            let backup = backup_existing(&destination, overwrite)?;
+            match publish_new_path(&source, &destination) {
+                Ok(()) => {
+                    finish_backup(&mut result, backup.as_deref());
+                    return Ok(result);
+                }
+                Err(error) => {
+                    restore_backup(&destination, backup.as_deref())?;
+                    #[cfg(windows)]
+                    if error.raw_os_error() == Some(17) {
+                        // A mount boundary changed after detection. Restore the
+                        // destination before starting a potentially long copy.
+                        if let Some(job) = progress {
+                            job.resume_copy()?;
+                        }
+                    } else {
+                        return Err(error.into());
+                    }
+                    #[cfg(not(windows))]
+                    return Err(error.into());
                 }
             }
-            Err(error) => {
-                restore_backup(&destination, backup.as_deref())?;
-                return Err(error);
-            }
         }
-        Ok(result)
+        #[cfg(windows)]
+        {
+            let stage = CopyStage::with_progress(&source, &destination, progress)?;
+            if let Some(job) = progress {
+                job.phase("verifying")?;
+            }
+            let manifest = tree_manifest_checked(&stage.payload, progress)?;
+            if tree_manifest_checked(&source, progress)? != manifest {
+                bail!("source changed while copying across volumes");
+            }
+            // Do not move the previous destination away until all slow I/O and
+            // validation have succeeded. Recheck the authorization boundary.
+            self.require_read(&source)?;
+            self.require_write(&source)?;
+            self.require_write(&destination)?;
+            self.require_nonoverlapping_paths(&source, &destination)?;
+            self.require_context(&[src, dst], &[source.clone(), destination.clone()], digest)?;
+            if source.is_dir() {
+                self.require_subtree(&source, false)?;
+                self.require_subtree(&source, true)?;
+                self.require_subtree(&destination, true)?;
+            }
+            if destination.is_dir() {
+                self.require_subtree(&destination, true)?;
+            }
+            if let Some(job) = progress {
+                job.begin_publish()?;
+            }
+            let backup = backup_existing(&destination, overwrite)?;
+            if let Err(error) = publish_new_path(&stage.payload, &destination) {
+                restore_backup(&destination, backup.as_deref())?;
+                return Err(error.into());
+            }
+            match finish_cross_volume_move(&source, &destination, &manifest) {
+                Ok(()) => finish_backup(&mut result, backup.as_deref()),
+                Err(error) => {
+                    result["moved"] = json!(false);
+                    result["copied"] = json!(true);
+                    result["warning"] = json!(format!(
+                        "copy completed; source cleanup deferred: {error}; destination kept"
+                    ));
+                    if let Some(backup) = backup {
+                        result["preserved_backup"] = json!(backup);
+                    }
+                }
+            }
+            Ok(result)
+        }
+        #[cfg(not(windows))]
+        bail!("cross-volume move unsupported")
     }
     pub fn delete(
         &self,
@@ -2347,70 +2454,130 @@ struct CopyStage {
     payload: PathBuf,
 }
 impl CopyStage {
+    #[cfg(test)]
     fn new(source: &Path, destination: &Path) -> Result<Self> {
-        validate_copy_tree(source)?;
+        Self::with_progress(source, destination, None)
+    }
+    fn with_progress(
+        source: &Path,
+        destination: &Path,
+        progress: Option<&transfers::Transfer>,
+    ) -> Result<Self> {
+        validate_copy_tree(source, progress)?;
+        if let Some(job) = progress {
+            job.phase("copying")?;
+        }
         let root = destination.with_file_name(format!(".webjk-copy-{}", Uuid::new_v4().simple()));
         fs::create_dir(&root)?;
         let stage = Self {
             payload: root.join("payload"),
             root,
         };
-        copy_path_data(source, &stage.payload)?;
+        copy_path_data_checked(source, &stage.payload, progress)?;
         Ok(stage)
     }
 }
 impl Drop for CopyStage {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        if let Err(error) = fs::remove_dir_all(&self.root) {
+            // The staging tree is private to this copy. Preserve the source's
+            // read-only attribute, but clear it on abandoned staged entries
+            // so cancellation or a failed publication can clean up.
+            #[cfg(windows)]
+            {
+                let mut pending = vec![self.root.clone()];
+                while let Some(path) = pending.pop() {
+                    if let Ok(meta) = fs::symlink_metadata(&path)
+                        && !is_reparse(&meta)
+                    {
+                        if meta.permissions().readonly() {
+                            let mut permissions = meta.permissions();
+                            permissions.set_readonly(false);
+                            let _ = fs::set_permissions(&path, permissions);
+                        }
+                        if meta.is_dir()
+                            && let Ok(children) = fs::read_dir(&path)
+                        {
+                            pending.extend(
+                                children
+                                    .filter_map(|entry| entry.ok())
+                                    .map(|entry| entry.path()),
+                            );
+                        }
+                    }
+                }
+                if fs::remove_dir_all(&self.root).is_ok() {
+                    return;
+                }
+            }
+            eprintln!(
+                "warning: copy staging cleanup incomplete at {}: {error}",
+                self.root.display()
+            );
+        }
     }
 }
 
+#[cfg(test)]
 fn copy_path_data(source: &Path, destination: &Path) -> Result<()> {
+    copy_path_data_checked(source, destination, None)
+}
+fn copy_path_data_checked(
+    source: &Path,
+    destination: &Path,
+    progress: Option<&transfers::Transfer>,
+) -> Result<()> {
+    if let Some(job) = progress {
+        job.check()?;
+    }
     let meta = fs::symlink_metadata(source)?;
     if is_reparse(&meta) {
         bail!("copy source is a reparse point: {}", source.display());
     }
     if meta.is_dir() {
-        copy_dir(source, destination)
+        copy_dir(source, destination, progress)
     } else if meta.is_file() {
         // Staging path is ours, so preserve the native fast copy behavior.
-        fs::copy(source, destination)?;
+        copy_regular_file(source, destination, progress)?;
         Ok(())
     } else {
         bail!("unsupported copy source: {}", source.display())
     }
 }
-fn move_path_data(source: &Path, destination: &Path) -> Result<Option<String>> {
-    match publish_new_path(source, destination) {
-        Ok(()) => Ok(None),
-        #[cfg(windows)]
-        Err(error) if error.raw_os_error() == Some(17) => {
-            let stage = CopyStage::new(source, destination)?;
-            let manifest = tree_manifest(&stage.payload)?;
-            // Verify the copied tree before publishing. A changed source stays
-            // untouched and the caller can restore its previous destination.
-            if tree_manifest(source)? != manifest {
-                bail!("source changed while copying across volumes");
-            }
-            publish_new_path(&stage.payload, destination)?;
-            // Never recursively delete the original public path after a long
-            // copy. Move it to a unique sibling and verify both complete trees.
-            match finish_cross_volume_move(source, destination, &manifest) {
-                Ok(()) => Ok(None),
-                Err(error) => Ok(Some(format!(
-                    "copy completed; source cleanup deferred: {error}; destination kept"
-                ))),
-            }
+#[cfg(windows)]
+fn same_volume(source: &Path, parent: &Path) -> Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+    fn volume(path: &Path) -> Result<String> {
+        let full = path.canonicalize()?;
+        let wide: Vec<u16> = full.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut out = vec![0u16; 32768];
+        if unsafe { GetVolumePathNameW(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
-        Err(error) => Err(error.into()),
+        let len = out
+            .iter()
+            .position(|&ch| ch == 0)
+            .context("unterminated volume path")?;
+        Ok(String::from_utf16_lossy(&out[..len]).to_lowercase())
     }
+    // If the filesystem cannot identify a mount point (e.g. a network path),
+    // retain the direct no-replace rename and its explicit cross-volume fallback.
+    Ok(match (volume(source), volume(parent)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => true,
+    })
 }
 
 #[cfg(windows)]
 #[derive(PartialEq, Eq)]
 enum TreeImage {
     Directory,
-    File { size: u64, hash: String },
+    File {
+        size: u64,
+        hash: String,
+        streams: Vec<(std::ffi::OsString, u64, String)>,
+    },
 }
 
 #[cfg(windows)]
@@ -2418,10 +2585,20 @@ type TreeManifest = std::collections::BTreeMap<PathBuf, TreeImage>;
 
 #[cfg(windows)]
 fn tree_manifest(root: &Path) -> Result<TreeManifest> {
+    tree_manifest_checked(root, None)
+}
+#[cfg(windows)]
+fn tree_manifest_checked(
+    root: &Path,
+    progress: Option<&transfers::Transfer>,
+) -> Result<TreeManifest> {
     let mut entries = TreeManifest::new();
     let mut pending = vec![root.to_path_buf()];
     let mut path_bytes = 0usize;
     while let Some(path) = pending.pop() {
+        if let Some(job) = progress {
+            job.check()?;
+        }
         let meta = fs::symlink_metadata(&path)?;
         if is_reparse(&meta) {
             bail!("tree contains a reparse point: {}", path.display());
@@ -2432,6 +2609,12 @@ fn tree_manifest(root: &Path) -> Result<TreeManifest> {
             bail!("cross-volume verification manifest exceeds safety limit");
         }
         let image = if meta.is_dir() {
+            if !named_streams(&path)?.is_empty() {
+                bail!(
+                    "directory contains named streams; safe cross-volume move unsupported: {}",
+                    path.display()
+                );
+            }
             for child in fs::read_dir(&path)? {
                 if pending.len() + entries.len() >= 200_000 {
                     bail!("cross-volume verification manifest exceeds entry limit");
@@ -2440,7 +2623,13 @@ fn tree_manifest(root: &Path) -> Result<TreeManifest> {
             }
             TreeImage::Directory
         } else if meta.is_file() {
-            let hash = crate::storage::sha256_file(&path)?;
+            let hash = crate::storage::sha256_file_checked(&path, || {
+                if let Some(job) = progress {
+                    job.check()?;
+                }
+                Ok(())
+            })?;
+            let streams = named_streams(&path)?;
             let after = fs::symlink_metadata(&path)?;
             if !after.is_file()
                 || is_reparse(&after)
@@ -2455,6 +2644,7 @@ fn tree_manifest(root: &Path) -> Result<TreeManifest> {
             TreeImage::File {
                 size: meta.len(),
                 hash,
+                streams,
             }
         } else {
             bail!("unsupported cross-volume source");
@@ -2511,9 +2701,13 @@ fn is_reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn validate_copy_tree(source: &Path) -> Result<()> {
+fn validate_copy_tree(source: &Path, progress: Option<&transfers::Transfer>) -> Result<()> {
+    use std::sync::atomic::Ordering;
     let mut pending = vec![source.to_path_buf()];
     while let Some(path) = pending.pop() {
+        if let Some(job) = progress {
+            job.check()?;
+        }
         let meta = fs::symlink_metadata(&path)?;
         if is_reparse(&meta) {
             bail!(
@@ -2525,16 +2719,309 @@ fn validate_copy_tree(source: &Path) -> Result<()> {
             for entry in fs::read_dir(&path)? {
                 pending.push(entry?.path());
             }
-        } else if !meta.is_file() {
+        } else if meta.is_file() {
+            if let Some(job) = progress {
+                job.total_bytes.fetch_add(meta.len(), Ordering::Relaxed);
+                job.total_files.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
             bail!("unsupported copy source: {}", path.display());
         }
     }
     Ok(())
 }
 
-fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
-    let mut pending = vec![(src.to_path_buf(), dst.to_path_buf())];
-    while let Some((source, destination)) = pending.pop() {
+#[cfg(windows)]
+fn named_streams(path: &Path) -> Result<Vec<(std::ffi::OsString, u64, String)>> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
+            WIN32_FIND_STREAM_DATA,
+        },
+    };
+    struct StreamFind(windows_sys::Win32::Foundation::HANDLE);
+    impl Drop for StreamFind {
+        fn drop(&mut self) {
+            unsafe {
+                FindClose(self.0);
+            }
+        }
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut data = WIN32_FIND_STREAM_DATA::default();
+    let handle = unsafe {
+        FindFirstStreamW(
+            wide.as_ptr(),
+            FindStreamInfoStandard,
+            (&mut data as *mut WIN32_FIND_STREAM_DATA).cast(),
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        // ERROR_HANDLE_EOF (no streams) and filesystems without stream support.
+        if matches!(error.raw_os_error(), Some(1 | 38 | 50)) {
+            return Ok(Vec::new());
+        }
+        return Err(error.into());
+    }
+    let handle = StreamFind(handle);
+    let mut streams = Vec::new();
+    loop {
+        let len = data
+            .cStreamName
+            .iter()
+            .position(|&ch| ch == 0)
+            .context("unterminated stream name")?;
+        let name = std::ffi::OsString::from_wide(&data.cStreamName[..len]);
+        if name != "::$DATA" {
+            if streams.len() >= 4096 || data.StreamSize < 0 {
+                bail!("named stream manifest exceeds safety limit");
+            }
+            let mut stream = path.as_os_str().to_os_string();
+            stream.push(&name);
+            let hash = crate::storage::sha256_file(Path::new(&stream))?;
+            streams.push((name, data.StreamSize as u64, hash));
+        }
+        if unsafe { FindNextStreamW(handle.0, (&mut data as *mut WIN32_FIND_STREAM_DATA).cast()) }
+            == 0
+        {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(38) {
+                return Err(error.into());
+            }
+            break;
+        }
+    }
+    streams.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(streams)
+}
+
+fn copy_regular_file(
+    source: &Path,
+    destination: &Path,
+    progress: Option<&transfers::Transfer>,
+) -> Result<()> {
+    let before = fs::symlink_metadata(source)?;
+    if is_reparse(&before) || !before.is_file() {
+        bail!(
+            "copy source changed or is not an ordinary file: {}",
+            source.display()
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        // Keep the opened source stable throughout native copying. Do not
+        // silently read through a final reparse point introduced by a writer.
+        let guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(source)?;
+        let held = guard.metadata()?;
+        if is_reparse(&held)
+            || !held.is_file()
+            || held.len() != before.len()
+            || held.last_write_time() != before.last_write_time()
+        {
+            bail!("copy source changed before opening: {}", source.display());
+        }
+        native_progress_copy(source, destination, before.len(), progress)?;
+        // Keep the source handle until the staged copy has been checked.
+        let staged = fs::symlink_metadata(destination)?;
+        if is_reparse(&staged) || !staged.is_file() || staged.len() != before.len() {
+            bail!("copy destination is not the expected ordinary file");
+        }
+        if named_streams(source)? != named_streams(destination)? {
+            bail!(
+                "named streams changed or could not be preserved: {}",
+                source.display()
+            );
+        }
+        drop(guard);
+    }
+    #[cfg(not(windows))]
+    fs::copy(source, destination)?;
+    let after = fs::symlink_metadata(source)?;
+    if is_reparse(&after)
+        || !after.is_file()
+        || before.len() != after.len()
+        || before.modified()? != after.modified()?
+        || fs::metadata(destination)?.len() != before.len()
+    {
+        bail!("source changed while copying: {}", source.display());
+    }
+    if let Some(job) = progress {
+        job.copied_files
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        job.check()?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn native_progress_copy(
+    source: &Path,
+    destination: &Path,
+    size: u64,
+    job: Option<&transfers::Transfer>,
+) -> Result<()> {
+    use std::{os::windows::ffi::OsStrExt, sync::atomic::Ordering};
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            COPY_FILE_COPY_SYMLINK, COPY_FILE_FAIL_IF_EXISTS, CopyFileExW, PROGRESS_CANCEL,
+            PROGRESS_CONTINUE,
+        },
+    };
+    struct Callback<'a> {
+        job: &'a transfers::Transfer,
+        base: u64,
+        size: u64,
+    }
+    unsafe extern "system" fn callback(
+        _: i64,
+        transferred: i64,
+        _: i64,
+        _: i64,
+        _: u32,
+        _: u32,
+        _: HANDLE,
+        _: HANDLE,
+        data: *const core::ffi::c_void,
+    ) -> u32 {
+        // CopyFileExW invokes this only while the synchronous call is live.
+        let ctx = unsafe { &*(data.cast::<Callback<'_>>()) };
+        if ctx.job.check().is_err() {
+            return PROGRESS_CANCEL;
+        }
+        ctx.job.copied_bytes.fetch_max(
+            ctx.base
+                .saturating_add((transferred.max(0) as u64).min(ctx.size)),
+            Ordering::Relaxed,
+        );
+        PROGRESS_CONTINUE
+    }
+    if let Some(job) = job {
+        job.check()?;
+    }
+    let context = job.map(|job| Callback {
+        job,
+        base: job.copied_bytes.load(Ordering::Relaxed),
+        size,
+    });
+    let from: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let success = unsafe {
+        CopyFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            if context.is_some() {
+                Some(callback)
+            } else {
+                None
+            },
+            context
+                .as_ref()
+                .map_or(std::ptr::null(), |ctx| (ctx as *const Callback<'_>).cast()),
+            std::ptr::null_mut(),
+            COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_COPY_SYMLINK,
+        )
+    };
+    if success == 0 {
+        let error = std::io::Error::last_os_error();
+        if let Some(job) = job {
+            job.check()?;
+        }
+        return Err(error.into());
+    }
+    if let Some(ctx) = context {
+        ctx.job
+            .copied_bytes
+            .store(ctx.base.saturating_add(size), Ordering::Relaxed);
+        ctx.job.check()?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn copy_directory_metadata(source: &Path, destination: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
+        SetFileAttributesW,
+    };
+    let meta = fs::symlink_metadata(source)?;
+    if !meta.is_dir() || is_reparse(&meta) {
+        bail!(
+            "directory source changed while copying: {}",
+            source.display()
+        );
+    }
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(destination)?;
+    file.set_times(
+        fs::FileTimes::new()
+            .set_created(meta.created()?)
+            .set_accessed(meta.accessed()?)
+            .set_modified(meta.modified()?),
+    )?;
+    drop(file);
+    let attrs = meta.file_attributes()
+        & (FILE_ATTRIBUTE_ARCHIVE
+            | FILE_ATTRIBUTE_HIDDEN
+            | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+            | FILE_ATTRIBUTE_READONLY
+            | FILE_ATTRIBUTE_SYSTEM);
+    let wide: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    if unsafe {
+        SetFileAttributesW(
+            wide.as_ptr(),
+            if attrs == 0 {
+                FILE_ATTRIBUTE_NORMAL
+            } else {
+                attrs
+            },
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+fn copy_dir(src: &Path, dst: &Path, progress: Option<&transfers::Transfer>) -> Result<()> {
+    let mut pending = vec![(src.to_path_buf(), dst.to_path_buf(), false)];
+    while let Some((source, destination, complete)) = pending.pop() {
+        if let Some(job) = progress {
+            job.check()?;
+        }
+        if complete {
+            #[cfg(windows)]
+            copy_directory_metadata(&source, &destination)?;
+            #[cfg(not(windows))]
+            fs::set_permissions(&destination, fs::metadata(&source)?.permissions())?;
+            continue;
+        }
         let meta = fs::symlink_metadata(&source)?;
         if is_reparse(&meta) {
             bail!(
@@ -2543,13 +3030,23 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
             );
         }
         if meta.is_dir() {
+            #[cfg(windows)]
+            if !named_streams(&source)?.is_empty() {
+                bail!(
+                    "directory named streams cannot be safely copied: {}",
+                    source.display()
+                );
+            }
             fs::create_dir(&destination)?;
+            // Finalize directory metadata only after creating all descendants,
+            // since creating files changes the directory modification time.
+            pending.push((source.clone(), destination.clone(), true));
             for item in fs::read_dir(&source)? {
                 let item = item?;
-                pending.push((item.path(), destination.join(item.file_name())));
+                pending.push((item.path(), destination.join(item.file_name()), false));
             }
         } else if meta.is_file() {
-            fs::copy(&source, &destination)?;
+            copy_regular_file(&source, &destination, progress)?;
         } else {
             bail!("unsupported copy source: {}", source.display());
         }

@@ -647,6 +647,9 @@ struct ProcessJob {
     command: String,
     cwd: String,
     started_at: u64,
+    deadline: Option<Instant>,
+    timed_out: AtomicBool,
+    direct: bool,
     child: tokio::sync::Mutex<Child>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     stdin_open: AtomicBool,
@@ -720,13 +723,22 @@ impl Processes {
         }
     }
     pub async fn run(&self, command: &str, cwd: &Path, timeout: u64, max: usize) -> Result<Value> {
-        validate_command(command)?;
+        self.run_launch(Launch::PowerShell(command), cwd, timeout, max)
+            .await
+    }
+    pub(crate) async fn run_launch(
+        &self,
+        launch: Launch<'_>,
+        cwd: &Path,
+        timeout: u64,
+        max: usize,
+    ) -> Result<Value> {
         if !cwd.is_dir() {
             bail!("{} is not a directory", cwd.display())
         }
         let output_limit = max.clamp(1000, MAX_TOOL_OUTPUT);
         let started = Instant::now();
-        let mut cmd = powershell(command, cwd);
+        let (mut cmd, command, direct) = launch.build(cwd)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -794,12 +806,16 @@ impl Processes {
         if err.spill_capped {
             result["stderr_artifact_truncated"] = json!(true);
         }
+        if direct {
+            result["execution_mode"] = json!("direct");
+        }
         Ok(result)
     }
     #[cfg(test)]
     pub fn start(&self, owner: &str, command: &str, cwd: &Path) -> Result<Value> {
         self.start_with_input(owner, command, cwd, false)
     }
+    #[cfg(test)]
     pub fn start_with_input(
         &self,
         owner: &str,
@@ -807,7 +823,16 @@ impl Processes {
         cwd: &Path,
         enable_stdin: bool,
     ) -> Result<Value> {
-        validate_command(command)?;
+        self.start_launch(owner, Launch::PowerShell(command), cwd, enable_stdin, None)
+    }
+    pub(crate) fn start_launch(
+        &self,
+        owner: &str,
+        launch: Launch<'_>,
+        cwd: &Path,
+        enable_stdin: bool,
+        max_runtime_seconds: Option<u64>,
+    ) -> Result<Value> {
         if !cwd.is_dir() {
             bail!("{} is not a directory", cwd.display())
         }
@@ -826,7 +851,7 @@ impl Processes {
                 "background process capacity reached; wait for or stop an existing process",
             ));
         }
-        let mut cmd = powershell(command, cwd);
+        let (mut cmd, command, direct) = launch.build(cwd)?;
         cmd.stdin(if enable_stdin {
             Stdio::piped()
         } else {
@@ -850,9 +875,13 @@ impl Processes {
             id: id.clone(),
             owner: owner.to_owned(),
             pid,
-            command: command.into(),
+            command,
             cwd: cwd.display().to_string(),
             started_at: now(),
+            deadline: max_runtime_seconds
+                .map(|seconds| Instant::now() + Duration::from_secs(seconds)),
+            timed_out: AtomicBool::new(false),
+            direct,
             child: tokio::sync::Mutex::new(child),
             stdin_open: AtomicBool::new(stdin.is_some()),
             stdin: tokio::sync::Mutex::new(stdin),
@@ -1097,6 +1126,32 @@ impl Processes {
     }
     pub async fn maintain(&self) {
         self.count();
+        let expired: Vec<_> = self
+            .jobs
+            .lock()
+            .values()
+            .filter(|job| {
+                job.ended_at.lock().is_none()
+                    && job
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+            })
+            .cloned()
+            .collect();
+        for job in expired {
+            let mut child = job.child.lock().await;
+            if matches!(poll_exit(&job, &mut child), Ok(None)) {
+                match stop_child(&mut child, job.job_object.as_ref()).await {
+                    Ok(_) => {
+                        job.timed_out.store(true, Ordering::Release);
+                        let _ = poll_exit(&job, &mut child);
+                    }
+                    Err(error) => {
+                        eprintln!("warning: background timeout termination failed: {error}")
+                    }
+                }
+            }
+        }
         let ended: Vec<_> = self
             .jobs
             .lock()
@@ -1170,7 +1225,15 @@ async fn drain_job(job: &ProcessJob) {
 
 fn job_row(job: &ProcessJob, code: Option<i32>) -> Value {
     let stopped = *job.stopped.lock();
-    json!({"process_id":job.id,"command":job.command,"cwd":job.cwd,"pid":job.pid,"process_isolation":if job.job_object.is_some(){"job_object"}else{"process_tree_fallback"},"status":if stopped{"stopped"}else if code.is_none(){"running"}else if code==Some(0){"completed"}else{"failed"},"return_code":code,"started_at":job.started_at,"ended_at":*job.ended_at.lock(),"stdin_open":code.is_none()&&job.stdin_open.load(Ordering::Acquire)})
+    let timed_out = job.timed_out.load(Ordering::Acquire);
+    let mut row = json!({"process_id":job.id,"command":job.command,"cwd":job.cwd,"pid":job.pid,"process_isolation":if job.job_object.is_some(){"job_object"}else{"process_tree_fallback"},"status":if timed_out{"timed_out"}else if stopped{"stopped"}else if code.is_none(){"running"}else if code==Some(0){"completed"}else{"failed"},"return_code":code,"started_at":job.started_at,"ended_at":*job.ended_at.lock(),"stdin_open":code.is_none()&&job.stdin_open.load(Ordering::Acquire)});
+    if job.direct {
+        row["execution_mode"] = json!("direct");
+    }
+    if job.deadline.is_some() {
+        row["timed_out"] = json!(timed_out);
+    }
+    row
 }
 pub(super) fn spawn_capture<R>(
     stream: Option<R>,
@@ -1310,6 +1373,55 @@ fn validate_command(command: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+pub(crate) enum Launch<'a> {
+    PowerShell(&'a str),
+    Direct {
+        program: &'a str,
+        arguments: &'a [String],
+    },
+}
+impl Launch<'_> {
+    fn build(&self, cwd: &Path) -> Result<(Command, String, bool)> {
+        match self {
+            Self::PowerShell(command) => {
+                validate_command(command)?;
+                Ok((powershell(command, cwd), (*command).to_owned(), false))
+            }
+            Self::Direct { program, arguments } => {
+                validate_command(program)?;
+                // Do not allow Windows to reinterpret a .bat/.cmd target
+                // through cmd.exe when literal argv was requested.
+                if !program.to_ascii_lowercase().ends_with(".exe")
+                    || arguments.len() > 256
+                    || arguments.iter().any(|arg| arg.contains('\0'))
+                    || arguments
+                        .iter()
+                        .map(|arg| arg.encode_utf16().count().saturating_add(3))
+                        .sum::<usize>()
+                        > 30000
+                {
+                    bail!(
+                        "direct mode requires a Windows .exe and at most 256 NUL-free arguments within the command-line length limit"
+                    );
+                }
+                let mut cmd = Command::new(program);
+                cmd.args(*arguments)
+                    .current_dir(cwd)
+                    .kill_on_drop(true)
+                    .creation_flags_no_window();
+                sanitize_env(&mut cmd);
+                // Keep argv out of retained process status; the caller already
+                // has its exact inputs and arguments can contain credentials.
+                Ok((
+                    cmd,
+                    format!("{program} [direct argv: {} arguments]", arguments.len()),
+                    true,
+                ))
+            }
+        }
+    }
 }
 fn powershell(command: &str, cwd: &Path) -> Command {
     let mut cmd = Command::new("powershell.exe");
