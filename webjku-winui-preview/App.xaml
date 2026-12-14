@@ -1,0 +1,33 @@
+<Application
+    x:Class="WebJku.WinUI.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Microsoft.UI.Xaml.Controls">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <controls:XamlControlsResources />
+            </ResourceDictionary.MergedDictionaries>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Dark">
+                    <Color x:Key="SystemAccentColor">#62CDEE</Color>
+                    <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#62CDEE" />
+                    <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#80D9F3" />
+                    <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" Color="#4BABCA" />
+                    <SolidColorBrush x:Key="AccentButtonBackground" Color="#62CDEE"/>
+                    <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#80D9F3"/>
+                    <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#4BABCA"/>
+                    <SolidColorBrush x:Key="AccentButtonForeground" Color="#14232C"/>
+                    <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="#14232C"/>
+                    <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#14232C"/>
+                    <SolidColorBrush x:Key="TextOnAccentFillColorPrimaryBrush" Color="#14232C" />
+                    <SolidColorBrush x:Key="ControlFillColorDefaultBrush" Color="#363D46" />
+                    <SolidColorBrush x:Key="ControlFillColorSecondaryBrush" Color="#414953" />
+                    <SolidColorBrush x:Key="ControlFillColorTertiaryBrush" Color="#2D333B" />
+                    <SolidColorBrush x:Key="ControlStrokeColorDefaultBrush" Color="#4C555F" />
+                    <SolidColorBrush x:Key="ControlStrokeColorSecondaryBrush" Color="#66717C" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>
