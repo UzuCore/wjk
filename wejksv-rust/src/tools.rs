@@ -1,51 +1,45 @@
+mod process;
 use crate::{
-    config::{PathRule, atomic_write},
+    config::PathRule,
     instructions,
     state::now,
+    storage::{atomic_write, read_bounded, read_optional_json, sha256},
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use parking_lot::Mutex;
 use path_clean::PathClean;
+use process::{
+    Capture, NoWindow, ProcessJobObject, Utf8StreamDecoder, command_limited, drain_capture,
+    finish_limited_child, git_piece, sanitize_env, spawn_capture,
+};
+pub use process::{Processes, environment_self_check, process_isolation_mode};
+#[cfg(test)]
+use process::{blocked_env_name, bounded, compress_repeated_lines};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-#[cfg(windows)]
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::{
     collections::{HashMap, VecDeque},
-    env,
-    fmt::Write as _,
-    fs,
-    io::Write,
+    env, fs,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
-use tokio::{
-    io::AsyncReadExt,
-    process::{Child, Command},
-};
+use tokio::{io::AsyncReadExt, process::Command};
 use uuid::Uuid;
 
 pub const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_TOOL_OUTPUT: usize = 200_000;
 pub const MAX_READ_CHARS: usize = 50_000;
-const PROCESS_TAIL_LIMIT: usize = 200_000;
 const MAX_WORKSPACES: usize = 128;
 pub const WORKSPACE_TTL_SECONDS: u64 = 86_400;
 const MAX_UNDO_ENTRIES: usize = 32;
 const MAX_UNDO_BYTES: usize = 16 * 1024 * 1024;
 pub const UNDO_TTL_SECONDS: u64 = 86_400;
-
-pub fn process_isolation_mode() -> &'static str {
-    if cfg!(windows) {
-        "job_object_with_process_tree_fallback"
-    } else {
-        "process_tree"
-    }
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct WorkspaceRecord {
@@ -57,6 +51,7 @@ struct WorkspaceRecord {
 struct Workspaces {
     rows: Mutex<HashMap<String, WorkspaceRecord>>,
     state_path: PathBuf,
+    unavailable: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -100,6 +95,7 @@ struct UndoInner {
 struct EditHistory {
     inner: Mutex<UndoInner>,
     state_path: PathBuf,
+    unavailable: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -114,26 +110,37 @@ pub struct Paths {
 impl Workspaces {
     fn load(state_path: PathBuf) -> Self {
         let timestamp = now();
-        let mut rows = fs::read(&state_path)
-            .ok()
-            .and_then(|payload| {
-                serde_json::from_slice::<HashMap<String, WorkspaceRecord>>(&payload).ok()
-            })
-            .unwrap_or_default();
+        let loaded =
+            read_optional_json::<HashMap<String, WorkspaceRecord>>(&state_path, 16 * 1024 * 1024);
+        let unavailable = loaded.is_err();
+        let mut rows = loaded.ok().flatten().unwrap_or_default();
         rows.retain(|_, row| {
             timestamp.saturating_sub(row.last_seen) <= WORKSPACE_TTL_SECONDS && row.root.is_dir()
         });
         let state = Self {
             rows: Mutex::new(rows),
             state_path,
+            unavailable: AtomicBool::new(unavailable),
         };
-        let _ = state.persist();
+        if unavailable {
+            eprintln!("warning: workspace history unavailable; original file preserved");
+        } else {
+            let _ = state.persist();
+        }
         state
     }
 
     fn persist(&self) -> Result<()> {
-        let payload = serde_json::to_vec_pretty(&*self.rows.lock())?;
-        atomic_write(&self.state_path, &payload)
+        let rows = self.rows.lock();
+        if self.unavailable.load(Ordering::Acquire) {
+            bail!("workspace storage unavailable; existing state preserved")
+        }
+        let result = atomic_write(&self.state_path, &serde_json::to_vec_pretty(&*rows)?);
+        if result.is_err() {
+            self.unavailable.store(true, Ordering::Release);
+            eprintln!("warning: workspace history could not be saved");
+        }
+        result
     }
 }
 
@@ -187,10 +194,9 @@ impl UndoRecordDisk {
 impl EditHistory {
     fn load(state_path: PathBuf) -> Self {
         let timestamp = now();
-        let rows = fs::read(&state_path)
-            .ok()
-            .and_then(|payload| serde_json::from_slice::<Vec<UndoRecordDisk>>(&payload).ok())
-            .unwrap_or_default();
+        let loaded = read_optional_json::<Vec<UndoRecordDisk>>(&state_path, 64 * 1024 * 1024);
+        let mut unavailable = loaded.is_err();
+        let rows = loaded.ok().flatten().unwrap_or_default();
         let mut inner = UndoInner::default();
         for record in rows {
             if timestamp.saturating_sub(record.created_at) > UNDO_TTL_SECONDS {
@@ -199,14 +205,21 @@ impl EditHistory {
             if let Some(record) = record.into_record() {
                 inner.stored_bytes = inner.stored_bytes.saturating_add(record.stored_bytes);
                 inner.rows.push_back(record);
+            } else {
+                unavailable = true;
             }
         }
         Self::prune_locked(&mut inner, timestamp);
         let state = Self {
             inner: Mutex::new(inner),
             state_path,
+            unavailable: AtomicBool::new(unavailable),
         };
-        let _ = state.persist();
+        if unavailable {
+            eprintln!("warning: undo history unavailable; original file preserved");
+        } else {
+            let _ = state.persist();
+        }
         state
     }
 
@@ -230,12 +243,20 @@ impl EditHistory {
     }
 
     fn persist_locked(&self, inner: &UndoInner) -> Result<()> {
+        if self.unavailable.load(Ordering::Acquire) {
+            bail!("undo history unavailable; existing state preserved")
+        }
         let rows = inner
             .rows
             .iter()
             .map(UndoRecordDisk::from_record)
             .collect::<Vec<_>>();
-        atomic_write(&self.state_path, &serde_json::to_vec_pretty(&rows)?)
+        let result = atomic_write(&self.state_path, &serde_json::to_vec_pretty(&rows)?);
+        if result.is_err() {
+            self.unavailable.store(true, Ordering::Release);
+            eprintln!("warning: undo history could not be saved");
+        }
+        result
     }
 
     fn persist(&self) -> Result<()> {
@@ -378,6 +399,9 @@ impl Paths {
         }
     }
     pub fn open_workspace(&self, value: &str, first_page_entries: Option<usize>) -> Result<Value> {
+        if self.workspaces.unavailable.load(Ordering::Acquire) {
+            bail!("workspace storage unavailable; existing state preserved")
+        }
         let requested = self.resolve(Some(value));
         self.require_read(&requested)?;
         if !requested.is_dir() {
@@ -392,7 +416,7 @@ impl Paths {
         let context = instructions::context(std::slice::from_ref(&root))?;
         let digest = context["digest"].as_str().unwrap_or("").to_string();
         let normalized = root.display().to_string().to_lowercase();
-        let id = hex::encode(Sha256::digest(normalized.as_bytes()))[..10].to_string();
+        let id = sha256(normalized.as_bytes())[..10].to_string();
         let timestamp = now();
         let mut rows = self.workspaces.rows.lock();
         rows.retain(|_, row| timestamp.saturating_sub(row.last_seen) <= WORKSPACE_TTL_SECONDS);
@@ -648,21 +672,7 @@ impl Paths {
                 format!("Path is not a file: {}", target.display()),
             ));
         }
-        let file = fs::File::open(&target)?;
-        let size = file.metadata()?.len();
-        if size > MAX_TEXT_BYTES as u64 {
-            bail!("File is larger than {MAX_TEXT_BYTES} bytes")
-        }
-        // The file can grow after the metadata check. Bound the actual read too,
-        // while retaining the original UTF-8/BOM, cursor and response semantics.
-        let mut payload = Vec::with_capacity(size as usize + 1);
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(file, MAX_TEXT_BYTES as u64 + 1),
-            &mut payload,
-        )?;
-        if payload.len() > MAX_TEXT_BYTES {
-            bail!("File is larger than {MAX_TEXT_BYTES} bytes")
-        }
+        let payload = read_bounded(&target, MAX_TEXT_BYTES)?;
         if payload.iter().take(8192).any(|b| *b == 0) {
             bail!("Binary files are not returned as text")
         }
@@ -700,7 +710,7 @@ impl Paths {
             }
         }
         let more = line_idx < total_lines;
-        let hash = hex::encode(Sha256::digest(selected.as_bytes()));
+        let hash = sha256(selected.as_bytes());
         self.attach_context(
             json!({"path":target.display().to_string(),"content":selected,"start_line":start_line.max(1),"start_char":start_char,"returned_lines":touched,"returned_chars":selected_chars,"total_lines":total_lines,"truncated":more,"next_start_line":if more{Some(line_idx+1)}else{None},"next_start_char":if more{Some(char_idx)}else{None},"content_sha256":hash,"size":payload.len()}),
             Some(value),
@@ -749,26 +759,41 @@ impl Paths {
         let target = self.resolve(Some(value));
         self.require_write(&target)?;
         self.require_context(&[value], std::slice::from_ref(&target), digest)?;
-        if fs::metadata(&target)?.len() > MAX_TEXT_BYTES as u64 {
-            bail!("File is larger than {MAX_TEXT_BYTES} bytes")
-        }
-        let payload = fs::read(&target)?;
-        let text = String::from_utf8(payload)?;
+        let text = String::from_utf8(read_bounded(&target, MAX_TEXT_BYTES)?)?;
         let occurrences = text.matches(old).count();
         if occurrences == 0 {
             bail!("Old text was not found")
         }
-        let updated = if count > 0 {
-            text.replacen(old, new, count)
+        let replacements = if count > 0 {
+            occurrences.min(count)
         } else {
-            text.replace(old, new)
+            occurrences
         };
-        let before = snapshot_before(std::slice::from_ref(&target))?;
+        let size = text
+            .len()
+            .checked_sub(replacements * old.len())
+            .and_then(|remaining| {
+                replacements
+                    .checked_mul(new.len())
+                    .and_then(|added| remaining.checked_add(added))
+            })
+            .context("replacement size overflow")?;
+        if size > MAX_TEXT_BYTES {
+            bail!("Content is larger than {MAX_TEXT_BYTES} bytes")
+        }
+        let updated = text.replacen(old, new, replacements);
+        if file_sha256(&target)? != Some(sha256(text.as_bytes())) {
+            bail!(
+                "File changed after replacement validation: {}",
+                target.display()
+            );
+        }
+        let before = vec![(target.clone(), Some(text.into_bytes()))];
         atomic_write(&target, updated.as_bytes())?;
         let undo_id = self.edits.record(before)?;
         let undo_available = undo_id.is_some();
         Ok(
-            json!({"path":target.display().to_string(),"replacements":if count>0{occurrences.min(count)}else{occurrences},"undo_id":undo_id,"undo_available":undo_available}),
+            json!({"path":target.display().to_string(),"replacements":replacements,"undo_id":undo_id,"undo_available":undo_available}),
         )
     }
     pub fn mkdir(&self, value: &str, parents: bool, digest: Option<&str>) -> Result<Value> {
@@ -927,7 +952,8 @@ impl Paths {
             .creation_flags_no_window();
         sanitize_env(&mut cmd);
         let mut child = cmd.spawn()?;
-        let pid = child.id().unwrap_or(0);
+        let job = ProcessJobObject::attach(child.id().unwrap_or(0)).ok();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut stdout = child
             .stdout
             .take()
@@ -971,16 +997,23 @@ impl Paths {
             }
             Ok::<(), std::io::Error>(())
         };
-        let timed_out = tokio::time::timeout(Duration::from_secs(60), read).await;
-        match timed_out {
-            Ok(value) => value?,
-            Err(_) => truncated = true,
-        }
-        if truncated {
-            terminate_tree(pid).await
-        }
-        let status = child.wait().await?;
-        let _ = tokio::time::timeout(Duration::from_secs(2), stderr_task).await;
+        let mut timed_out = match tokio::time::timeout_at(deadline, read).await {
+            Ok(value) => {
+                value?;
+                false
+            }
+            Err(_) => true,
+        };
+        let status = finish_limited_child(
+            &mut child,
+            job.as_ref(),
+            deadline,
+            truncated,
+            &mut timed_out,
+        )
+        .await?;
+        truncated |= timed_out;
+        drain_capture(stderr_task, Duration::from_secs(2)).await;
         let error = stderr.lock().tail(20_000);
         let mut inaccessible_warning = None;
         if !matches!(status.code(), Some(0 | 1)) && !truncated {
@@ -1120,7 +1153,7 @@ fn path_within(path: &Path, root: &Path) -> bool {
     path == root
         || path
             .strip_prefix(&root)
-            .is_some_and(|rest| rest.starts_with(['/', '\\']))
+            .is_some_and(|rest| root.ends_with(['/', '\\']) || rest.starts_with(['/', '\\']))
 }
 
 fn file_sha256(path: &Path) -> Result<Option<String>> {
@@ -1130,13 +1163,7 @@ fn file_sha256(path: &Path) -> Result<Option<String>> {
     if !path.is_file() {
         bail!("Undo history supports files only: {}", path.display())
     }
-    if fs::metadata(path)?.len() > MAX_TEXT_BYTES as u64 {
-        bail!(
-            "File is larger than {MAX_TEXT_BYTES} bytes: {}",
-            path.display()
-        )
-    }
-    Ok(Some(hex::encode(Sha256::digest(fs::read(path)?))))
+    Ok(Some(sha256(&read_bounded(path, MAX_TEXT_BYTES)?)))
 }
 
 fn snapshot_before(paths: &[PathBuf]) -> Result<Vec<(PathBuf, Option<Vec<u8>>)>> {
@@ -1150,13 +1177,7 @@ fn snapshot_before(paths: &[PathBuf]) -> Result<Vec<(PathBuf, Option<Vec<u8>>)>>
             if !path.is_file() {
                 bail!("Undo history supports files only: {}", path.display())
             }
-            if fs::metadata(path)?.len() > MAX_TEXT_BYTES as u64 {
-                bail!(
-                    "File is larger than {MAX_TEXT_BYTES} bytes: {}",
-                    path.display()
-                )
-            }
-            Some(fs::read(path)?)
+            Some(read_bounded(path, MAX_TEXT_BYTES)?)
         } else {
             None
         };
@@ -1167,6 +1188,9 @@ fn snapshot_before(paths: &[PathBuf]) -> Result<Vec<(PathBuf, Option<Vec<u8>>)>>
 
 impl EditHistory {
     fn record(&self, before: Vec<(PathBuf, Option<Vec<u8>>)>) -> Result<Option<String>> {
+        if self.unavailable.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let stored_bytes = before
             .iter()
             .filter_map(|(_, content)| content.as_ref().map(Vec::len))
@@ -1183,11 +1207,7 @@ impl EditHistory {
             });
         }
         if changes.iter().all(|change| {
-            change
-                .before
-                .as_ref()
-                .map(|content| hex::encode(Sha256::digest(content)))
-                == change.after_sha256
+            change.before.as_ref().map(|content| sha256(content)) == change.after_sha256
         }) {
             return Ok(None);
         }
@@ -1211,15 +1231,19 @@ impl EditHistory {
         inner.stored_bytes += stored_bytes;
         inner.rows.push_back(record);
         Self::prune_locked(&mut inner, now());
-        let _ = self.persist_locked(&inner);
-        Ok(Some(id))
+        // The edit has already happened. Do not falsely advertise durable undo
+        // or turn a successful edit into a retryable failure.
+        Ok(self.persist_locked(&inner).is_ok().then_some(id))
     }
 
     fn undo(&self, edit_id: Option<&str>, digest: Option<&str>) -> Result<Value> {
+        if self.unavailable.load(Ordering::Acquire) {
+            bail!("undo history unavailable; existing state preserved")
+        }
         let record = {
             let mut inner = self.inner.lock();
             Self::prune_locked(&mut inner, now());
-            let _ = self.persist_locked(&inner);
+            self.persist_locked(&inner)?;
             if let Some(edit_id) = edit_id {
                 inner
                     .rows
@@ -1270,17 +1294,28 @@ impl EditHistory {
             Ok(())
         })();
         if let Err(error) = restored {
+            let mut failures = Vec::new();
             for (path, content) in rollback {
-                match content {
-                    Some(content) => {
-                        let _ = atomic_write(&path, &content);
-                    }
+                let result = match content {
+                    Some(content) => atomic_write(&path, &content),
                     None => {
                         if path_lexists(&path) {
-                            let _ = fs::remove_file(path);
+                            fs::remove_file(&path).map_err(anyhow::Error::from)
+                        } else {
+                            Ok(())
                         }
                     }
+                };
+                if let Err(rollback_error) = result {
+                    failures.push(format!("{}: {rollback_error}", path.display()));
                 }
+            }
+            if !failures.is_empty() {
+                self.unavailable.store(true, Ordering::Release);
+                bail!(
+                    "Undo failed ({error}); rollback incomplete ({}); existing history preserved",
+                    failures.join("; ")
+                )
             }
             bail!("Undo failed and the current state was restored: {error}")
         }
@@ -1300,6 +1335,9 @@ impl EditHistory {
     }
 
     fn paths(&self, edit_id: Option<&str>) -> Result<Vec<PathBuf>> {
+        if self.unavailable.load(Ordering::Acquire) {
+            bail!("undo history unavailable; existing state preserved")
+        }
         let mut inner = self.inner.lock();
         Self::prune_locked(&mut inner, now());
         let record = if let Some(edit_id) = edit_id {
@@ -1564,839 +1602,54 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 #[cfg(test)]
-fn bounded(value: &str, max: usize) -> (String, bool, usize) {
-    bounded_edges(value, value, value.chars().count(), max)
-}
-fn bounded_edges(head: &str, tail: &str, total: usize, max: usize) -> (String, bool, usize) {
-    if total <= max {
-        return (head.chars().take(total).collect(), false, 0);
-    }
-    let mut omitted = total;
-    let mut marker = String::new();
-    let (mut head_chars, mut tail_chars) = (0, 0);
-    for _ in 0..4 {
-        marker = format!("\n...[webjk: output truncated; omitted {omitted} chars]...\n");
-        if marker.chars().count() >= max {
-            return (marker.chars().take(max).collect(), true, total);
-        }
-        let budget = max - marker.chars().count();
-        head_chars = budget * 2 / 3;
-        tail_chars = budget - head_chars;
-        let updated = total - head_chars - tail_chars;
-        if updated == omitted {
-            break;
-        }
-        omitted = updated;
-    }
-    let beginning: String = head.chars().take(head_chars).collect();
-    let ending: String = tail
-        .chars()
-        .rev()
-        .take(tail_chars)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    (format!("{beginning}{marker}{ending}"), true, omitted)
-}
-struct LimitedOutput {
-    code: i32,
-    stdout: String,
-    stderr: String,
-    truncated: bool,
-    timed_out: bool,
-}
-
-async fn command_limited(
-    program: &str,
-    args: &[&str],
-    max: usize,
-    timeout: u64,
-) -> Result<LimitedOutput> {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .creation_flags_no_window();
-    sanitize_env(&mut command);
-    let mut child = command.spawn()?;
-    let pid = child.id().unwrap_or(0);
-    let mut stdout = child
-        .stdout
-        .take()
-        .context("command stdout pipe was not created")?;
-    let stderr = Arc::new(Mutex::new(Capture::new(0, 20_000)));
-    let stderr_task = spawn_capture(child.stderr.take(), stderr.clone(), "");
-    let mut text = String::new();
-    let mut chars = 0usize;
-    let mut truncated = false;
-    let read = async {
-        let mut buffer = [0u8; 8192];
-        let mut decoder = Utf8StreamDecoder::default();
-        loop {
-            let count = stdout.read(&mut buffer).await?;
-            if count == 0 {
-                for ch in decoder.finish().chars() {
-                    if chars >= max {
-                        truncated = true;
-                        return Ok::<(), std::io::Error>(());
-                    }
-                    text.push(ch);
-                    chars += 1;
-                }
-                break;
-            }
-            for ch in decoder.push(&buffer[..count]).chars() {
-                if chars >= max {
-                    truncated = true;
-                    return Ok::<(), std::io::Error>(());
-                }
-                text.push(ch);
-                chars += 1;
-            }
-        }
-        Ok::<(), std::io::Error>(())
-    };
-    let timed_out = match tokio::time::timeout(Duration::from_secs(timeout), read).await {
-        Ok(value) => {
-            value?;
-            false
-        }
-        Err(_) => true,
-    };
-    if truncated || timed_out {
-        terminate_tree(pid).await;
-    }
-    let status = child.wait().await?;
-    let _ = tokio::time::timeout(Duration::from_secs(2), stderr_task).await;
-    let stderr = stderr.lock().tail(20_000);
-    Ok(LimitedOutput {
-        code: status.code().unwrap_or(-1),
-        stdout: text,
-        stderr,
-        truncated,
-        timed_out,
-    })
-}
-
-async fn git_piece(
-    repo: &str,
-    args: &[&str],
-    remaining: &mut usize,
-    any: &mut bool,
-) -> Result<String> {
-    if *remaining == 0 {
-        *any = true;
-        return Ok(String::new());
-    }
-    let mut full = vec!["-C", repo];
-    full.extend_from_slice(args);
-    let result = command_limited("git", &full, *remaining, 30).await?;
-    if result.timed_out {
-        bail!("git {} timed out", args.join(" "));
-    }
-    if result.code != 0 && !result.truncated {
-        bail!(
-            "{}",
-            if result.stderr.trim().is_empty() {
-                format!("git {} failed", args.join(" "))
-            } else {
-                result.stderr.trim().to_string()
-            }
-        );
-    }
-    let used = result.stdout.chars().count();
-    *remaining = (*remaining).saturating_sub(used);
-    *any |= result.truncated;
-    Ok(result.stdout)
-}
-
-trait NoWindow {
-    fn creation_flags_no_window(&mut self) -> &mut Self;
-}
-impl NoWindow for Command {
-    fn creation_flags_no_window(&mut self) -> &mut Self {
-        #[cfg(windows)]
-        {
-            self.creation_flags(0x08000000);
-        }
-        self
-    }
-}
-
-#[derive(Default)]
-struct Utf8StreamDecoder {
-    pending: Vec<u8>,
-}
-impl Utf8StreamDecoder {
-    fn push(&mut self, bytes: &[u8]) -> String {
-        self.pending.extend_from_slice(bytes);
-        let mut output = String::new();
-        loop {
-            match std::str::from_utf8(&self.pending) {
-                Ok(text) => {
-                    output.push_str(text);
-                    self.pending.clear();
-                    break;
-                }
-                Err(error) => {
-                    let valid = error.valid_up_to();
-                    if valid > 0 {
-                        output.push_str(unsafe {
-                            std::str::from_utf8_unchecked(&self.pending[..valid])
-                        });
-                        self.pending.drain(..valid);
-                    }
-                    match error.error_len() {
-                        Some(length) => {
-                            output.push('\u{fffd}');
-                            self.pending.drain(..length);
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-        output
-    }
-
-    fn finish(&mut self) -> String {
-        let output = String::from_utf8_lossy(&self.pending).into_owned();
-        self.pending.clear();
-        output
-    }
-}
-
-struct Capture {
-    head: String,
-    head_chars: usize,
-    tail: VecDeque<char>,
-    total: usize,
-    head_limit: usize,
-    tail_limit: usize,
-    spill_path: Option<PathBuf>,
-    spill_threshold: usize,
-    spill_file: Option<fs::File>,
-    complete: String,
-    spill_failed: bool,
-}
-impl Capture {
-    fn new(head_limit: usize, tail_limit: usize) -> Self {
-        Self {
-            head: String::new(),
-            head_chars: 0,
-            tail: VecDeque::new(),
-            total: 0,
-            head_limit,
-            tail_limit,
-            spill_path: None,
-            spill_threshold: usize::MAX,
-            spill_file: None,
-            complete: String::new(),
-            spill_failed: false,
-        }
-    }
-    fn with_spill(mut self, path: PathBuf, threshold: usize) -> Self {
-        self.spill_path = Some(path);
-        self.spill_threshold = threshold.max(1);
-        self
-    }
-    fn append(&mut self, text: &str) {
-        if let Some(path) = self.spill_path.as_ref()
-            && !self.spill_failed
-        {
-            if let Some(file) = self.spill_file.as_mut() {
-                if file.write_all(text.as_bytes()).is_err() {
-                    self.spill_failed = true;
-                }
-            } else {
-                self.complete.push_str(text);
-                if self.total + text.chars().count() > self.spill_threshold {
-                    let opened = path
-                        .parent()
-                        .map(fs::create_dir_all)
-                        .transpose()
-                        .and_then(|_| fs::File::create(path));
-                    match opened {
-                        Ok(mut file) => {
-                            if file.write_all(self.complete.as_bytes()).is_ok() {
-                                self.complete.clear();
-                                self.spill_file = Some(file);
-                            } else {
-                                self.spill_failed = true;
-                            }
-                        }
-                        Err(_) => self.spill_failed = true,
-                    }
-                }
-            }
-        }
-        for ch in text.chars() {
-            self.total += 1;
-            if self.head_chars < self.head_limit {
-                self.head.push(ch);
-                self.head_chars += 1
-            }
-            if self.tail_limit > 0 {
-                self.tail.push_back(ch);
-                if self.tail.len() > self.tail_limit {
-                    self.tail.pop_front();
-                }
-            }
-        }
-    }
-    fn render(&self, max: usize) -> (String, bool, usize) {
-        let tail = self.tail.iter().collect::<String>();
-        bounded_edges(&self.head, &tail, self.total, max)
-    }
-    fn tail(&self, max: usize) -> String {
-        self.tail
-            .iter()
-            .rev()
-            .take(max)
-            .copied()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect()
-    }
-    fn since(&self, cursor: Option<usize>, max: usize) -> (String, usize, usize, bool) {
-        let tail_start = self.total.saturating_sub(self.tail.len());
-        let requested = cursor.unwrap_or(0);
-        let dropped = tail_start.saturating_sub(requested);
-        let start = requested.max(tail_start).min(self.total);
-        let available = self.total.saturating_sub(start);
-        let take = available.min(max);
-        let output = self
-            .tail
-            .iter()
-            .skip(start.saturating_sub(tail_start))
-            .take(take)
-            .collect::<String>();
-        let next = start + take;
-        (
-            compress_repeated_lines(&output),
-            next,
-            dropped,
-            next < self.total,
-        )
-    }
-    fn artifact_path(&mut self, force: bool) -> Option<String> {
-        if self.spill_failed {
-            return None;
-        }
-        if force && self.spill_file.is_none() && !self.complete.is_empty() {
-            let path = self.spill_path.as_ref()?;
-            if path.parent().map(fs::create_dir_all).transpose().is_err() {
-                self.spill_failed = true;
-                return None;
-            }
-            match fs::File::create(path)
-                .and_then(|mut file| file.write_all(self.complete.as_bytes()).map(|_| file))
-            {
-                Ok(file) => {
-                    self.complete.clear();
-                    self.spill_file = Some(file);
-                }
-                Err(_) => {
-                    self.spill_failed = true;
-                    return None;
-                }
-            }
-        }
-        if let Some(file) = self.spill_file.as_mut() {
-            let _ = file.flush();
-            return self
-                .spill_path
-                .as_ref()
-                .map(|path| path.display().to_string());
-        }
-        None
-    }
-}
-
-fn compress_repeated_lines(value: &str) -> String {
-    fn append_run(output: &mut String, line: &str, count: usize) {
-        if count <= 1 {
-            output.push_str(line);
-            return;
-        }
-        let body = line.trim_end_matches(['\r', '\n']);
-        let ending = &line[body.len()..];
-        output.push_str(body);
-        let _ = write!(output, " [webjk: ×{count}]");
-        output.push_str(ending);
-    }
-    let mut output = String::with_capacity(value.len());
-    let mut previous: Option<&str> = None;
-    let mut count = 0usize;
-    for line in value.split_inclusive('\n') {
-        if previous == Some(line) {
-            count += 1;
-        } else {
-            if let Some(previous) = previous {
-                append_run(&mut output, previous, count);
-            }
-            previous = Some(line);
-            count = 1;
-        }
-    }
-    if let Some(previous) = previous {
-        append_run(&mut output, previous, count);
-    }
-    output
-}
-
-#[cfg(windows)]
-struct ProcessJobObject {
-    handle: OwnedHandle,
-}
-
-#[cfg(windows)]
-impl ProcessJobObject {
-    fn attach(pid: u32) -> Result<Self> {
-        use windows_sys::Win32::System::{
-            JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                SetInformationJobObject,
-            },
-            Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
-        };
-        if pid == 0 {
-            bail!("cannot attach a zero process id to a Job Object")
-        }
-        let raw_job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if raw_job.is_null() {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw_job as _) };
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let configured = unsafe {
-            SetInformationJobObject(
-                handle.as_raw_handle() as _,
-                JobObjectExtendedLimitInformation,
-                &limits as *const _ as *const core::ffi::c_void,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if configured == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let raw_process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
-        if raw_process.is_null() {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let process = unsafe { OwnedHandle::from_raw_handle(raw_process as _) };
-        let assigned = unsafe {
-            AssignProcessToJobObject(handle.as_raw_handle() as _, process.as_raw_handle() as _)
-        };
-        if assigned == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(Self { handle })
-    }
-
-    fn terminate(&self) -> bool {
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        unsafe { TerminateJobObject(self.handle.as_raw_handle() as _, 1) != 0 }
-    }
-}
-
-#[cfg(not(windows))]
-struct ProcessJobObject;
-
-#[cfg(not(windows))]
-impl ProcessJobObject {
-    fn attach(_pid: u32) -> Result<Self> {
-        Ok(Self)
-    }
-    fn terminate(&self) -> bool {
-        false
-    }
-}
-
-pub struct ProcessJob {
-    pub id: String,
-    pub pid: u32,
-    pub command: String,
-    pub cwd: String,
-    pub started_at: u64,
-    pub child: tokio::sync::Mutex<Child>,
-    output: Arc<Mutex<Capture>>,
-    ended_at: Mutex<Option<u64>>,
-    stopped: Mutex<bool>,
-    job_object: Option<ProcessJobObject>,
-}
-pub struct Processes {
-    jobs: Mutex<HashMap<String, Arc<ProcessJob>>>,
-    output_dir: PathBuf,
-}
-impl Processes {
-    pub fn new(output_dir: PathBuf) -> Self {
-        let _ = fs::create_dir_all(&output_dir);
-        let result = Self {
-            jobs: Mutex::new(HashMap::new()),
-            output_dir,
-        };
-        result.cleanup_output_files();
-        result
-    }
-    fn artifact(&self, id: &str, stream: &str) -> PathBuf {
-        self.output_dir.join(format!("{id}-{stream}.log"))
-    }
-    fn cleanup_output_files(&self) {
-        let Ok(entries) = fs::read_dir(&self.output_dir) else {
-            return;
-        };
-        let mut files = entries
-            .flatten()
-            .filter_map(|entry| {
-                let metadata = entry.metadata().ok()?;
-                metadata.is_file().then(|| {
-                    (
-                        entry.path(),
-                        metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-        files.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
-        let cutoff = std::time::SystemTime::now()
-            .checked_sub(Duration::from_secs(7 * 86_400))
-            .unwrap_or(std::time::UNIX_EPOCH);
-        for (index, (path, modified)) in files.into_iter().enumerate() {
-            if index >= 128 || modified < cutoff {
-                let _ = fs::remove_file(path);
-            }
-        }
-    }
-    pub async fn run(&self, command: &str, cwd: &Path, timeout: u64, max: usize) -> Result<Value> {
-        if !cwd.is_dir() {
-            bail!("{} is not a directory", cwd.display())
-        }
-        let output_limit = max.clamp(1000, MAX_TOOL_OUTPUT);
-        let started = Instant::now();
-        let mut child = powershell(command, cwd)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let pid = child.id().unwrap_or(0);
-        let job_object = ProcessJobObject::attach(pid).ok();
-        let process_isolation = if job_object.is_some() {
-            "job_object"
-        } else {
-            "process_tree_fallback"
-        };
-        let run_id = Uuid::new_v4().simple().to_string();
-        let stdout = Arc::new(Mutex::new(
-            Capture::new(output_limit, output_limit)
-                .with_spill(self.artifact(&run_id, "stdout"), output_limit),
-        ));
-        let stderr = Arc::new(Mutex::new(
-            Capture::new(output_limit, output_limit)
-                .with_spill(self.artifact(&run_id, "stderr"), output_limit),
-        ));
-        let stdout_task = spawn_capture(child.stdout.take(), stdout.clone(), "");
-        let stderr_task = spawn_capture(child.stderr.take(), stderr.clone(), "");
-        let wait =
-            tokio::time::timeout(Duration::from_secs(timeout.clamp(1, 3600)), child.wait()).await;
-        let (timed_out, return_code) = match wait {
-            Ok(status) => (false, status?.code()),
-            Err(_) => {
-                terminate_managed_tree(pid, job_object.as_ref()).await;
-                let _ = child.wait().await;
-                (true, None)
-            }
-        };
-        let _ = tokio::time::timeout(Duration::from_secs(5), stdout_task).await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), stderr_task).await;
-        let mut out = stdout.lock();
-        let mut err = stderr.lock();
-        let stdout_chars = out.total;
-        let stderr_chars = err.total;
-        let mut stdout_budget = stdout_chars.min(if stderr_chars > 0 {
-            output_limit / 2
-        } else {
-            output_limit
-        });
-        let mut stderr_budget = stderr_chars.min(output_limit - stdout_budget);
-        let mut remaining = output_limit - stdout_budget - stderr_budget;
-        let extra = remaining.min(stdout_chars - stdout_budget);
-        stdout_budget += extra;
-        remaining -= extra;
-        stderr_budget += remaining.min(stderr_chars - stderr_budget);
-        let (raw_stdout, stdout_truncated, stdout_omitted) = out.render(stdout_budget);
-        let (raw_stderr, stderr_truncated, stderr_omitted) = err.render(stderr_budget);
-        let raw_returned_chars = raw_stdout.chars().count() + raw_stderr.chars().count();
-        let returned_stdout = compress_repeated_lines(&raw_stdout);
-        let returned_stderr = compress_repeated_lines(&raw_stderr);
-        let output_compressed =
-            returned_stdout.chars().count() + returned_stderr.chars().count() < raw_returned_chars;
-        let stdout_artifact_path = out.artifact_path(stdout_truncated);
-        let stderr_artifact_path = err.artifact_path(stderr_truncated);
-        Ok(
-            json!({"cwd":cwd.display().to_string(),"command":command,"return_code":return_code,"timed_out":timed_out,"duration_ms":started.elapsed().as_millis(),"process_isolation":process_isolation,"stdout":returned_stdout,"stderr":returned_stderr,"stdout_chars":stdout_chars,"stderr_chars":stderr_chars,"returned_output_chars":returned_stdout.chars().count()+returned_stderr.chars().count(),"stdout_truncated":stdout_truncated,"stderr_truncated":stderr_truncated,"stdout_omitted_chars":stdout_omitted,"stderr_omitted_chars":stderr_omitted,"output_truncated":stdout_truncated||stderr_truncated,"output_compressed":output_compressed,"stdout_artifact_path":stdout_artifact_path,"stderr_artifact_path":stderr_artifact_path}),
-        )
-    }
-    pub fn start(&self, command: &str, cwd: &Path) -> Result<Value> {
-        if !cwd.is_dir() {
-            bail!("{} is not a directory", cwd.display())
-        }
-        self.cleanup_stale();
-        let mut child = powershell(command, cwd)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let pid = child.id().unwrap_or(0);
-        let job_object = ProcessJobObject::attach(pid).ok();
-        let id = Uuid::new_v4().simple().to_string();
-        let output = Arc::new(Mutex::new(
-            Capture::new(0, PROCESS_TAIL_LIMIT)
-                .with_spill(self.artifact(&id, "combined"), PROCESS_TAIL_LIMIT),
-        ));
-        spawn_capture(child.stdout.take(), output.clone(), "");
-        spawn_capture(child.stderr.take(), output.clone(), "[stderr] ");
-        let job = Arc::new(ProcessJob {
-            id: id.clone(),
-            pid,
-            command: command.into(),
-            cwd: cwd.display().to_string(),
-            started_at: now(),
-            child: tokio::sync::Mutex::new(child),
-            output,
-            ended_at: Mutex::new(None),
-            stopped: Mutex::new(false),
-            job_object,
-        });
-        self.jobs.lock().insert(id.clone(), job.clone());
-        Ok(job_row(&job, None))
-    }
-    pub async fn status(&self, id: &str, tail: usize, cursor: Option<usize>) -> Result<Value> {
-        let job = self
-            .jobs
-            .lock()
-            .get(id)
-            .cloned()
-            .context("unknown process_id")?;
-        let mut child = job.child.lock().await;
-        let code = child.try_wait()?.and_then(|s| s.code());
-        if code.is_some() && job.ended_at.lock().is_none() {
-            *job.ended_at.lock() = Some(now())
-        }
-        let mut row = job_row(&job, code);
-        let mut output = job.output.lock();
-        let (text, next_cursor, dropped, truncated) =
-            output.since(cursor, tail.clamp(1000, MAX_TOOL_OUTPUT));
-        let artifact_path = output.artifact_path(false);
-        let object = row.as_object_mut().unwrap();
-        object.insert("output".into(), json!(text));
-        object.insert("output_cursor".into(), json!(cursor));
-        object.insert("next_output_cursor".into(), json!(next_cursor));
-        object.insert("output_dropped_chars".into(), json!(dropped));
-        object.insert("output_truncated".into(), json!(truncated || dropped > 0));
-        object.insert("output_artifact_path".into(), json!(artifact_path));
-        Ok(row)
-    }
-    pub async fn list(&self) -> Value {
-        let jobs: Vec<_> = self.jobs.lock().values().cloned().collect();
-        let mut rows = Vec::new();
-        for j in jobs {
-            if let Ok(v) = self.status(&j.id, 2000, None).await {
-                rows.push(v)
-            }
-        }
-        rows.sort_by_key(|row| std::cmp::Reverse(row["started_at"].as_u64().unwrap_or(0)));
-        self.cleanup_stale();
-        json!({"processes":rows})
-    }
-    pub async fn stop(&self, id: &str) -> Result<Value> {
-        let job = self
-            .jobs
-            .lock()
-            .get(id)
-            .cloned()
-            .context("unknown process_id")?;
-        let mut child = job.child.lock().await;
-        if child.try_wait()?.is_none() {
-            terminate_managed_tree(job.pid, job.job_object.as_ref()).await;
-            let _ = child.wait().await;
-            *job.stopped.lock() = true;
-            *job.ended_at.lock() = Some(now())
-        } else if job.ended_at.lock().is_none() {
-            *job.ended_at.lock() = Some(now())
-        }
-        Ok(job_row(&job, child.try_wait()?.and_then(|s| s.code())))
-    }
-    pub fn count(&self) -> usize {
-        self.jobs
-            .lock()
-            .values()
-            .filter(|j| {
-                j.child
-                    .try_lock()
-                    .is_ok_and(|mut c| c.try_wait().ok().flatten().is_none())
-            })
-            .count()
-    }
-    pub async fn shutdown(&self) {
-        let jobs: Vec<_> = self.jobs.lock().values().cloned().collect();
-        for job in jobs {
-            let mut child = job.child.lock().await;
-            if child.try_wait().ok().flatten().is_none() {
-                terminate_managed_tree(job.pid, job.job_object.as_ref()).await;
-                let _ = child.wait().await;
-            }
-        }
-    }
-    fn cleanup_stale(&self) {
-        let cutoff = now().saturating_sub(3600);
-        self.jobs
-            .lock()
-            .retain(|_, job| job.ended_at.lock().is_none_or(|ended| ended >= cutoff));
-    }
-}
-fn job_row(job: &ProcessJob, code: Option<i32>) -> Value {
-    let stopped = *job.stopped.lock();
-    json!({"process_id":job.id,"command":job.command,"cwd":job.cwd,"pid":job.pid,"process_isolation":if job.job_object.is_some(){"job_object"}else{"process_tree_fallback"},"status":if stopped{"stopped"}else if code.is_none(){"running"}else if code==Some(0){"completed"}else{"failed"},"return_code":code,"started_at":job.started_at,"ended_at":*job.ended_at.lock()})
-}
-fn spawn_capture<R>(
-    stream: Option<R>,
-    capture: Arc<Mutex<Capture>>,
-    prefix: &'static str,
-) -> tokio::task::JoinHandle<()>
-where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        if let Some(mut stream) = stream {
-            let mut buf = vec![0u8; 65_536].into_boxed_slice();
-            let mut decoder = Utf8StreamDecoder::default();
-            loop {
-                match stream.read(&mut buf).await {
-                    Ok(0) => {
-                        let text = decoder.finish();
-                        if !text.is_empty() {
-                            if !prefix.is_empty() {
-                                capture.lock().append(prefix)
-                            }
-                            capture.lock().append(&text)
-                        }
-                        break;
-                    }
-                    Err(_) => break,
-                    Ok(n) => {
-                        let text = decoder.push(&buf[..n]);
-                        if !text.is_empty() {
-                            if !prefix.is_empty() {
-                                capture.lock().append(prefix)
-                            }
-                            capture.lock().append(&text)
-                        }
-                    }
-                }
-            }
-        }
-    })
-}
-async fn terminate_managed_tree(pid: u32, job_object: Option<&ProcessJobObject>) {
-    if job_object.is_some_and(ProcessJobObject::terminate) {
-        return;
-    }
-    terminate_tree(pid).await;
-}
-
-async fn terminate_tree(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill.exe")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags_no_window()
-            .output()
-            .await;
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output()
-            .await;
-    }
-}
-fn powershell(command: &str, cwd: &Path) -> Command {
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        command,
-    ])
-    .current_dir(cwd)
-    .kill_on_drop(true)
-    .creation_flags_no_window();
-    sanitize_env(&mut cmd);
-    cmd
-}
-fn sanitize_env(cmd: &mut Command) {
-    for (k, _) in env::vars() {
-        if blocked_env_name(&k) {
-            cmd.env_remove(k);
-        }
-    }
-}
-fn blocked_env_name(name: &str) -> bool {
-    static SENSITIVE: OnceLock<regex::Regex> = OnceLock::new();
-    let upper = name.to_ascii_uppercase();
-    let injection = [
-        "BASH_ENV",
-        "ENV",
-        "GIT_ASKPASS",
-        "NODE_OPTIONS",
-        "PROMPT_COMMAND",
-        "PYTHONHOME",
-        "PYTHONINSPECT",
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "RUBYOPT",
-        "SSH_ASKPASS",
-    ];
-    let prefixes = [
-        "MCP_",
-        "OPENAI_",
-        "ANTHROPIC_",
-        "GEMINI_",
-        "GOOGLE_",
-        "GITHUB_",
-        "GH_",
-        "AWS_",
-        "AZURE_",
-        "CLOUDFLARE_",
-        "TELEGRAM_",
-        "TAILSCALE_",
-    ];
-    injection.contains(&upper.as_str())||SENSITIVE.get_or_init(||regex::Regex::new(r"(^|_)(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|AUTH|COOKIE|CREDENTIAL|PRIVATE_?KEY|ACCESS_?KEY|CLIENT_?SECRET)($|_)").unwrap()).is_match(&upper)||prefixes.iter().any(|p|upper.starts_with(p))
-}
-pub fn environment_self_check() -> bool {
-    !blocked_env_name("WEBJK_SAFE_VALUE")
-        && blocked_env_name("OPENAI_API_KEY")
-        && blocked_env_name("NODE_OPTIONS")
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn root_path_containment_includes_volume_children_not_sibling_prefixes() {
+        let path = env::temp_dir();
+        let root = path.ancestors().last().unwrap();
+        assert!(path_within(&path, root));
+        assert!(!path_within(
+            &path.join("folder-other"),
+            &path.join("folder")
+        ));
+        assert!(path_within(
+            &path.join("folder").join("file"),
+            &path.join("folder")
+        ));
+    }
+
+    #[test]
+    fn corrupted_workspace_and_undo_state_are_never_overwritten() -> Result<()> {
+        let root = env::temp_dir().join(format!("webjk-history-corrupt-{}", Uuid::new_v4()));
+        let state = root.join("state");
+        fs::create_dir_all(&state)?;
+        fs::write(state.join("workspaces.json"), b"{corrupted")?;
+        fs::write(state.join("undo.json"), b"[corrupted")?;
+        let paths = Paths::new(root.clone(), &root, state.clone());
+        assert!(paths.open_workspace(root.to_str().unwrap(), None).is_err());
+        let result = paths.write_text("note.txt", "preserved", false, None)?;
+        assert_eq!(result["undo_available"], false);
+        assert!(paths.undo_edit(None, None).is_err());
+        assert_eq!(fs::read(state.join("workspaces.json"))?, b"{corrupted");
+        assert_eq!(fs::read(state.join("undo.json"))?, b"[corrupted");
+        assert_eq!(fs::read(root.join("note.txt"))?, b"preserved");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_rejects_oversized_result_before_writing() -> Result<()> {
+        let root = env::temp_dir().join(format!("webjk-replace-limit-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let paths = Paths::new(root.clone(), &root, root.join("state"));
+        let before = "a".repeat(MAX_TEXT_BYTES / 2 + 1);
+        fs::write(root.join("text.txt"), before.as_bytes())?;
+        assert!(paths.replace_text("text.txt", "a", "bb", 0, None).is_err());
+        assert_eq!(fs::read(root.join("text.txt"))?, before.as_bytes());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
     #[test]
     fn bounds_include_marker_inside_limit() {
         let source = "a".repeat(3000);

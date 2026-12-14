@@ -1,4 +1,4 @@
-use crate::config::atomic_write;
+use crate::storage::atomic_write;
 use axum::body::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};

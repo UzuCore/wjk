@@ -1,4 +1,4 @@
-use crate::{config::atomic_write, state::now};
+use crate::{state::now, storage::atomic_write};
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};

@@ -200,6 +200,14 @@ namespace WebJku
             return new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart);
         }
 
+        internal static bool NeedsRestart(Version installed, Version loadedUi, string runningServer)
+        {
+            var ui = new Version(loadedUi.Major, loadedUi.Minor, Math.Max(0, loadedUi.Build));
+            Version server;
+            return installed > ui ||
+                (Version.TryParse(runningServer, out server) && installed > server);
+        }
+
         private static void CheckPath(string path)
         {
             var full = Path.GetFullPath(path);
@@ -209,15 +217,6 @@ namespace WebJku
                     (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("Update destination uses a reparse point");
                 full = Path.GetDirectoryName(full);
-            }
-        }
-
-        private static void DurableWrite(string path, byte[] bytes)
-        {
-            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                stream.Write(bytes, 0, bytes.Length);
-                stream.Flush(true);
             }
         }
 
@@ -279,7 +278,7 @@ namespace WebJku
                     }
                     throw;
                 }
-                DurableWrite(Path.Combine(Stage, "rolled-back.txt"), Encoding.UTF8.GetBytes(Version.ToString(3)));
+                AtomicFile.WriteNew(Path.Combine(Stage, "rolled-back.txt"), Encoding.UTF8.GetBytes(Version.ToString(3)));
             }
         }
 
@@ -361,16 +360,16 @@ namespace WebJku
                 int i = items.Count;
                 string staged = Path.Combine(stage, "new-" + i + "-" + Path.GetFileName(pair.Key));
                 string backup = Path.Combine(stage, "old-" + i + "-" + Path.GetFileName(pair.Key));
-                DurableWrite(staged, files[pair.Value]);
+                AtomicFile.WriteNew(staged, files[pair.Value]);
                 if ((pair.Value == "webjku.exe" || pair.Value == "wejksv.exe") && DiskVersion(staged) != release.Version)
                     throw new InvalidDataException("Executable file version mismatch");
                 items.Add(new Item { Destination = pair.Key, Staged = staged, Backup = backup,
                     BeforeHash = File.Exists(pair.Key) ? Hash(File.ReadAllBytes(pair.Key)) : null,
                     AfterHash = Hash(files[pair.Value]) });
             }
-            DurableWrite(Path.Combine(stage, "update-plan.json"), Encoding.UTF8.GetBytes(Json.CreateSerializer().Serialize(
+            AtomicFile.WriteNew(Path.Combine(stage, "update-plan.json"), Encoding.UTF8.GetBytes(Json.CreateSerializer().Serialize(
                 items.Select(i => new { path = i.Destination, previous = i.Backup, before = i.BeforeHash, after = i.AfterHash }).ToArray())));
-            Swap(items, () => DurableWrite(Path.Combine(stage, "applied.txt"), Encoding.UTF8.GetBytes(release.Version.ToString(3))));
+            Swap(items, () => AtomicFile.WriteNew(Path.Combine(stage, "applied.txt"), Encoding.UTF8.GetBytes(release.Version.ToString(3))));
             return new Installation { Stage = stage, Version = release.Version, Items = items };
         }
 

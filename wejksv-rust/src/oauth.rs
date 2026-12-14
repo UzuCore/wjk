@@ -1,7 +1,8 @@
 use crate::{
     AppState,
-    config::{Config, atomic_write},
+    config::Config,
     state::now,
+    storage::{atomic_write, read_optional_json, sha256},
 };
 use anyhow::{Result, bail};
 use axum::{
@@ -21,7 +22,14 @@ use parking_lot::Mutex;
 use rand::RngCore;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use subtle::ConstantTimeEq;
 use url::Url;
 
@@ -53,7 +61,7 @@ struct Code {
 pub struct OAuth {
     path: PathBuf,
     data: Mutex<Value>,
-    persistence: Mutex<()>,
+    unavailable: AtomicBool,
     pending: Mutex<HashMap<String, Pending>>,
     codes: Mutex<HashMap<String, Code>>,
     pub public_endpoint: String,
@@ -65,7 +73,7 @@ fn empty() -> Value {
     json!({"version":1,"clients":{},"access_tokens":{},"refresh_tokens":{}})
 }
 fn hash(value: &str) -> String {
-    hex::encode(Sha256::digest(value.as_bytes()))
+    sha256(value.as_bytes())
 }
 fn token(prefix: &str) -> String {
     let mut bytes = [0u8; 32];
@@ -76,14 +84,8 @@ fn token(prefix: &str) -> String {
 impl OAuth {
     pub fn load(config: &Config) -> Result<Self> {
         let path = config.data_dir.join("webjk.oauth.json");
-        let data = if path.exists() {
-            if fs::metadata(&path)?.len() > MAX_OAUTH_STORE_BYTES {
-                bail!("OAuth state file is larger than {MAX_OAUTH_STORE_BYTES} bytes")
-            }
-            serde_json::from_slice(&fs::read(&path)?)?
-        } else {
-            empty()
-        };
+        let data = read_optional_json::<Value>(&path, MAX_OAUTH_STORE_BYTES as usize)?
+            .unwrap_or_else(empty);
         if data["version"] != 1
             || !["clients", "access_tokens", "refresh_tokens"]
                 .iter()
@@ -94,23 +96,45 @@ impl OAuth {
         let this = Self {
             path,
             data: Mutex::new(data),
-            persistence: Mutex::new(()),
+            unavailable: AtomicBool::new(false),
             pending: Default::default(),
             codes: Default::default(),
             public_endpoint: config.oauth.public_endpoint.clone(),
             issuer: config.issuer(),
             owner_token: config.oauth.owner_token.clone(),
         };
-        this.save()?;
+        this.persist(&this.data.lock())?;
         Ok(this)
     }
-    fn save(&self) -> Result<()> {
-        let _guard = self.persistence.lock();
-        let payload = serde_json::to_vec_pretty(&*self.data.lock())?;
+    fn persist(&self, data: &Value) -> Result<()> {
+        let payload = serde_json::to_vec_pretty(data)?;
         if payload.len() as u64 > MAX_OAUTH_STORE_BYTES {
             bail!("OAuth state exceeds {MAX_OAUTH_STORE_BYTES} bytes")
         }
         atomic_write(&self.path, &payload)
+    }
+
+    // Publish the in-memory state only after the durable replacement succeeds.
+    // A possibly ambiguous filesystem failure disables authentication until reload.
+    fn mutate<T>(&self, change: impl FnOnce(&mut Value) -> Result<T>) -> Result<T> {
+        let mut current = self.data.lock();
+        if self.unavailable.load(Ordering::Acquire) {
+            bail!("OAuth storage unavailable; existing state preserved")
+        }
+        let mut next = current.clone();
+        let result = change(&mut next)?;
+        if next != *current {
+            let payload = serde_json::to_vec_pretty(&next)?;
+            if payload.len() as u64 > MAX_OAUTH_STORE_BYTES {
+                bail!("OAuth state exceeds {MAX_OAUTH_STORE_BYTES} bytes")
+            }
+            if let Err(error) = atomic_write(&self.path, &payload) {
+                self.unavailable.store(true, Ordering::Release);
+                return Err(error);
+            }
+            *current = next;
+        }
+        Ok(result)
     }
     pub fn stats(&self) -> Value {
         self.cleanup_tokens();
@@ -119,45 +143,57 @@ impl OAuth {
     }
     fn cleanup_tokens(&self) {
         let timestamp = now();
-        let mut d = self.data.lock();
-        let mut changed = false;
-        for key in ["access_tokens", "refresh_tokens"] {
-            if let Some(map) = d[key].as_object_mut() {
-                let before = map.len();
-                map.retain(|_, v| v["expires_at"].as_u64().unwrap_or(0) > timestamp);
-                changed |= before != map.len()
-            }
-        }
-        drop(d);
-        if changed {
-            let _ = self.save();
+        let expired = {
+            let d = self.data.lock();
+            ["access_tokens", "refresh_tokens"].iter().any(|key| {
+                d[*key].as_object().is_some_and(|map| {
+                    map.values()
+                        .any(|v| v["expires_at"].as_u64().unwrap_or(0) <= timestamp)
+                })
+            })
+        };
+        if expired {
+            let _ = self.mutate(|d| {
+                for key in ["access_tokens", "refresh_tokens"] {
+                    if let Some(map) = d[key].as_object_mut() {
+                        map.retain(|_, v| v["expires_at"].as_u64().unwrap_or(0) > timestamp);
+                    }
+                }
+                Ok(())
+            });
         }
     }
     pub fn valid_access(&self, value: &str) -> bool {
         self.cleanup_tokens();
         let d = self.data.lock();
-        d["access_tokens"].get(hash(value)).is_some_and(|r| {
-            r["resource"] == self.public_endpoint && r["expires_at"].as_u64().unwrap_or(0) > now()
-        })
+        !self.unavailable.load(Ordering::Acquire)
+            && d["access_tokens"].get(hash(value)).is_some_and(|r| {
+                r["resource"] == self.public_endpoint
+                    && r["expires_at"].as_u64().unwrap_or(0) > now()
+            })
     }
     fn client(&self, id: &str) -> Option<Value> {
-        self.data.lock()["clients"].get(id).cloned()
+        let d = self.data.lock();
+        if self.unavailable.load(Ordering::Acquire) {
+            return None;
+        }
+        d["clients"].get(id).cloned()
     }
     fn save_client(&self, client: Value) -> Result<()> {
         let id = client["client_id"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("client_id is missing"))?
             .to_string();
-        let mut data = self.data.lock();
-        let clients = data["clients"]
-            .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("OAuth client store is invalid"))?;
-        if !clients.contains_key(&id) && clients.len() >= MAX_CLIENTS {
-            bail!("OAuth client limit ({MAX_CLIENTS}) reached")
-        }
-        clients.insert(id, client);
-        drop(data);
-        self.save()
+        self.mutate(|data| {
+            let clients = data["clients"]
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("OAuth client store is invalid"))?;
+            if !clients.contains_key(&id) && clients.len() >= MAX_CLIENTS {
+                bail!("OAuth client limit ({MAX_CLIENTS}) reached")
+            }
+            clients.insert(id, client);
+            Ok(())
+        })
     }
     fn issue(
         &self,
@@ -166,15 +202,17 @@ impl OAuth {
         resource: &str,
         consume: Option<&str>,
     ) -> Result<Value> {
-        let mut d = self.data.lock();
-        if let Some(old) = consume
-            && d["refresh_tokens"]
-                .as_object_mut()
-                .unwrap()
-                .remove(&hash(old))
-                .is_none()
-        {
-            bail!("invalid_grant")
+        self.mutate(|d| {
+        if let Some(old) = consume {
+            let key = hash(old);
+            let record = d["refresh_tokens"].get(&key).ok_or_else(|| anyhow::anyhow!("invalid_grant"))?;
+            if record["client_id"] != client_id || record["resource"] != resource ||
+                record["expires_at"].as_u64().unwrap_or(0) <= now() ||
+                scopes.iter().any(|scope| !record["scopes"].as_array()
+                    .is_some_and(|allowed| allowed.iter().any(|v| v.as_str() == Some(scope.as_str())))) {
+                bail!("invalid_grant")
+            }
+            d["refresh_tokens"].as_object_mut().unwrap().remove(&key);
         }
         let access = token("access");
         let refresh = token("refresh");
@@ -209,11 +247,10 @@ impl OAuth {
             .as_object_mut()
             .unwrap()
             .insert(hash(&refresh), r);
-        drop(d);
-        self.save()?;
         Ok(
             json!({"access_token":access,"token_type":"Bearer","expires_in":ACCESS_TTL,"scope":scopes.join(" "),"refresh_token":refresh}),
         )
+        })
     }
     fn cleanup_ephemeral(&self) {
         let timestamp = now();
@@ -260,9 +297,9 @@ impl OAuth {
             .any(|h| h == host)
     }
     pub fn store_check(&self) -> (bool, String) {
-        match fs::read(&self.path)
+        match read_optional_json::<Value>(&self.path, MAX_OAUTH_STORE_BYTES as usize)
             .ok()
-            .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
+            .flatten()
         {
             Some(v) if v.is_object() => (true, self.path.display().to_string()),
             _ => (
@@ -781,22 +818,29 @@ pub async fn revoke(
     };
     if let Some(value) = form.get("token") {
         let h = hash(value);
-        let mut d = o.data.lock();
-        let pair = d["access_tokens"]
-            .get(&h)
-            .or_else(|| d["refresh_tokens"].get(&h))
-            .and_then(|r| r["pair_id"].as_str())
-            .map(str::to_string);
-        if let Some(pair) = pair {
-            for key in ["access_tokens", "refresh_tokens"] {
-                d[key]
-                    .as_object_mut()
-                    .unwrap()
-                    .retain(|_, r| r["pair_id"].as_str() != Some(&pair));
+        if let Err(error) = o.mutate(|d| {
+            let pair = d["access_tokens"]
+                .get(&h)
+                .or_else(|| d["refresh_tokens"].get(&h))
+                .and_then(|r| r["pair_id"].as_str())
+                .map(str::to_string);
+            if let Some(pair) = pair {
+                for key in ["access_tokens", "refresh_tokens"] {
+                    d[key]
+                        .as_object_mut()
+                        .unwrap()
+                        .retain(|_, r| r["pair_id"].as_str() != Some(&pair));
+                }
             }
+            Ok(())
+        }) {
+            eprintln!("warning: OAuth revocation could not be saved: {error}");
+            return self::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "OAuth storage unavailable",
+            );
         }
-        drop(d);
-        let _ = o.save();
     }
     StatusCode::OK.into_response()
 }
@@ -822,4 +866,92 @@ fn page(p: Option<&Pending>, request: &str, error: Option<&str>) -> String {
         html_escape::encode_text(resource),
         html_escape::encode_double_quoted_attribute(request)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn failed_oauth_commit_preserves_prior_durable_tokens_and_fails_closed() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("webjk-oauth-failure-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let mut config = Config {
+            data_dir: root.clone(),
+            ..Config::default()
+        };
+        config.oauth.public_endpoint = "https://example.invalid/wjk".into();
+        let oauth = OAuth::load(&config)?;
+        let issued = oauth.issue("fixture", vec!["wjk".into()], &oauth.public_endpoint, None)?;
+        let access = issued["access_token"].as_str().unwrap();
+        let refresh = issued["refresh_token"].as_str().unwrap();
+        assert!(oauth.valid_access(access));
+        assert!(
+            oauth
+                .issue(
+                    "other-client",
+                    vec!["wjk".into()],
+                    &oauth.public_endpoint,
+                    Some(refresh)
+                )
+                .is_err()
+        );
+        assert!(
+            oauth
+                .issue(
+                    "fixture",
+                    vec!["wjk".into()],
+                    "https://other.invalid/wjk",
+                    Some(refresh)
+                )
+                .is_err()
+        );
+        let durable = fs::read(&oauth.path)?;
+        fs::remove_file(&oauth.path)?;
+        fs::create_dir(&oauth.path)?;
+        assert!(
+            oauth
+                .issue(
+                    "fixture",
+                    vec!["wjk".into()],
+                    &oauth.public_endpoint,
+                    Some(refresh)
+                )
+                .is_err()
+        );
+        assert!(!oauth.valid_access(access));
+        assert!(
+            oauth.data.lock()["refresh_tokens"]
+                .get(hash(refresh))
+                .is_some()
+        );
+        fs::remove_dir(&oauth.path)?;
+        fs::write(&oauth.path, &durable)?;
+        let reopened = OAuth::load(&config)?;
+        assert!(reopened.valid_access(access));
+        assert!(
+            reopened
+                .issue(
+                    "fixture",
+                    vec!["wjk".into()],
+                    &reopened.public_endpoint,
+                    Some(refresh)
+                )
+                .is_ok()
+        );
+        assert!(
+            reopened
+                .issue(
+                    "fixture",
+                    vec!["wjk".into()],
+                    &reopened.public_endpoint,
+                    Some(refresh)
+                )
+                .is_err()
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

@@ -1,13 +1,12 @@
 use crate::{
-    config::atomic_write,
     patch,
     state::now,
+    storage::{atomic_write, read_bounded, sha256},
     tools::{MAX_TEXT_BYTES, MAX_TOOL_OUTPUT, Paths, Processes},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -174,7 +173,7 @@ impl Workflows {
             bail!("invalid request_id")
         }
         let patch_text = required(args, "patch")?;
-        let patch_digest = hex::encode(Sha256::digest(patch_text.as_bytes()));
+        let patch_digest = sha256(patch_text.as_bytes());
         let mut inspection = self.load(workflow_id)?;
         if let Some(record) = &inspection.apply {
             if record.request_id != request_id || record.patch_digest != patch_digest {
@@ -384,13 +383,7 @@ fn file_hash(path: &Path) -> Result<Option<String>> {
     if !path.is_file() {
         bail!("workflow target must be a file: {}", path.display())
     }
-    if fs::metadata(path)?.len() > MAX_TEXT_BYTES as u64 {
-        bail!(
-            "workflow target exceeds the maximum snapshot size: {}",
-            path.display()
-        )
-    }
-    Ok(Some(hex::encode(Sha256::digest(fs::read(path)?))))
+    Ok(Some(sha256(&read_bounded(path, MAX_TEXT_BYTES)?)))
 }
 
 fn verification_commands(root: &Path, files: &BTreeMap<PathBuf, Option<String>>) -> Vec<String> {

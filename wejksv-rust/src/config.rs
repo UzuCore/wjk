@@ -1,11 +1,9 @@
+use crate::storage::atomic_write;
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::PathBuf};
 use url::Url;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -296,68 +294,6 @@ impl Config {
         let payload = serde_json::to_vec_pretty(self)?;
         atomic_write(&self.path, &payload)
     }
-}
-
-pub fn atomic_write(path: &Path, payload: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("webjk");
-    let temp = path.with_file_name(format!(
-        ".{name}.webjk-{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
-    use std::io::Write;
-    let result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(payload)?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-            };
-            let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-            let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            let mut moved = false;
-            for attempt in 0..20 {
-                let ok = unsafe {
-                    MoveFileExW(
-                        from.as_ptr(),
-                        to.as_ptr(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                    )
-                };
-                if ok != 0 {
-                    moved = true;
-                    break;
-                }
-                let error = std::io::Error::last_os_error();
-                if !matches!(error.raw_os_error(), Some(5 | 32 | 33)) || attempt == 19 {
-                    return Err(error.into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis((attempt + 1) as u64));
-            }
-            if !moved {
-                bail!("atomic file replacement did not complete");
-            }
-        }
-        #[cfg(not(windows))]
-        fs::rename(&temp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
 }
 
 #[cfg(test)]

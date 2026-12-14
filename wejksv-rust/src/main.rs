@@ -5,6 +5,7 @@ mod oauth;
 mod patch;
 mod receipts;
 mod state;
+mod storage;
 mod tool_error;
 mod tools;
 mod translation_workflow;
@@ -20,14 +21,13 @@ use axum::{
 use clap::Parser;
 use config::Config;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{BufReader, Read},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
+use storage::sha256_file;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -412,7 +412,7 @@ async fn admin_diagnostics(State(state): State<Arc<AppState>>) -> axum::Json<ser
         .config
         .data_dir
         .join(format!(".webjk-selfcheck-{}.tmp", std::process::id()));
-    let atomic_ok = config::atomic_write(&probe, b"webjk-self-check")
+    let atomic_ok = storage::atomic_write(&probe, b"webjk-self-check")
         .and_then(|_| Ok(fs::read(&probe)? == b"webjk-self-check"))
         .unwrap_or(false);
     let _ = fs::remove_file(&probe);
@@ -607,20 +607,6 @@ fn verify_checksums(dir: &Path, list: &Path) -> (bool, String) {
             )
         },
     )
-}
-
-fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut reader = BufReader::new(fs::File::open(path)?);
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 64 * 1024].into_boxed_slice();
-    loop {
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hex::encode(hasher.finalize()))
 }
 
 fn default_data_dir() -> PathBuf {

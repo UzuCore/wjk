@@ -1,14 +1,13 @@
 use crate::{
-    config::atomic_write,
     instructions,
     state::now,
+    storage::{atomic_write, read_bounded, sha256},
     tools::{MAX_READ_CHARS, MAX_TEXT_BYTES, Paths},
 };
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
@@ -195,14 +194,15 @@ fn workflow_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn sha256(payload: &[u8]) -> String {
-    hex::encode(Sha256::digest(payload))
-}
-
 fn read_payload(path: &Path, missing_ok: bool) -> Result<(Vec<u8>, bool)> {
-    match fs::read(path) {
+    match read_bounded(path, MAX_TEXT_BYTES) {
         Ok(payload) => Ok((payload, true)),
-        Err(error) if missing_ok && error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error)
+            if missing_ok
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
             Ok((Vec::new(), false))
         }
         Err(error) => Err(error).with_context(|| path.display().to_string()),
@@ -256,16 +256,18 @@ fn remove_if_exists(path: &Path) -> Result<()> {
 
 fn restore(path: &Path, existed: bool, backup: &Path) -> Result<()> {
     if existed {
-        atomic_write(path, &fs::read(backup)?)
+        atomic_write(path, &read_bounded(backup, MAX_TEXT_BYTES)?)
     } else {
         remove_if_exists(path)
     }
 }
 
 fn cleanup_transaction(journal: &Path, target_backup: &Path, ledger_backup: &Path) {
-    let _ = remove_if_exists(journal);
-    let _ = remove_if_exists(target_backup);
-    let _ = remove_if_exists(ledger_backup);
+    // Never discard recovery data while the durable journal still exists.
+    if remove_if_exists(journal).is_ok() {
+        let _ = remove_if_exists(target_backup);
+        let _ = remove_if_exists(ledger_backup);
+    }
 }
 
 fn recover_transaction(target: &Path, ledger: &Path) -> Result<bool> {
@@ -273,7 +275,7 @@ fn recover_transaction(target: &Path, ledger: &Path) -> Result<bool> {
     if !journal_path.is_file() {
         return Ok(false);
     }
-    let payload = fs::read(&journal_path)?;
+    let payload = read_bounded(&journal_path, MAX_LEDGER_BYTES)?;
     let transaction: TransactionJournal = serde_json::from_slice(&payload)
         .context("translation workflow transaction journal is invalid")?;
     if transaction.schema_version != SCHEMA_VERSION
@@ -289,12 +291,12 @@ fn recover_transaction(target: &Path, ledger: &Path) -> Result<bool> {
     {
         bail!("translation workflow transaction backup paths are invalid")
     }
-    let target_committed = fs::read(target)
-        .ok()
-        .is_some_and(|value| sha256(&value) == transaction.new_target_sha256);
-    let ledger_committed = fs::read(ledger)
-        .ok()
-        .is_some_and(|value| sha256(&value) == transaction.new_ledger_sha256);
+    let (target_payload, target_exists) = read_payload(target, true)?;
+    let (ledger_payload, ledger_exists) = read_payload(ledger, true)?;
+    let target_committed =
+        target_exists && sha256(&target_payload) == transaction.new_target_sha256;
+    let ledger_committed =
+        ledger_exists && sha256(&ledger_payload) == transaction.new_ledger_sha256;
     if !(target_committed && ledger_committed) {
         restore(target, transaction.target_existed, &target_backup)?;
         restore(ledger, transaction.ledger_existed, &ledger_backup)?;
@@ -337,9 +339,11 @@ fn transactional_write(target: FileCommit<'_>, ledger: FileCommit<'_>) -> Result
     if let Err(error) = result {
         let rollback = restore(target.path, target.existed, &target_backup)
             .and_then(|_| restore(ledger.path, ledger.existed, &ledger_backup));
-        cleanup_transaction(&journal, &target_backup, &ledger_backup);
         return match rollback {
-            Ok(()) => Err(error),
+            Ok(()) => {
+                cleanup_transaction(&journal, &target_backup, &ledger_backup);
+                Err(error)
+            }
             Err(rollback_error) => bail!(
                 "translation workflow commit failed ({error}); rollback failed ({rollback_error})"
             ),
@@ -360,10 +364,8 @@ fn same_path(left: &Path, right: &Path) -> bool {
 }
 
 fn load_ledger(path: &Path) -> Result<(WorkflowLedger, Vec<u8>)> {
-    let payload = fs::read(path).with_context(|| path.display().to_string())?;
-    if payload.len() > MAX_LEDGER_BYTES {
-        bail!("translation workflow ledger is larger than {MAX_LEDGER_BYTES} bytes")
-    }
+    let payload =
+        read_bounded(path, MAX_LEDGER_BYTES).with_context(|| path.display().to_string())?;
     let ledger: WorkflowLedger =
         serde_json::from_slice(&payload).context("translation workflow ledger is invalid")?;
     if ledger.schema_version != SCHEMA_VERSION {
@@ -467,7 +469,7 @@ fn make_pending(
         ledger.batches_completed
     );
     Some(PendingBatch {
-        batch_id: hex::encode(Sha256::digest(raw.as_bytes())),
+        batch_id: sha256(raw.as_bytes()),
         start_line: start,
         end_line: end,
         target_sha256,
@@ -861,7 +863,14 @@ pub fn execute(paths: &Paths, kind: WorkflowKind, args: &Value) -> Result<Value>
         max_chars,
     );
     let new_ledger = serialize_ledger(&ledger)?;
-    if new_target == target_payload {
+    let (current_target, current_exists) = read_payload(&target_path, true)?;
+    if current_exists != target_existed
+        || current_target != target_payload
+        || read_bounded(&ledger_path, MAX_LEDGER_BYTES)? != old_ledger
+    {
+        bail!("translation workflow files changed during commit validation")
+    }
+    if target_existed && new_target == target_payload {
         atomic_write(&ledger_path, &new_ledger)?;
     } else {
         transactional_write(
@@ -951,6 +960,38 @@ mod tests {
             resumed["pending"]["batch_id"],
             committed["pending"]["batch_id"]
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_rollback_keeps_journal_and_backup_files() {
+        let (root, _paths) = temp_paths();
+        let target = root.join("target.txt");
+        let ledger = root.join("ledger.json");
+        fs::write(&target, b"old").unwrap();
+        fs::create_dir(&ledger).unwrap();
+        let error = transactional_write(
+            FileCommit {
+                path: &target,
+                old: b"old",
+                existed: true,
+                new: b"new",
+            },
+            FileCommit {
+                path: &ledger,
+                old: b"old-ledger",
+                existed: true,
+                new: b"new-ledger",
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("rollback failed"));
+        let journal = journal_path(&ledger);
+        let record: TransactionJournal =
+            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(fs::read(&record.target_backup).unwrap(), b"old");
+        assert_eq!(fs::read(&record.ledger_backup).unwrap(), b"old-ledger");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
         let _ = fs::remove_dir_all(root);
     }
 

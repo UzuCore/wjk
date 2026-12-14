@@ -52,6 +52,22 @@ namespace WebJku.Tests
                 var pathRules = new JsonStore(root).GetPathRules();
                 Assert(pathRules.Length == 2 && pathRules[0].Read && !pathRules[0].Write &&
                     !pathRules[1].Read && !pathRules[1].Write, "path rules preserve independent read/write and explicit deny");
+                reloaded.SetPort(43211);
+                store.SetWorkProfile("safe");
+                var merged = new JsonStore(root);
+                Assert(merged.Port == 43211 && merged.WorkProfile == "safe" && merged.GetPathRules().Length == 2,
+                    "config writes merge latest disk values without reverting other instance changes");
+                var brokenDir = Path.Combine(root, "damaged-config");
+                Directory.CreateDirectory(brokenDir);
+                var damaged = Path.Combine(brokenDir, "webjk.config.json");
+                File.WriteAllText(damaged, "{broken");
+                try { new JsonStore(brokenDir); throw new InvalidOperationException("damaged config accepted"); }
+                catch (ArgumentException) { }
+                Assert(File.ReadAllText(damaged) == "{broken", "damaged config preserved");
+                var unsupported = "{\"version\":99}";
+                File.WriteAllText(damaged, unsupported);
+                ExpectUpdateFailure(() => new JsonStore(brokenDir));
+                Assert(File.ReadAllText(damaged) == unsupported, "future config version preserved");
                 Assert(!Directory.GetFiles(root, "*.tmp").Any(), "atomic-save temporary cleanup");
 
                 var serializer = new JavaScriptSerializer();
@@ -207,7 +223,6 @@ namespace WebJku.Tests
                     commands.Size = new System.Drawing.Size(width, 38);
                     commands.PerformLayout();
                     buttons.PerformLayout();
-                    Console.WriteLine("Command row " + width + ": button=" + update.Bounds + ", group=" + buttons.Bounds + ", startup=" + autostart.Bounds);
                     Assert(commands.GetColumn(update) == 1 && commands.GetColumn(buttons) == 0 &&
                         update.Name == "updateButton" && update.AccessibleName == "업데이트 확인" &&
                         update.Right == width - 3 && update.Left >= buttons.Right &&
@@ -283,12 +298,20 @@ namespace WebJku.Tests
                     () => { throw new InvalidOperationException("old mutex was not released"); }),
                 () => { throw new InvalidOperationException("test mutex unexpectedly exists"); });
             Assert(relaunched, "UI relaunch occurs after single-instance mutex release");
+            Assert(ReleaseUpdater.NeedsRestart(next, old, next.ToString(3)) &&
+                ReleaseUpdater.NeedsRestart(next, next, old.ToString(3)) &&
+                !ReleaseUpdater.NeedsRestart(next, new Version(0, 9, 17, 0), next.ToString(3)),
+                "update status distinguishes disk and running versions");
             Console.WriteLine("Automatic restart and rollback tests passed");
         }
 
-        private static Dictionary<string, byte[]> ReadTestPackage(string path, Version version, out ReleaseUpdater.Release release)
+        private static Dictionary<string, byte[]> ReadTestPackage(string path, out ReleaseUpdater.Release release)
         {
             var bytes = File.ReadAllBytes(path);
+            Version version;
+            using (var archive = new System.IO.Compression.ZipArchive(new MemoryStream(bytes, false)))
+            using (var reader = new StreamReader(archive.GetEntry("VERSION.txt").Open(), Encoding.UTF8))
+                version = Version.Parse(reader.ReadToEnd().Trim());
             release = new ReleaseUpdater.Release { Version = version, Size = bytes.Length, Hash = ReleaseUpdater.Hash(bytes) };
             return ReleaseUpdater.VerifyPackage(bytes, release);
         }
@@ -297,11 +320,12 @@ namespace WebJku.Tests
         {
             var installation = Path.Combine(root, "actual-install");
             Directory.CreateDirectory(installation);
-            var oldVersion = new Version(0, 9, 16);
-            var newVersion = new Version(0, 9, 17);
             ReleaseUpdater.Release oldRelease, newRelease;
-            var beforeFiles = ReadTestPackage(oldZip, oldVersion, out oldRelease);
-            var afterFiles = ReadTestPackage(newZip, newVersion, out newRelease);
+            var beforeFiles = ReadTestPackage(oldZip, out oldRelease);
+            var afterFiles = ReadTestPackage(newZip, out newRelease);
+            var oldVersion = oldRelease.Version;
+            var newVersion = newRelease.Version;
+            Assert(newVersion > oldVersion, "actual update increases version");
             foreach (var pair in beforeFiles)
             {
                 var path = Path.Combine(installation, pair.Key.Replace('/', Path.DirectorySeparatorChar));
@@ -376,7 +400,7 @@ namespace WebJku.Tests
                         ReleaseUpdater.DiskVersion(server) == newVersion, "actual version switch and new server PID");
                     Assert(File.ReadAllBytes(store.ConfigPath).SequenceEqual(config) && File.ReadAllText(marker) == "한글🙂",
                         "actual update preserves configuration and user data");
-                    Console.WriteLine("ACTUAL RESTART PASS: 0.9.16 -> 0.9.17, old PID " + pid + ", new PID " + newPid);
+                    Console.WriteLine("ACTUAL RESTART PASS: " + oldVersion + " -> " + newVersion + ", old PID " + pid + ", new PID " + newPid);
                 }
                 finally { await controller.StopForUpdateAsync(server).ConfigureAwait(false); }
             }

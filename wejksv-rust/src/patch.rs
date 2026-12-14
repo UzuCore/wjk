@@ -1,5 +1,5 @@
 use crate::{
-    config::atomic_write,
+    storage::{atomic_write, read_bounded},
     tools::{MAX_TEXT_BYTES, Paths},
 };
 use anyhow::{Result, bail};
@@ -279,13 +279,7 @@ fn plan(paths: &Paths, ops: &[Operation]) -> Result<Vec<Change>> {
             if !source.is_file() {
                 bail!("{}", source.display())
             }
-            if fs::metadata(&source)?.len() > MAX_TEXT_BYTES as u64 {
-                bail!(
-                    "Patch source is larger than {MAX_TEXT_BYTES} bytes: {}",
-                    source.display()
-                )
-            }
-            let original = fs::read(&source)?;
+            let original = read_bounded(&source, MAX_TEXT_BYTES)?;
             if op.kind == "delete" {
                 let removals = String::from_utf8_lossy(&original).lines().count();
                 Change {
@@ -369,13 +363,7 @@ pub fn apply(paths: &Paths, patch: &str, digest: Option<&str>) -> Result<Value> 
     let mut snapshots: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
     for c in &changes {
         let current = if c.source.is_file() {
-            if fs::metadata(&c.source)?.len() > MAX_TEXT_BYTES as u64 {
-                bail!(
-                    "File grew beyond {MAX_TEXT_BYTES} bytes during patch validation: {}",
-                    c.source.display()
-                )
-            }
-            Some(fs::read(&c.source)?)
+            Some(read_bounded(&c.source, MAX_TEXT_BYTES)?)
         } else {
             None
         };

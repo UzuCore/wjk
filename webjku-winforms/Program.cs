@@ -15,10 +15,19 @@ namespace WebJku
             {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                using (var form = new MainForm())
+                try
                 {
-                    Application.Run(form);
-                    return form.RelaunchAfterUpdate;
+                    using (var form = new MainForm())
+                    {
+                        Application.Run(form);
+                        return form.RelaunchAfterUpdate;
+                    }
+                }
+                catch (Exception error)
+                {
+                    MessageBox.Show("웹쫀쿠 UI를 시작하지 못했습니다.\n" + error.Message,
+                        "웹쫀쿠 시작 실패", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return false;
                 }
             }, () =>
             {
