@@ -551,6 +551,44 @@ async def exercise_compact(server: Server, expected_version: str) -> None:
                 assert read_result.structured_content["errors"] == 1
                 assert read_result.structured_content["parallelism"] == 4
 
+                mixed_requests = [
+                    {"kind":"read","path":str(source)},
+                    {"kind":"search","path":str(project),"query":"ALPHA"},
+                    {"kind":"list","path":str(project),"max_entries":20},
+                    {"kind":"instructions","path":str(source)},
+                ]
+                if git:
+                    mixed_requests.append({"kind":"changes","path":str(project),"max_chars":2000})
+                mixed = await session.call_tool("read_text_files", {
+                    "requests":mixed_requests,"max_total_chars":32000
+                })
+                assert not mixed.is_error, mixed
+                values = mixed.structured_content
+                assert values["succeeded"] == len(mixed_requests), values
+                assert [r["request_index"] for r in values["results"]] == list(range(len(mixed_requests)))
+                assert "ALPHA" in json.dumps(values["results"][0]["result"])
+                assert values["results"][1]["result"]["count"] >= 1
+                assert "source.txt" in values["results"][2]["result"]["entries"]
+                assert values["results"][3]["result"]["digest"] == digest
+                assert values["returned_chars"] <= 32000
+                small = await session.call_tool("read_text_files", {
+                    "requests":mixed_requests,"max_total_chars":1000
+                })
+                assert not small.is_error, small
+                assert small.structured_content["returned_chars"] <= 1000
+                assert small.structured_content["completed"] >= 1
+                assert small.structured_content["truncated"] is True
+                bad = await session.call_tool("read_text_files", {"requests":[
+                    {"kind":"list","path":"@deadbeef00/nope"},
+                    {"kind":"read","path":str(source)},
+                    {"kind":"search","path":str(project),"query":"bad\u0000query"},
+                    {"kind":"read","path":"D:relative.txt"},
+                ],"max_total_chars":16000})
+                assert not bad.is_error, bad
+                assert bad.structured_content["succeeded"] == 1, bad
+                assert bad.structured_content["errors"] == 3
+                print(f"Mixed inspection PASS: {len(mixed_requests)} operations in one call; partial errors, ordering and budget",flush=True)
+
                 translation = await session.call_tool(
                     "translation_batch",
                     {
@@ -803,6 +841,37 @@ async def exercise_compact(server: Server, expected_version: str) -> None:
                 assert "rust-background-second" in next_status.structured_content["output"]
                 await session.call_tool("process_control", {"action": "stop", "process_id": process_id})
 
+                promoted = await session.call_tool("exec_command",{
+                    "command":"Write-Output start; Start-Sleep -Seconds 2; Write-Output finish",
+                    "cwd":str(project),"background_after_seconds":1,"instructions_digest":digest,
+                })
+                assert not promoted.is_error, promoted
+                job = promoted.structured_content
+                assert job["background_continues"] is True, job
+                follow = await session.call_tool("process_control",{
+                    "action":"status","process_id":job["process_id"],
+                    "output_cursor":job["next_output_cursor"],"wait_seconds":5,
+                })
+                assert not follow.is_error, follow
+                result = follow.structured_content
+                assert result["process_id"] == job["process_id"] and result["pid"] == job["pid"]
+                observed = job["output"] + result["output"]
+                deadline = anyio.current_time() + 8
+                while result["status"] == "running":
+                    assert anyio.current_time() < deadline, result
+                    done = await session.call_tool("process_control",{
+                        "action":"status","process_id":job["process_id"],
+                        "output_cursor":result["next_output_cursor"],"wait_seconds":5,
+                    })
+                    assert not done.is_error, done
+                    result = done.structured_content
+                    observed += result["output"]
+                assert result["status"] == "completed" and "finish" in observed,result
+                assert (await session.call_tool("exec_command",{
+                    "command":"echo bad\u0000argument","cwd":str(project),"instructions_digest":digest,
+                })).is_error
+                print("Background promotion PASS: same PID, cursor output, bounded wait and invalid argument",flush=True)
+
                 non_git = server.root / "not-a-git-repository"
                 non_git.mkdir()
                 rejected_changes = await session.call_tool(
@@ -848,6 +917,25 @@ async def exercise_full(server: Server) -> None:
             assert "write_text_file" in names
             assert "run_command" in names
             assert "exec_command" not in names
+            promoted = await session.call_tool("run_command",{
+                "command":"Start-Sleep -Seconds 2; Write-Output full-finish",
+                "cwd":str(server.root),"background_after_seconds":1,
+            })
+            assert not promoted.is_error, promoted
+            row = promoted.structured_content
+            assert row["background_continues"] is True, row
+            deadline = anyio.current_time() + 8
+            output = row["output"]
+            while row["status"] == "running":
+                assert anyio.current_time() < deadline, row
+                status = await session.call_tool("process_status",{
+                    "process_id":row["process_id"],"output_cursor":row["next_output_cursor"],
+                    "wait_seconds":5,
+                })
+                assert not status.is_error, status
+                row = status.structured_content
+                output += row["output"]
+            assert row["status"] == "completed" and "full-finish" in output, row
 
 
 async def exercise_oauth(server: Server) -> None:

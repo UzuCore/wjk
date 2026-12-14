@@ -404,12 +404,32 @@ impl Paths {
             })).collect::<Vec<_>>()
         })
     }
-    pub fn resolve(&self, value: Option<&str>) -> PathBuf {
+    pub fn resolve(&self, value: Option<&str>) -> Result<PathBuf> {
+        use crate::tool_error::{ToolErrorKind, user};
+        let invalid = |message: String| user(ToolErrorKind::InvalidInput, message);
+        if let Some(value) = value {
+            if value.contains('\0') || value.trim().is_empty() {
+                return Err(invalid(
+                    "path must be nonempty and must not contain a NUL character".into(),
+                ));
+            }
+            #[cfg(windows)]
+            {
+                let raw = value.as_bytes();
+                if raw.len() >= 2
+                    && raw[0].is_ascii_alphabetic()
+                    && raw[1] == b':'
+                    && !matches!(raw.get(2), Some(b'/' | b'\\'))
+                {
+                    return Err(invalid("drive-relative paths are ambiguous; use a full drive path such as D:\\project or a workspace reference".into()));
+                }
+            }
+        }
         if let Some(value) = value
             && let Some((workspace_id, relative)) = workspace_reference(value)
         {
             if !self.workspaces.store.available() {
-                return PathBuf::from(format!("NUL:\\webjk-unavailable-workspace-{workspace_id}"));
+                return Err(invalid("workspace history unavailable; use an explicit path or inspect the local workspace state".into()));
             }
             let timestamp = now();
             let (resolved, should_persist) = {
@@ -420,41 +440,53 @@ impl Paths {
                 });
                 let mut should_persist = rows.len() != before;
                 let resolved = if let Some(row) = rows.get_mut(workspace_id) {
-                    should_persist |= timestamp.saturating_sub(row.last_seen) >= 60;
-                    row.last_seen = timestamp;
                     let candidate = if relative.is_empty() {
                         row.root.clone()
                     } else {
                         row.root.join(relative).clean()
                     };
-                    if path_within(&candidate, &row.root) {
-                        candidate
+                    if !path_within(&candidate, &row.root)
+                        || !path_within(
+                            &Self::policy_path(&candidate),
+                            &Self::policy_path(&row.root),
+                        )
+                    {
+                        Err(invalid(format!(
+                            "workspace path escapes its root; use a path within @{workspace_id}/"
+                        )))
                     } else {
-                        PathBuf::from(format!("NUL:\\webjk-workspace-escape-{workspace_id}"))
+                        should_persist |= timestamp.saturating_sub(row.last_seen) >= 60;
+                        row.last_seen = timestamp;
+                        Ok(candidate)
                     }
                 } else {
-                    PathBuf::from(format!("NUL:\\webjk-unknown-workspace-{workspace_id}"))
+                    Err(user(
+                        ToolErrorKind::NotFound,
+                        format!(
+                            "unknown or expired workspace @{workspace_id}/; reopen the workspace"
+                        ),
+                    ))
                 };
                 (resolved, should_persist)
             };
-            if should_persist && self.workspaces.persist().is_err() {
-                return PathBuf::from(format!("NUL:\\webjk-unavailable-workspace-{workspace_id}"));
+            if should_persist {
+                self.workspaces.persist()?;
             }
             return resolved;
         }
         let raw = value.map(expand_home).unwrap_or_else(|| self.base.clone());
-        if raw.is_absolute() {
+        Ok(if raw.is_absolute() {
             raw.clean()
         } else {
             self.base.join(raw).clean()
-        }
+        })
     }
     pub fn open_workspace(&self, value: &str, first_page_entries: Option<usize>) -> Result<Value> {
         if !self.workspaces.store.available() {
             bail!("workspace storage unavailable; existing state preserved")
         }
         self.workspaces.store.verify()?;
-        let requested = self.resolve(Some(value));
+        let requested = self.resolve(Some(value))?;
         self.require_read(&requested)?;
         if !requested.is_dir() {
             bail!("{} is not a directory", requested.display())
@@ -582,7 +614,10 @@ impl Paths {
         let paths = if values.is_empty() {
             vec![self.base.clone()]
         } else {
-            values.iter().map(|p| self.resolve(Some(p))).collect()
+            values
+                .iter()
+                .map(|p| self.resolve(Some(p)))
+                .collect::<Result<Vec<_>>>()?
         };
         for path in &paths {
             self.require_read(path)?;
@@ -608,7 +643,7 @@ impl Paths {
         cursor: Option<&str>,
         details: bool,
     ) -> Result<Value> {
-        let target = self.resolve(value);
+        let target = self.resolve(value)?;
         let page = self.directory_page(&target, max, cursor, details)?;
         self.attach_context(page, value, &target)
     }
@@ -713,7 +748,7 @@ impl Paths {
         max_chars: usize,
         start_char: usize,
     ) -> Result<Value> {
-        let target = self.resolve(Some(value));
+        let target = self.resolve(Some(value))?;
         self.require_read(&target)?;
         if !target.exists() {
             return Err(crate::tool_error::user(
@@ -788,7 +823,7 @@ impl Paths {
         parents: bool,
         digest: Option<&str>,
     ) -> Result<Value> {
-        let target = self.resolve(Some(value));
+        let target = self.resolve(Some(value))?;
         self.require_write(&target)?;
         self.require_context(&[value], std::slice::from_ref(&target), digest)?;
         if content.len() > MAX_TEXT_BYTES {
@@ -826,7 +861,7 @@ impl Paths {
         if old.is_empty() {
             bail!("The old text cannot be empty")
         }
-        let target = self.resolve(Some(value));
+        let target = self.resolve(Some(value))?;
         self.require_write(&target)?;
         self.require_context(&[value], std::slice::from_ref(&target), digest)?;
         self.require_read(&target)?;
@@ -867,7 +902,7 @@ impl Paths {
         )
     }
     pub fn mkdir(&self, value: &str, parents: bool, digest: Option<&str>) -> Result<Value> {
-        let target = self.resolve(Some(value));
+        let target = self.resolve(Some(value))?;
         self.require_write(&target)?;
         self.require_context(&[value], std::slice::from_ref(&target), digest)?;
         if parents {
@@ -884,8 +919,8 @@ impl Paths {
         overwrite: bool,
         digest: Option<&str>,
     ) -> Result<Value> {
-        let source = self.resolve(Some(src));
-        let destination = self.resolve(Some(dst));
+        let source = self.resolve(Some(src))?;
+        let destination = self.resolve(Some(dst))?;
         self.require_read(&source)?;
         self.require_write(&destination)?;
         self.require_context(&[src, dst], &[source.clone(), destination.clone()], digest)?;
@@ -927,8 +962,8 @@ impl Paths {
         overwrite: bool,
         digest: Option<&str>,
     ) -> Result<Value> {
-        let source = self.resolve(Some(src));
-        let destination = self.resolve(Some(dst));
+        let source = self.resolve(Some(src))?;
+        let destination = self.resolve(Some(dst))?;
         self.require_read(&source)?;
         self.require_write(&source)?;
         self.require_write(&destination)?;
@@ -980,11 +1015,11 @@ impl Paths {
         confirm: &str,
         digest: Option<&str>,
     ) -> Result<Value> {
-        let target = self.resolve(Some(value));
+        let target = self.resolve(Some(value))?;
         self.require_write(&target)?;
         self.require_context(&[value], std::slice::from_ref(&target), digest)?;
         let expected = target.display().to_string();
-        let confirmed = self.resolve(Some(confirm)).display().to_string();
+        let confirmed = self.resolve(Some(confirm))?.display().to_string();
         if confirmed != expected {
             bail!("confirm_path must exactly match the normalized target path")
         }
@@ -1012,7 +1047,13 @@ impl Paths {
         max_results: usize,
         max_chars: usize,
     ) -> Result<Value> {
-        let target = self.resolve(path);
+        if query.contains('\0') || glob.is_some_and(|g| g.contains('\0')) {
+            return Err(crate::tool_error::user(
+                crate::tool_error::ToolErrorKind::InvalidInput,
+                "search query or glob contains a NUL character",
+            ));
+        }
+        let target = self.resolve(path)?;
         self.require_read(&target)?;
         if target.is_dir() {
             self.require_subtree(&target, false)?;
@@ -1121,6 +1162,14 @@ impl Paths {
             } else if target.is_dir() && recoverable_ripgrep_scan_error(&error) {
                 inaccessible_warning = Some(error.trim().chars().take(2_000).collect::<String>());
             } else {
+                if error.contains("regex parse error")
+                    || error.contains("is not allowed in a regex")
+                {
+                    return Err(crate::tool_error::user(
+                        crate::tool_error::ToolErrorKind::InvalidInput,
+                        error.trim().to_owned(),
+                    ));
+                }
                 bail!(
                     "{}",
                     if error.trim().is_empty() {
@@ -1154,7 +1203,7 @@ impl Paths {
         self.attach_context(result, path, &target)
     }
     pub async fn git_changes(&self, path: Option<&str>, max: usize) -> Result<Value> {
-        let target = self.resolve(path);
+        let target = self.resolve(path)?;
         self.require_read(&target)?;
         let cwd = if target.is_dir() {
             target.clone()
@@ -1956,12 +2005,7 @@ mod tests {
         fs::write(&workspace_file, b"external workspace")?;
         assert!(paths.open_workspace(root.to_str().unwrap(), None).is_err());
         assert_eq!(fs::read(&workspace_file)?, b"external workspace");
-        assert!(
-            paths
-                .resolve(workspace["path_prefix"].as_str())
-                .to_string_lossy()
-                .contains("unavailable-workspace")
-        );
+        assert!(paths.resolve(workspace["path_prefix"].as_str()).is_err());
         fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -2179,7 +2223,7 @@ mod tests {
         let prefix = opened["path_prefix"].as_str().unwrap();
         let reference = format!("{prefix}note.txt");
         assert_eq!(
-            paths.resolve(Some(&reference)),
+            paths.resolve(Some(&reference))?,
             root.join("note.txt").canonicalize()?
         );
         let written = paths.write_text(&reference, "after", false, None)?;
@@ -2187,6 +2231,29 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("note.txt"))?, "after");
         paths.undo_edit("", Some(&undo_id), None)?;
         assert_eq!(fs::read_to_string(root.join("note.txt"))?, "before");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_workspace_and_drive_paths_report_typed_errors() -> Result<()> {
+        let root = env::temp_dir().join(format!("wjk-invalid-paths-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("project"))?;
+        let paths = Paths::new(root.clone(), &root, root.join("state"));
+        let opened = paths.open_workspace(root.join("project").to_str().unwrap(), None)?;
+        let prefix = opened["path_prefix"].as_str().unwrap();
+        for value in [
+            format!("{prefix}../outside.txt"),
+            "@deadbeef00/x".into(),
+            "bad\0path".into(),
+        ] {
+            let err = paths.resolve(Some(&value)).unwrap_err();
+            assert!(crate::tool_error::kind(&err).is_some());
+        }
+        #[cfg(windows)]
+        assert!(
+            crate::tool_error::kind(&paths.resolve(Some("D:relative.txt")).unwrap_err()).is_some()
+        );
         fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -2206,7 +2273,7 @@ mod tests {
             (reference, written["undo_id"].as_str().unwrap().to_string())
         };
         let restored = Paths::new(root.clone(), &root, state);
-        assert_eq!(restored.resolve(Some(&reference)), file.canonicalize()?);
+        assert_eq!(restored.resolve(Some(&reference))?, file.canonicalize()?);
         restored.undo_edit("", Some(&undo_id), None)?;
         assert_eq!(fs::read_to_string(&file)?, "before");
         fs::remove_dir_all(root)?;

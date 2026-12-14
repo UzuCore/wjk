@@ -863,6 +863,7 @@ pub async fn revoke(
             Ok(Some(owner)) => {
                 state.mcp_sessions.close_owner(&owner);
                 state.replay.remove_owner(&owner);
+                state.processes.revoke_owner(&owner).await;
             }
             Ok(None) => {}
             Err(error) => {

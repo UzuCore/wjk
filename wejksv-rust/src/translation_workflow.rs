@@ -212,9 +212,20 @@ fn read_document(path: &Path, missing_ok: bool) -> Result<(TextDocument, Vec<u8>
     Ok((document, payload, existed))
 }
 
-fn ledger_path(paths: &Paths, target: &Path, value: Option<&str>, kind: WorkflowKind) -> PathBuf {
+fn ledger_path(
+    paths: &Paths,
+    target: &Path,
+    value: Option<&str>,
+    kind: WorkflowKind,
+) -> Result<PathBuf> {
     value.map_or_else(
-        || PathBuf::from(format!("{}.{}", target.display(), kind.ledger_suffix())),
+        || {
+            Ok(PathBuf::from(format!(
+                "{}.{}",
+                target.display(),
+                kind.ledger_suffix()
+            )))
+        },
         |path| paths.resolve(Some(path)),
     )
 }
@@ -800,18 +811,18 @@ pub fn execute(paths: &Paths, kind: WorkflowKind, args: &Value) -> Result<Value>
         args.get("source_path")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("source_path is required"))?,
-    ));
+    ))?;
     let target_path = paths.resolve(Some(
         args.get("target_path")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("target_path is required"))?,
-    ));
+    ))?;
     let ledger_path = ledger_path(
         paths,
         &target_path,
         args.get("ledger_path").and_then(Value::as_str),
         kind,
-    );
+    )?;
     paths.require_read(&source_path)?;
     paths.require_read(&target_path)?;
     if action == "status" {

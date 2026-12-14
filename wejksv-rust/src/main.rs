@@ -143,6 +143,16 @@ async fn run(args: Args) -> Result<()> {
             state.replay.prune();
         }
     });
+    let weak_state = Arc::downgrade(&app_state);
+    let process_maintenance = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let Some(state) = weak_state.upgrade() else {
+                break;
+            };
+            state.processes.maintain().await;
+        }
+    });
     let app = Router::new()
         .route("/healthz", get(health))
         .route("/admin/state", get(admin_state))
@@ -188,6 +198,7 @@ async fn run(args: Args) -> Result<()> {
         .await;
     app_state.mcp_sessions.wait_idle().await;
     replay_cleanup.abort();
+    process_maintenance.abort();
     app_state.processes.shutdown().await;
     let _ = fs::remove_file(data_dir.join("wejksv.pid"));
     result?;
@@ -321,7 +332,7 @@ async fn admin_state(
     object.insert("connections".into(), json!(state.connections.rows()));
     object.insert(
         "processes".into(),
-        state.processes.list().await["processes"].clone(),
+        state.processes.list(None).await["processes"].clone(),
     );
     let known = headers
         .get("x-webjk-diagnostics-revision")
@@ -372,7 +383,7 @@ async fn admin_process_stop(
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
     match body.get("process_id").and_then(serde_json::Value::as_str) {
-        Some(id) => match state.processes.stop(id).await {
+        Some(id) => match state.processes.stop(None, id).await {
             Ok(v) => (StatusCode::OK, axum::Json(v)),
             Err(e) => (
                 StatusCode::BAD_REQUEST,

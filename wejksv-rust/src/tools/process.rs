@@ -23,6 +23,11 @@ use tokio::{
 use uuid::Uuid;
 
 const PROCESS_TAIL_LIMIT: usize = 200_000;
+const MAX_BACKGROUND_JOBS: usize = 32;
+const MAX_FINISHED_JOBS: usize = 128;
+const FINISHED_TTL_SECONDS: u64 = 24 * 3600;
+const MAX_WAIT_SECONDS: u64 = 20;
+const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn process_isolation_mode() -> &'static str {
     if cfg!(windows) {
@@ -254,6 +259,9 @@ pub(super) struct Capture {
     spill_file: Option<fs::File>,
     complete: String,
     spill_failed: bool,
+    spill_bytes: usize,
+    spill_capped: bool,
+    changed: Option<Arc<tokio::sync::Notify>>,
 }
 impl Capture {
     pub(super) fn new(head_limit: usize, tail_limit: usize) -> Self {
@@ -269,6 +277,9 @@ impl Capture {
             spill_file: None,
             complete: String::new(),
             spill_failed: false,
+            spill_bytes: 0,
+            spill_capped: false,
+            changed: None,
         }
     }
     fn with_spill(mut self, path: PathBuf, threshold: usize) -> Self {
@@ -276,17 +287,40 @@ impl Capture {
         self.spill_threshold = threshold.max(1);
         self
     }
+    fn with_notification(mut self, changed: Arc<tokio::sync::Notify>) -> Self {
+        self.changed = Some(changed);
+        self
+    }
     pub(super) fn append(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let text_chars = if text.is_ascii() {
+            text.len()
+        } else {
+            text.chars().count()
+        };
         if let Some(path) = self.spill_path.as_ref()
             && !self.spill_failed
         {
             if let Some(file) = self.spill_file.as_mut() {
-                if file.write_all(text.as_bytes()).is_err() {
-                    self.spill_failed = true;
+                if !self.spill_capped {
+                    let mut size = text
+                        .len()
+                        .min(MAX_ARTIFACT_BYTES.saturating_sub(self.spill_bytes));
+                    while !text.is_char_boundary(size) {
+                        size -= 1;
+                    }
+                    if file.write_all(&text.as_bytes()[..size]).is_err() {
+                        self.spill_failed = true;
+                    } else {
+                        self.spill_bytes += size;
+                        self.spill_capped = size != text.len();
+                    }
                 }
             } else {
                 self.complete.push_str(text);
-                if self.total + text.chars().count() > self.spill_threshold {
+                if self.total.saturating_add(text_chars) > self.spill_threshold {
                     let opened = path
                         .parent()
                         .map(fs::create_dir_all)
@@ -300,7 +334,8 @@ impl Capture {
                     match opened {
                         Ok(mut file) => {
                             if file.write_all(self.complete.as_bytes()).is_ok() {
-                                self.complete.clear();
+                                self.spill_bytes = self.complete.len();
+                                self.complete = String::new();
                                 self.spill_file = Some(file);
                             } else {
                                 self.spill_failed = true;
@@ -311,18 +346,34 @@ impl Capture {
                 }
             }
         }
-        for ch in text.chars() {
-            self.total += 1;
-            if self.head_chars < self.head_limit {
-                self.head.push(ch);
-                self.head_chars += 1
+        // Only walk the retained tail, not every character of discarded
+        // output. ASCII chunks use the byte length; Unicode remains scalar-safe.
+        self.total = self.total.saturating_add(text_chars);
+        let head_count = self
+            .head_limit
+            .saturating_sub(self.head_chars)
+            .min(text_chars);
+        if head_count > 0 {
+            self.head.extend(text.chars().take(head_count));
+            self.head_chars += head_count;
+        }
+        if self.tail_limit > 0 {
+            if text_chars >= self.tail_limit {
+                self.tail.clear();
+                self.tail
+                    .extend(text.chars().skip(text_chars - self.tail_limit));
+            } else {
+                let discard = self
+                    .tail
+                    .len()
+                    .saturating_add(text_chars)
+                    .saturating_sub(self.tail_limit);
+                self.tail.drain(..discard);
+                self.tail.extend(text.chars());
             }
-            if self.tail_limit > 0 {
-                self.tail.push_back(ch);
-                if self.tail.len() > self.tail_limit {
-                    self.tail.pop_front();
-                }
-            }
+        }
+        if let Some(changed) = &self.changed {
+            changed.notify_waiters();
         }
     }
     fn render(&self, max: usize) -> (String, bool, usize) {
@@ -378,7 +429,8 @@ impl Capture {
                 .and_then(|mut file| file.write_all(self.complete.as_bytes()).map(|_| file))
             {
                 Ok(file) => {
-                    self.complete.clear();
+                    self.spill_bytes = self.complete.len();
+                    self.complete = String::new();
                     self.spill_file = Some(file);
                 }
                 Err(_) => {
@@ -587,6 +639,7 @@ fn resume_primary_thread(pid: u32) -> Result<()> {
 
 struct ProcessJob {
     id: String,
+    owner: String,
     pid: u32,
     command: String,
     cwd: String,
@@ -597,6 +650,7 @@ struct ProcessJob {
     output: Arc<Mutex<Capture>>,
     ended_at: Mutex<Option<u64>>,
     stopped: Mutex<bool>,
+    changed: Arc<tokio::sync::Notify>,
     job_object: Option<ProcessJobObject>,
 }
 impl Drop for ProcessJob {
@@ -661,6 +715,7 @@ impl Processes {
         }
     }
     pub async fn run(&self, command: &str, cwd: &Path, timeout: u64, max: usize) -> Result<Value> {
+        validate_command(command)?;
         if !cwd.is_dir() {
             bail!("{} is not a directory", cwd.display())
         }
@@ -725,28 +780,51 @@ impl Processes {
             returned_stdout.chars().count() + returned_stderr.chars().count() < raw_returned_chars;
         let stdout_artifact_path = out.artifact_path(stdout_truncated);
         let stderr_artifact_path = err.artifact_path(stderr_truncated);
-        Ok(
-            json!({"cwd":cwd.display().to_string(),"command":command,"return_code":return_code,"timed_out":timed_out,"duration_ms":started.elapsed().as_millis(),"process_isolation":process_isolation,"stdout":returned_stdout,"stderr":returned_stderr,"stdout_chars":stdout_chars,"stderr_chars":stderr_chars,"returned_output_chars":returned_stdout.chars().count()+returned_stderr.chars().count(),"stdout_truncated":stdout_truncated,"stderr_truncated":stderr_truncated,"stdout_omitted_chars":stdout_omitted,"stderr_omitted_chars":stderr_omitted,"output_truncated":stdout_truncated||stderr_truncated,"output_compressed":output_compressed,"stdout_artifact_path":stdout_artifact_path,"stderr_artifact_path":stderr_artifact_path}),
-        )
+        let mut result = json!({"cwd":cwd.display().to_string(),"command":command,"return_code":return_code,"timed_out":timed_out,"duration_ms":started.elapsed().as_millis(),"process_isolation":process_isolation,"stdout":returned_stdout,"stderr":returned_stderr,"stdout_chars":stdout_chars,"stderr_chars":stderr_chars,"returned_output_chars":returned_stdout.chars().count()+returned_stderr.chars().count(),"stdout_truncated":stdout_truncated,"stderr_truncated":stderr_truncated,"stdout_omitted_chars":stdout_omitted,"stderr_omitted_chars":stderr_omitted,"output_truncated":stdout_truncated||stderr_truncated,"output_compressed":output_compressed,"stdout_artifact_path":stdout_artifact_path,"stderr_artifact_path":stderr_artifact_path});
+        if out.spill_capped {
+            result["stdout_artifact_truncated"] = json!(true);
+        }
+        if err.spill_capped {
+            result["stderr_artifact_truncated"] = json!(true);
+        }
+        Ok(result)
     }
-    pub fn start(&self, command: &str, cwd: &Path) -> Result<Value> {
+    pub fn start(&self, owner: &str, command: &str, cwd: &Path) -> Result<Value> {
+        validate_command(command)?;
         if !cwd.is_dir() {
             bail!("{} is not a directory", cwd.display())
         }
         self.cleanup_stale();
+        // Serialize reservation and registration. Running jobs are never
+        // evicted to make room for a new one.
+        let mut jobs = self.jobs.lock();
+        if jobs
+            .values()
+            .filter(|job| job.ended_at.lock().is_none())
+            .count()
+            >= MAX_BACKGROUND_JOBS
+        {
+            return Err(crate::tool_error::user(
+                crate::tool_error::ToolErrorKind::InvalidInput,
+                "background process capacity reached; wait for or stop an existing process",
+            ));
+        }
         let mut cmd = powershell(command, cwd);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let (mut child, job_object) = spawn_managed(&mut cmd)?;
         let pid = child.id().unwrap_or(0);
         let id = Uuid::new_v4().simple().to_string();
+        let changed = Arc::new(tokio::sync::Notify::new());
         let output = Arc::new(Mutex::new(
             Capture::new(0, PROCESS_TAIL_LIMIT)
-                .with_spill(self.artifact(&id, "combined"), PROCESS_TAIL_LIMIT),
+                .with_spill(self.artifact(&id, "combined"), PROCESS_TAIL_LIMIT)
+                .with_notification(changed.clone()),
         ));
         let stdout_task = spawn_capture(child.stdout.take(), output.clone(), "");
         let stderr_task = spawn_capture(child.stderr.take(), output.clone(), "[stderr] ");
         let job = Arc::new(ProcessJob {
             id: id.clone(),
+            owner: owner.to_owned(),
             pid,
             command: command.into(),
             cwd: cwd.display().to_string(),
@@ -756,21 +834,60 @@ impl Processes {
             output,
             ended_at: Mutex::new(None),
             stopped: Mutex::new(false),
+            changed,
             job_object,
         });
-        self.jobs.lock().insert(id.clone(), job.clone());
+        jobs.insert(id.clone(), job.clone());
         Ok(job_row(&job, None))
     }
-    pub async fn status(&self, id: &str, tail: usize, cursor: Option<usize>) -> Result<Value> {
-        let job = self
-            .jobs
-            .lock()
-            .get(id)
-            .cloned()
-            .context("unknown process_id")?;
-        let mut child = job.child.lock().await;
-        let code = poll_exit(&job, &mut child)?;
-        drop(child);
+    fn lookup(&self, owner: Option<&str>, id: &str) -> Result<Arc<ProcessJob>> {
+        self.jobs.lock().get(id).filter(|job| owner.is_none_or(|owner| job.owner == owner)).cloned()
+            .ok_or_else(|| crate::tool_error::user(crate::tool_error::ToolErrorKind::NotFound,
+                "unknown process_id; list your active/recent processes; IDs do not survive server restart"))
+    }
+    pub async fn status(
+        &self,
+        owner: Option<&str>,
+        id: &str,
+        tail: usize,
+        cursor: Option<usize>,
+        wait_seconds: u64,
+    ) -> Result<Value> {
+        self.wait_status(owner, id, tail, cursor, wait_seconds, false)
+            .await
+    }
+    pub async fn wait_status(
+        &self,
+        owner: Option<&str>,
+        id: &str,
+        tail: usize,
+        cursor: Option<usize>,
+        wait_seconds: u64,
+        until_exit: bool,
+    ) -> Result<Value> {
+        let job = self.lookup(owner, id)?;
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(wait_seconds.min(MAX_WAIT_SECONDS));
+        let code = loop {
+            let changed = job.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let code = {
+                let mut child = job.child.lock().await;
+                poll_exit(&job, &mut child)?
+            };
+            let has_output = job.output.lock().total > cursor.unwrap_or(0);
+            if code.is_some()
+                || (!until_exit && has_output)
+                || tokio::time::Instant::now() >= deadline
+            {
+                break code;
+            }
+            // A periodic wake also handles quiet processes without requiring
+            // another client's health/status request to observe their exit.
+            let next = deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+            let _ = tokio::time::timeout_at(next, changed).await;
+        };
         if code.is_some() {
             drain_job(&job).await;
         }
@@ -786,13 +903,22 @@ impl Processes {
         object.insert("output_dropped_chars".into(), json!(dropped));
         object.insert("output_truncated".into(), json!(truncated || dropped > 0));
         object.insert("output_artifact_path".into(), json!(artifact_path));
+        if output.spill_capped {
+            object.insert("output_artifact_truncated".into(), json!(true));
+        }
         Ok(row)
     }
-    pub async fn list(&self) -> Value {
-        let jobs: Vec<_> = self.jobs.lock().values().cloned().collect();
+    pub async fn list(&self, owner: Option<&str>) -> Value {
+        let jobs: Vec<_> = self
+            .jobs
+            .lock()
+            .values()
+            .filter(|job| owner.is_none_or(|owner| job.owner == owner))
+            .cloned()
+            .collect();
         let mut rows = Vec::new();
         for j in jobs {
-            if let Ok(v) = self.status(&j.id, 2000, None).await {
+            if let Ok(v) = self.status(owner, &j.id, 2000, None, 0).await {
                 rows.push(v)
             }
         }
@@ -800,13 +926,8 @@ impl Processes {
         self.cleanup_stale();
         json!({"processes":rows})
     }
-    pub async fn stop(&self, id: &str) -> Result<Value> {
-        let job = self
-            .jobs
-            .lock()
-            .get(id)
-            .cloned()
-            .context("unknown process_id")?;
+    pub async fn stop(&self, owner: Option<&str>, id: &str) -> Result<Value> {
+        let job = self.lookup(owner, id)?;
         let mut child = job.child.lock().await;
         if poll_exit(&job, &mut child)?.is_none() {
             stop_child(&mut child, job.job_object.as_ref()).await?;
@@ -837,12 +958,48 @@ impl Processes {
             }
         }
     }
-    fn cleanup_stale(&self) {
-        self.count(); // observe exited jobs even if no client queried their status
-        let cutoff = now().saturating_sub(3600);
-        self.jobs
+    pub async fn maintain(&self) {
+        self.count();
+        let ended: Vec<_> = self
+            .jobs
             .lock()
-            .retain(|_, job| job.ended_at.lock().is_none_or(|ended| ended >= cutoff));
+            .values()
+            .filter(|job| job.ended_at.lock().is_some())
+            .cloned()
+            .collect();
+        for job in ended {
+            drain_job(&job).await;
+        }
+        self.cleanup_stale();
+    }
+    pub async fn revoke_owner(&self, owner: &str) {
+        let ids: Vec<_> = self
+            .jobs
+            .lock()
+            .values()
+            .filter(|job| job.owner == owner && job.ended_at.lock().is_none())
+            .map(|job| job.id.clone())
+            .collect();
+        for id in ids {
+            if let Err(error) = self.stop(Some(owner), &id).await {
+                eprintln!("warning: revoked background job could not be stopped: {error}");
+            }
+        }
+    }
+    fn cleanup_stale(&self) {
+        self.count();
+        let cutoff = now().saturating_sub(FINISHED_TTL_SECONDS);
+        let mut jobs = self.jobs.lock();
+        jobs.retain(|_, job| job.ended_at.lock().is_none_or(|ended| ended >= cutoff));
+        let mut finished: Vec<_> = jobs
+            .iter()
+            .filter_map(|(id, job)| job.ended_at.lock().map(|end| (end, id.clone())))
+            .collect();
+        finished.sort_unstable();
+        let excess = finished.len().saturating_sub(MAX_FINISHED_JOBS);
+        for (_, id) in finished.into_iter().take(excess) {
+            jobs.remove(&id);
+        }
     }
 }
 fn poll_exit(job: &ProcessJob, child: &mut Child) -> Result<Option<i32>> {
@@ -852,6 +1009,7 @@ fn poll_exit(job: &ProcessJob, child: &mut Child) -> Result<Option<i32>> {
     let mut ended = job.ended_at.lock();
     if ended.is_none() {
         *ended = Some(now());
+        job.changed.notify_waiters();
         if let Some(object) = &job.job_object {
             object.terminate();
         }
@@ -997,6 +1155,21 @@ async fn terminate_tree(pid: u32) {
             .await;
     }
 }
+fn validate_command(command: &str) -> Result<()> {
+    if command.contains('\0') {
+        return Err(crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            "command contains a NUL character",
+        ));
+    }
+    if command.trim().is_empty() {
+        return Err(crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            "command must not be empty",
+        ));
+    }
+    Ok(())
+}
 fn powershell(command: &str, cwd: &Path) -> Command {
     let mut cmd = Command::new("powershell.exe");
     cmd.args([
@@ -1119,6 +1292,7 @@ mod tests {
         fs::create_dir_all(&root)?;
         let processes = Processes::new(root.clone());
         let result = processes.start(
+            "",
             "Start-Sleep -Milliseconds 300; [Console]::Write('last-output')",
             &root,
         )?;
@@ -1132,7 +1306,7 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let row = processes.status(id, 1000, Some(0)).await?;
+        let row = processes.status(Some(""), id, 1000, Some(0), 0).await?;
         assert_eq!(row["status"], "completed");
         assert!(row["output"].as_str().unwrap().contains("last-output"));
         assert!(row["ended_at"].is_number());
@@ -1140,6 +1314,163 @@ mod tests {
         drop(processes);
         fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn long_wait_returns_same_job_and_is_owner_scoped() -> Result<()> {
+        let root = env::temp_dir().join(format!("wjk-long-wait-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let processes = Processes::new(root.clone());
+        let started = processes.start(
+            "grant-a",
+            "Start-Sleep -Seconds 2; Write-Output done",
+            &root,
+        )?;
+        let id = started["process_id"].as_str().unwrap();
+        assert!(
+            processes
+                .status(Some("grant-b"), id, 1000, None, 0)
+                .await
+                .is_err()
+        );
+        assert!(processes.stop(Some("grant-b"), id).await.is_err());
+        assert!(
+            processes.list(Some("grant-b")).await["processes"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let first = processes
+            .wait_status(Some("grant-a"), id, 1000, Some(0), 1, true)
+            .await?;
+        assert_eq!(first["status"], "running");
+        let final_row = processes
+            .status(Some("grant-a"), id, 1000, Some(0), 5)
+            .await?;
+        let final_row = if final_row["status"] == "running" {
+            processes
+                .wait_status(Some("grant-a"), id, 1000, Some(0), 5, true)
+                .await?
+        } else {
+            final_row
+        };
+        assert_eq!(final_row["process_id"], started["process_id"]);
+        assert_eq!(final_row["pid"], started["pid"]);
+        assert_eq!(final_row["status"], "completed");
+        assert!(final_row["output"].as_str().unwrap().contains("done"));
+        assert!(
+            processes
+                .status(
+                    Some("grant-a"),
+                    id,
+                    1000,
+                    final_row["next_output_cursor"].as_u64().map(|x| x as usize),
+                    0
+                )
+                .await?["output"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+        processes.maintain().await;
+        assert_eq!(processes.count(), 0);
+        drop(processes);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn capture_chunks_match_previous_scalar_ring() {
+        let mut output = Capture::new(9, 17);
+        let mut expected = String::new();
+        for part in ["ab", "한국어🙂", "z".repeat(53).as_str(), "last🙂"] {
+            expected.push_str(part);
+            output.append(part);
+            let chars: Vec<_> = expected.chars().collect();
+            assert_eq!(output.total, chars.len());
+            assert_eq!(output.head, chars.iter().take(9).collect::<String>());
+            assert_eq!(
+                output.tail(17),
+                chars[chars.len().saturating_sub(17)..]
+                    .iter()
+                    .collect::<String>()
+            );
+        }
+    }
+
+    #[test]
+    fn spill_cap_preserves_unicode_boundary_and_tail() -> Result<()> {
+        let root = env::temp_dir().join(format!("wjk-output-cap-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let path = root.join("output.log");
+        let mut capture = Capture::new(0, 16).with_spill(path.clone(), 1);
+        capture.append("ab");
+        capture.spill_bytes = MAX_ARTIFACT_BYTES - 3;
+        capture.append("🙂xyz");
+        assert!(capture.spill_capped);
+        capture.append("final");
+        assert_eq!(capture.tail(16), "ab🙂xyzfinal");
+        assert_eq!(capture.artifact_path(false).as_deref(), path.to_str());
+        drop(capture);
+        assert_eq!(fs::read(&path)?, b"ab");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "manual release capture throughput comparison"]
+    fn benchmark_capture_chunks() {
+        fn old_append(out: &mut Capture, text: &str) {
+            for ch in text.chars() {
+                out.total += 1;
+                if out.head_chars < out.head_limit {
+                    out.head.push(ch);
+                    out.head_chars += 1;
+                }
+                if out.tail_limit > 0 {
+                    out.tail.push_back(ch);
+                    if out.tail.len() > out.tail_limit {
+                        out.tail.pop_front();
+                    }
+                }
+            }
+        }
+        let text = "x".repeat(65536);
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for trial in 0..15 {
+            for new in if trial % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            } {
+                let mut capture = Capture::new(100000, 200000);
+                let begin = Instant::now();
+                for _ in 0..64 {
+                    if new {
+                        capture.append(&text);
+                    } else {
+                        old_append(&mut capture, &text);
+                    }
+                }
+                let elapsed = begin.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(capture.total, 4194304);
+                assert_eq!(capture.head.len(), 100000);
+                assert_eq!(capture.tail.len(), 200000);
+                std::hint::black_box(capture);
+                if new {
+                    after.push(elapsed);
+                } else {
+                    before.push(elapsed);
+                }
+            }
+        }
+        before.sort_by(f64::total_cmp);
+        after.sort_by(f64::total_cmp);
+        println!(
+            "CAPTURE 4MiB baseline_p50_ms={:.3} chunked_p50_ms={:.3}",
+            before[7], after[7]
+        );
     }
 
     #[test]

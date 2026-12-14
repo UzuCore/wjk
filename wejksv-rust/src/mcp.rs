@@ -23,7 +23,7 @@ impl Drop for McpCallGuard {
 }
 use crate::replay::{Lease, ReplayBody, ResumeError};
 use crate::state::SessionError;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use axum::{
     Json,
     body::{Body, Bytes},
@@ -1123,8 +1123,9 @@ fn tool_output_schema(name: &str) -> Value {
                 output_obj(json!({"deleted":{"type":"string"}}), &["deleted"])
             ]
         }),
-        "run_command" => command_output(),
-        "exec_command" => json!({"type":"object","oneOf":[command_output(),process_output(false)]}),
+        "run_command" | "exec_command" => {
+            json!({"type":"object","oneOf":[command_output(),process_output(false)]})
+        }
         "start_process" | "stop_process" => process_output(false),
         "process_status" => process_output(true),
         "list_processes" => output_obj(
@@ -1197,7 +1198,7 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     }
     all.push(descriptor("list_directory","List one directory in stable pages. Returns names only by default; set details=true only when file metadata is needed. Prefer search_files when the target name or text is already known.",obj(json!({"path":nullable("string",Value::Null),"max_entries":{"type":"integer","default":100,"minimum":1,"maximum":1000},"cursor":nullable("string",Value::Null),"details":{"type":"boolean","default":false}}),&[]),ro.clone()));
     all.push(descriptor("read_text_file","Read a bounded UTF-8 range. Continue with next_start_line and next_start_char when truncated.",obj(json!({"path":{"type":"string"},"start_line":{"type":"integer","default":1},"max_lines":{"type":"integer","default":2000},"max_chars":{"type":"integer","default":20000},"start_char":{"type":"integer","default":0}}),&["path"]),ro.clone()));
-    all.push(descriptor("read_text_files",&format!("Read up to {} independent text ranges in one call with one shared output budget.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(json!({"path":{"type":"string","minLength":1},"start_line":{"type":"integer","default":1,"minimum":1},"max_lines":{"type":"integer","default":500,"minimum":1,"maximum":10000},"max_chars":{"type":"integer","default":10000,"minimum":1000,"maximum":50000},"start_char":{"type":"integer","default":0,"minimum":0}}),&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
+    all.push(descriptor("read_text_files",&format!("Batch up to {} independent read-only operations in one call. Default kind=read; optional kind=search, list, changes, or instructions. Prefer a mixed batch over separate tool calls. One shared output budget; results remain in request order.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(json!({"kind":{"type":"string","enum":["read","search","list","changes","instructions"],"default":"read"},"path":{"type":"string","minLength":1},"start_line":{"type":"integer","default":1,"minimum":1},"max_lines":{"type":"integer","default":500,"minimum":1,"maximum":10000},"max_chars":{"type":"integer","default":10000,"minimum":1000,"maximum":50000},"start_char":{"type":"integer","default":0,"minimum":0},"query":{"type":"string"},"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":100},"max_entries":{"type":"integer","default":50,"minimum":1,"maximum":1000},"cursor":nullable("string",Value::Null),"details":{"type":"boolean","default":false},"known_digest":nullable("string",Value::Null)}),&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
     all.push(descriptor(
         "workflow_inspect",
         "First pulse: snapshot declared target hashes and applicable instructions, gather bounded evidence, and choose language-aware verification commands. No project files are changed.",
@@ -1280,8 +1281,8 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     ));
     if !full {
         all.push(descriptor("path_operation","Create a directory, copy, move, or delete a local path.",obj(json!({"operation":{"type":"string","enum":["mkdir","copy","move","delete"]},"path":{"type":"string"},"destination":nullable("string",Value::Null),"overwrite":{"type":"boolean","default":false},"recursive":{"type":"boolean","default":false},"parents":{"type":"boolean","default":true},"confirm_path":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["operation","path"]),destructive));
-        all.push(descriptor("exec_command","Run PowerShell and either wait for completion or return a background process ID.",obj(json!({"command":{"type":"string"},"cwd":nullable("string",Value::Null),"background":{"type":"boolean","default":false},"timeout_seconds":{"type":"integer","default":120},"max_output_chars":{"type":"integer","default":100000},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute));
-        all.push(descriptor("process_control","List, inspect, or stop background jobs created by exec_command. For status, pass the previous next_output_cursor to receive only new output.",obj(json!({"action":{"type":"string","enum":["list","status","stop"]},"process_id":nullable("string",Value::Null),"tail_chars":{"type":"integer","default":20000},"output_cursor":nullable("integer",Value::Null)}),&["action"]),annotation(false,true,false)));
+        all.push(descriptor("exec_command","Run PowerShell. For long work use background=true or background_after_seconds (1-20) to return a managed process ID without restarting the command.",obj(json!({"background_after_seconds":nullable("integer",Value::Null),"command":{"type":"string"},"cwd":nullable("string",Value::Null),"background":{"type":"boolean","default":false},"timeout_seconds":{"type":"integer","default":120},"max_output_chars":{"type":"integer","default":100000},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute));
+        all.push(descriptor("process_control","List, inspect, or stop background jobs created by exec_command. For status, pass the previous next_output_cursor to receive only new output; wait_seconds waits for new output or completion (up to 20s).",obj(json!({"action":{"type":"string","enum":["list","status","stop"]},"process_id":nullable("string",Value::Null),"tail_chars":{"type":"integer","default":20000},"output_cursor":nullable("integer",Value::Null),"wait_seconds":{"type":"integer","minimum":0,"maximum":20,"default":0}}),&["action"]),annotation(false,true,false)));
     } else {
         all.push(descriptor("write_text_file","Write one UTF-8 text file atomically.",obj(json!({"path":{"type":"string"},"content":{"type":"string"},"create_parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","content"]),write.clone()));
         all.push(descriptor("replace_text","Replace exact text atomically.",obj(json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"count":{"type":"integer","default":0},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","old","new"]),write.clone()));
@@ -1289,9 +1290,9 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
         all.push(descriptor("move_path","Move a file or directory.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["source","destination"]),destructive.clone()));
         all.push(descriptor("copy_path","Copy a file or directory.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["source","destination"]),write.clone()));
         all.push(descriptor("delete_path","Delete a confirmed path.",obj(json!({"path":{"type":"string"},"recursive":{"type":"boolean","default":false},"confirm_path":{"type":"string"},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","confirm_path"]),destructive.clone()));
-        all.push(descriptor("run_command","Run a bounded PowerShell command.",obj(json!({"command":{"type":"string"},"cwd":nullable("string",Value::Null),"timeout_seconds":{"type":"integer","default":120},"max_output_chars":{"type":"integer","default":100000},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute.clone()));
+        all.push(descriptor("run_command","Run a bounded PowerShell command. Optional background_after_seconds (1-20) returns the same managed process if it is still running.",obj(json!({"background_after_seconds":nullable("integer",Value::Null),"command":{"type":"string"},"cwd":nullable("string",Value::Null),"timeout_seconds":{"type":"integer","default":120},"max_output_chars":{"type":"integer","default":100000},"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute.clone()));
         all.push(descriptor("start_process","Start a background PowerShell process.",obj(json!({"command":{"type":"string"},"cwd":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["command"]),execute));
-        all.push(descriptor("process_status","Inspect a background process. Pass the previous next_output_cursor to receive only new output.",obj(json!({"process_id":{"type":"string"},"tail_chars":{"type":"integer","default":20000},"output_cursor":nullable("integer",Value::Null)}),&["process_id"]),ro.clone()));
+        all.push(descriptor("process_status","Inspect a background process. Pass the previous next_output_cursor to receive only new output; wait_seconds waits for new output or completion (up to 20s).",obj(json!({"process_id":{"type":"string"},"tail_chars":{"type":"integer","default":20000},"output_cursor":nullable("integer",Value::Null),"wait_seconds":{"type":"integer","minimum":0,"maximum":20,"default":0}}),&["process_id"]),ro.clone()));
         all.push(descriptor(
             "list_processes",
             "List background processes.",
@@ -1347,6 +1348,158 @@ async fn persist_wave_diagnostics(
     Ok(())
 }
 
+// The mixed batch is intentionally read-only and uses the same path policy
+// and bounded operations as individual tools. It is not a generic RPC batch
+// that could bypass mutation receipts or instruction authorization.
+async fn inspect_one(
+    state: Arc<AppState>,
+    ctx: CallContext,
+    item: Value,
+    budget: usize,
+) -> Result<Value> {
+    ctx.check(&state)?;
+    let kind = opt(&item, "kind").unwrap_or("read");
+    let path = s(&item, "path")?;
+    let cap = u(&item, "max_chars", 10000).clamp(1000, 50000) as usize;
+    let cap = cap.min(budget.saturating_sub(512).max(1000));
+    match kind {
+        "search" => {
+            state
+                .paths
+                .search(
+                    s(&item, "query")?,
+                    Some(path),
+                    opt(&item, "glob"),
+                    b(&item, "regex", false),
+                    u(&item, "max_results", 100) as usize,
+                    cap,
+                )
+                .await
+        }
+        "changes" => state.paths.git_changes(Some(path), cap).await,
+        "read" | "list" | "instructions" => {
+            let permit = SYNC_TOOL_SLOTS
+                .acquire()
+                .await
+                .map_err(|_| anyhow::anyhow!("tool worker unavailable"))?;
+            // Acquire an owned slot before starting a blocking operation.
+            // The static semaphore's permit stays held until the worker exits.
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                ctx.check(&state)?;
+                let path = s(&item, "path")?;
+                match opt(&item, "kind").unwrap_or("read") {
+                    "read" => state.paths.read_text(
+                        path,
+                        u(&item, "start_line", 1) as usize,
+                        u(&item, "max_lines", 500) as usize,
+                        cap,
+                        u(&item, "start_char", 0) as usize,
+                    ),
+                    "list" => state.paths.list_directory(
+                        Some(path),
+                        u(&item, "max_entries", 50).clamp(1, 1000) as usize,
+                        opt(&item, "cursor"),
+                        b(&item, "details", false),
+                    ),
+                    "instructions" => state
+                        .paths
+                        .project_instructions(&[path.to_string()], opt(&item, "known_digest")),
+                    _ => unreachable!(),
+                }
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("inspection worker failed: {error}"))?
+        }
+        _ => Err(crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            "unknown inspection kind; supported: read, search, list, changes, instructions",
+        )),
+    }
+}
+
+async fn mixed_inspect_batch(
+    state: &Arc<AppState>,
+    requests: &[Value],
+    total_budget: usize,
+    ctx: &CallContext,
+) -> Result<Value> {
+    let parallelism = state.config.work_profile.limits().batch_concurrency;
+    let mut remaining = total_budget;
+    let mut results = Vec::new();
+    let mut errors = 0usize;
+    let mut next = 0usize;
+    let mut diagnostics = Vec::new();
+    while next < requests.len() && remaining >= 1000 {
+        ctx.check(state)?;
+        let active = parallelism.min(requests.len() - next).min(remaining / 1000);
+        let budget = remaining / active;
+        let mut workers = tokio::task::JoinSet::new();
+        for (index, item) in requests.iter().enumerate().skip(next).take(active) {
+            let state = state.clone();
+            let ctx = ctx.clone();
+            let item = item.clone();
+            workers.spawn(async move {
+                let result = inspect_one(state, ctx, item, budget).await;
+                (index, result)
+            });
+        }
+        let mut wave = Vec::with_capacity(active);
+        while let Some(result) = workers.join_next().await {
+            wave.push(
+                result.map_err(|error| anyhow::anyhow!("inspection worker failed: {error}"))?,
+            );
+        }
+        wave.sort_by_key(|(index, _)| *index);
+        ctx.check(state)?;
+        for (index, result) in wave {
+            let item = &requests[index];
+            let kind = match opt(item, "kind").unwrap_or("read") {
+                "read" => "read",
+                "search" => "search",
+                "list" => "list",
+                "changes" => "changes",
+                "instructions" => "instructions",
+                _ => "invalid",
+            };
+            let mut row = match result {
+                Ok(value) => json!({"request_index":index,"kind":kind,"result":value}),
+                Err(error) => {
+                    errors += 1;
+                    let message = error.to_string();
+                    diagnostics.push((
+                        diagnostic_level(&error, &message),
+                        kind.to_owned(),
+                        message.clone(),
+                    ));
+                    json!({"request_index":index,"kind":kind,"error":message.chars().take(500).collect::<String>()})
+                }
+            };
+            let mut used = row.to_string().chars().count();
+            if used > budget {
+                // Do not silently truncate a JSON result in the middle of a
+                // field. The caller can retry the exact item with more budget.
+                if row.get("error").is_none() {
+                    errors += 1;
+                }
+                row = json!({"request_index":index,"kind":kind,"truncated":true,
+                    "error":"result exceeds shared output budget; retry this item alone or with smaller range"});
+                used = row.to_string().chars().count();
+            }
+            remaining = remaining.saturating_sub(used);
+            results.push(row);
+        }
+        next += active;
+    }
+    persist_wave_diagnostics(state, "mixed inspection", diagnostics).await?;
+    Ok(
+        json!({"requested":requests.len(),"completed":results.len(),"succeeded":results.len()-errors,
+        "errors":errors,"parallelism":parallelism,"returned_chars":total_budget-remaining,
+        "truncated":next<requests.len()||results.iter().any(|row|row["truncated"]==true||row["result"]["truncated"]==true),
+        "next_request_index":if next<requests.len(){Some(next)}else{None},"results":results}),
+    )
+}
+
 async fn read_text_files_batch(
     state: &Arc<AppState>,
     a: &Value,
@@ -1374,6 +1527,9 @@ async fn read_text_files_batch(
     }
     let total_budget = u(a, "max_total_chars", limits.batch_default_chars as u64)
         .clamp(1000, limits.batch_max_chars as u64) as usize;
+    if requests.iter().any(|item| item.get("kind").is_some()) {
+        return mixed_inspect_batch(state, &requests, total_budget, ctx).await;
+    }
     let mut remaining = total_budget;
     let mut results = Vec::new();
     let mut errors = 0usize;
@@ -1631,7 +1787,7 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 .await
         }
         "exec_command" | "run_command" => {
-            let cwd = p.resolve(opt(a, "cwd"));
+            let cwd = p.resolve(opt(a, "cwd"))?;
             p.require_read(&cwd)?;
             p.require_write(&cwd)?;
             let references = opt(a, "cwd").into_iter().collect::<Vec<_>>();
@@ -1640,8 +1796,36 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 std::slice::from_ref(&cwd),
                 opt(a, "instructions_digest"),
             )?;
+            let command = s(a, "command")?;
             if name == "exec_command" && b(a, "background", false) {
-                state.processes.start(s(a, "command")?, &cwd)
+                state.processes.start(&ctx.auth.owner, command, &cwd)
+            } else if let Some(wait) = a.get("background_after_seconds").filter(|v| !v.is_null()) {
+                let wait = wait
+                    .as_u64()
+                    .filter(|v| (1..=20).contains(v))
+                    .ok_or_else(|| {
+                        crate::tool_error::user(
+                            crate::tool_error::ToolErrorKind::InvalidInput,
+                            "background_after_seconds must be between 1 and 20",
+                        )
+                    })?;
+                let started = state.processes.start(&ctx.auth.owner, command, &cwd)?;
+                let id = started["process_id"]
+                    .as_str()
+                    .context("background process missing ID")?;
+                let mut row = state
+                    .processes
+                    .wait_status(
+                        Some(&ctx.auth.owner),
+                        id,
+                        u(a, "max_output_chars", 100000) as usize,
+                        Some(0),
+                        wait,
+                        true,
+                    )
+                    .await?;
+                row["background_continues"] = json!(row["status"] == "running");
+                Ok(row)
             } else {
                 state
                     .processes
@@ -1655,7 +1839,7 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
             }
         }
         "start_process" => {
-            let cwd = p.resolve(opt(a, "cwd"));
+            let cwd = p.resolve(opt(a, "cwd"))?;
             p.require_read(&cwd)?;
             p.require_write(&cwd)?;
             let references = opt(a, "cwd").into_iter().collect::<Vec<_>>();
@@ -1664,37 +1848,53 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 std::slice::from_ref(&cwd),
                 opt(a, "instructions_digest"),
             )?;
-            state.processes.start(s(a, "command")?, &cwd)
+            state
+                .processes
+                .start(&ctx.auth.owner, s(a, "command")?, &cwd)
         }
         "process_status" => {
             state
                 .processes
                 .status(
+                    Some(&ctx.auth.owner),
                     s(a, "process_id")?,
                     u(a, "tail_chars", 20000) as usize,
                     a.get("output_cursor")
                         .and_then(Value::as_u64)
                         .map(|value| value as usize),
+                    u(a, "wait_seconds", 0),
                 )
                 .await
         }
-        "list_processes" => Ok(state.processes.list().await),
-        "stop_process" => state.processes.stop(s(a, "process_id")?).await,
+        "list_processes" => Ok(state.processes.list(Some(&ctx.auth.owner)).await),
+        "stop_process" => {
+            state
+                .processes
+                .stop(Some(&ctx.auth.owner), s(a, "process_id")?)
+                .await
+        }
         "process_control" => match s(a, "action")? {
-            "list" => Ok(state.processes.list().await),
+            "list" => Ok(state.processes.list(Some(&ctx.auth.owner)).await),
             "status" => {
                 state
                     .processes
                     .status(
+                        Some(&ctx.auth.owner),
                         s(a, "process_id")?,
                         u(a, "tail_chars", 20000) as usize,
                         a.get("output_cursor")
                             .and_then(Value::as_u64)
                             .map(|value| value as usize),
+                        u(a, "wait_seconds", 0),
                     )
                     .await
             }
-            "stop" => state.processes.stop(s(a, "process_id")?).await,
+            "stop" => {
+                state
+                    .processes
+                    .stop(Some(&ctx.auth.owner), s(a, "process_id")?)
+                    .await
+            }
             x => bail!("unknown process action: {x}"),
         },
         _ => {

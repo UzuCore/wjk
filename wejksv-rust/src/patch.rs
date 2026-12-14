@@ -155,8 +155,11 @@ fn parse(patch: &str) -> Result<Vec<Operation>> {
                     removes += 1
                 }
             }
-            if adds == 0 && removes == 0 {
-                bail!("Update hunk has no changes: {path}")
+            if old.is_empty() && new.is_empty() {
+                return Err(crate::tool_error::user(
+                    crate::tool_error::ToolErrorKind::InvalidInput,
+                    format!("Empty update hunk: {path}"),
+                ));
             }
             hunks.push(Hunk {
                 old,
@@ -167,7 +170,10 @@ fn parse(patch: &str) -> Result<Vec<Operation>> {
             })
         }
         if hunks.is_empty() && moveto.is_none() {
-            bail!("Update File needs a hunk or Move to: {path}")
+            return Err(crate::tool_error::user(
+                crate::tool_error::ToolErrorKind::InvalidInput,
+                format!("Update File needs a hunk or Move to: {path}"),
+            ));
         }
         out.push(Operation {
             kind,
@@ -180,10 +186,44 @@ fn parse(patch: &str) -> Result<Vec<Operation>> {
     if out.is_empty() {
         bail!("Patch contains no file operations")
     }
+    if !out.iter().any(|op| {
+        op.kind != "update"
+            || op.moveto.is_some()
+            || op.hunks.iter().any(|h| h.additions != 0 || h.removals != 0)
+    }) {
+        return Err(crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            "Patch contains only context assertions; no file changes requested",
+        ));
+    }
     if out.len() > MAX_PATCH_FILES {
         bail!("Patch contains more than {MAX_PATCH_FILES} file operations")
     }
     Ok(out)
+}
+
+fn context_hint(lines: &[String], old: &[String], cursor: usize) -> String {
+    // Look for an exact nonblank anchor only. Do not guess a replacement.
+    // Return a line number, not private file contents, and bound the scan.
+    for (offset, anchor) in old.iter().enumerate().take(8) {
+        if anchor.trim().is_empty() {
+            continue;
+        }
+        if let Some((index, _)) = lines
+            .iter()
+            .enumerate()
+            .skip(cursor)
+            .take(20_000)
+            .find(|(_, line)| line.as_str() == anchor.as_str())
+        {
+            return format!(
+                "Matching context anchor near line {}; reread lines around {} before retrying.",
+                index + 1,
+                index.saturating_sub(offset) + 1
+            );
+        }
+    }
+    "Reread the target and use its exact current lines before retrying.".into()
 }
 
 fn patch_payload(payload: &[u8], op: &Operation, path: &Path) -> Result<Vec<u8>> {
@@ -211,9 +251,10 @@ fn patch_payload(payload: &[u8], op: &Operation, path: &Path) -> Result<Vec<u8>>
             .find(|&idx| lines.get(idx..idx + h.old.len()) == Some(h.old.as_slice()))
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Patch context was not found in {} (hunk {})",
+                    "Patch context was not found in {} (hunk {}). {}",
                     path.display(),
-                    number + 1
+                    number + 1,
+                    context_hint(&lines, &h.old, cursor)
                 )
             })?;
         if h.eof && position + h.old.len() != lines.len() {
@@ -223,8 +264,13 @@ fn patch_payload(payload: &[u8], op: &Operation, path: &Path) -> Result<Vec<u8>>
                 path.display()
             )
         }
-        lines.splice(position..position + h.old.len(), h.new.clone());
+        if h.old != h.new {
+            lines.splice(position..position + h.old.len(), h.new.clone());
+        }
         cursor = position + h.new.len();
+    }
+    if op.hunks.iter().all(|h| h.old == h.new) {
+        return Ok(payload.to_vec());
     }
     let mut result = lines.join(newline);
     if trailing {
@@ -244,8 +290,12 @@ fn plan(paths: &Paths, ops: &[Operation]) -> Result<Vec<Change>> {
     let mut planned = Vec::new();
     let mut total = 0;
     for op in ops {
-        let source = paths.resolve(Some(&op.path));
-        let destination = op.moveto.as_deref().map(|p| paths.resolve(Some(p)));
+        let source = paths.resolve(Some(&op.path))?;
+        let destination = op
+            .moveto
+            .as_deref()
+            .map(|p| paths.resolve(Some(p)))
+            .transpose()?;
         for identity in std::iter::once(&source).chain(destination.iter()) {
             if !reserved.insert(
                 Paths::policy_path(identity)
@@ -334,19 +384,17 @@ fn plan(paths: &Paths, ops: &[Operation]) -> Result<Vec<Change>> {
     Ok(planned)
 }
 
-pub(crate) fn affected_paths(paths: &Paths, patch: &str) -> Result<Vec<PathBuf>> {
-    let ops = parse(patch)?;
-    Ok(ops
-        .iter()
+fn resolve_affected(paths: &Paths, ops: &[Operation]) -> Result<Vec<PathBuf>> {
+    ops.iter()
         .flat_map(|operation| {
-            std::iter::once(paths.resolve(Some(&operation.path))).chain(
-                operation
-                    .moveto
-                    .as_deref()
-                    .map(|path| paths.resolve(Some(path))),
-            )
+            std::iter::once(operation.path.as_str()).chain(operation.moveto.as_deref())
         })
-        .collect())
+        .map(|path| paths.resolve(Some(path)))
+        .collect()
+}
+
+pub(crate) fn affected_paths(paths: &Paths, patch: &str) -> Result<Vec<PathBuf>> {
+    resolve_affected(paths, &parse(patch)?)
 }
 
 pub type PatchHistory = Vec<(PathBuf, Option<Vec<u8>>, Option<Vec<u8>>)>;
@@ -362,13 +410,7 @@ pub fn apply(
     expected: Option<ExpectedFiles<'_>>,
 ) -> Result<(Value, PatchHistory)> {
     let ops = parse(patch)?;
-    let affected: Vec<PathBuf> = ops
-        .iter()
-        .flat_map(|o| {
-            std::iter::once(paths.resolve(Some(&o.path)))
-                .chain(o.moveto.as_deref().map(|p| paths.resolve(Some(p))))
-        })
-        .collect();
+    let affected = resolve_affected(paths, &ops)?;
     let references = ops
         .iter()
         .flat_map(|operation| {
@@ -376,7 +418,7 @@ pub fn apply(
         })
         .collect::<Vec<_>>();
     paths.require_context(&references, &affected, digest)?;
-    let changes = plan(paths, &ops)?;
+    let mut changes = plan(paths, &ops)?;
     if let Some((root, expected)) = expected {
         // Bind the actual patch plan, not a previous read, to inspected hashes.
         for c in &changes {
@@ -397,6 +439,13 @@ pub fn apply(
                 }
             }
         }
+    }
+    changes.retain(|c| c.destination.is_some() || c.original != c.payload);
+    if changes.is_empty() {
+        return Err(crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            "Patch would make no file changes",
+        ));
     }
     let mut images: Vec<crate::recovery::ImageChange<'_>> = Vec::new();
     for c in &changes {
@@ -459,6 +508,28 @@ mod tests {
         fs::write(&path, b"our-edit")?;
         restore_if_unchanged(&path, Some(b"before"), Some(b"our-edit"))?;
         assert_eq!(fs::read(&path)?, b"before");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn context_assertions_do_not_prevent_valid_edits_or_weaken_matching() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("wjk-context-assertions-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let path = root.join("a.txt");
+        fs::write(&path, b"alpha\nbeta\n")?;
+        let paths = Paths::new(root.clone(), &root, root.join("state"));
+        let good = "*** Begin Patch\n*** Update File: a.txt\n@@\n-alpha\n+changed\n@@\n beta\n*** End Patch";
+        let bad = good.replace(" beta", " stale");
+        assert!(apply(&paths, "", &bad, None, None).is_err());
+        assert_eq!(fs::read(&path)?, b"alpha\nbeta\n");
+        apply(&paths, "", good, None, None)?;
+        assert_eq!(fs::read(&path)?, b"changed\nbeta\n");
+        let noop = "*** Begin Patch\n*** Update File: a.txt\n@@\n changed\n*** End Patch";
+        assert!(
+            crate::tool_error::kind(&apply(&paths, "", noop, None, None).unwrap_err()).is_some()
+        );
         fs::remove_dir_all(root)?;
         Ok(())
     }

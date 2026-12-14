@@ -173,7 +173,7 @@ impl Workflows {
 
     pub async fn inspect(&self, owner: &str, paths: &Paths, args: &Value) -> Result<Value> {
         let _guard = self.lock.lock().await;
-        let root = paths.resolve(args.get("path").and_then(Value::as_str));
+        let root = paths.resolve(args.get("path").and_then(Value::as_str))?;
         paths.require_read(&root)?;
         if !root.is_dir() {
             bail!("workflow path must be an existing directory")
