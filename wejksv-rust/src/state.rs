@@ -1,4 +1,4 @@
-use crate::storage::atomic_write;
+use crate::storage::JsonStore;
 use axum::body::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
-    fs,
     path::PathBuf,
     sync::{
         Arc,
@@ -86,22 +85,15 @@ pub struct Diagnostics {
     log: Mutex<DiagnosticLog>,
     next: AtomicU64,
     epoch: String,
-    state_path: PathBuf,
-    // A failed initial decode must not turn a damaged durable history into an empty file.
-    storage_readable: bool,
+    store: JsonStore,
 }
 
 impl Diagnostics {
     pub fn load(state_path: PathBuf) -> Self {
-        let (mut rows, storage_readable) = match fs::read(&state_path) {
-            Ok(payload) => match serde_json::from_slice::<VecDeque<DiagnosticEvent>>(&payload) {
-                Ok(rows) => (rows, true),
-                Err(_) => (VecDeque::new(), false),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (VecDeque::new(), true),
-            Err(_) => (VecDeque::new(), false),
-        };
-        if !storage_readable {
+        let (store, loaded) =
+            JsonStore::load::<VecDeque<DiagnosticEvent>>(state_path, 64 * 1024 * 1024);
+        let mut rows = loaded.unwrap_or_default();
+        if !store.available() {
             eprintln!("warning: diagnostic history could not be loaded; original file preserved");
         }
         let mut reclassified = false;
@@ -119,8 +111,7 @@ impl Diagnostics {
             log: Mutex::new(DiagnosticLog::from_rows(rows)),
             next: AtomicU64::new(next),
             epoch: uuid::Uuid::new_v4().simple().to_string(),
-            state_path,
-            storage_readable,
+            store,
         };
         if reclassified && let Err(error) = diagnostics.persist(&diagnostics.log.lock().rows) {
             eprintln!("warning: failed to persist diagnostics: {error}");
@@ -129,10 +120,7 @@ impl Diagnostics {
     }
 
     fn persist(&self, rows: &VecDeque<DiagnosticEvent>) -> anyhow::Result<()> {
-        if !self.storage_readable {
-            anyhow::bail!("diagnostic history unavailable; original file preserved");
-        }
-        atomic_write(&self.state_path, &serde_json::to_vec(rows)?)
+        self.store.save(rows)
     }
 
     pub fn record(&self, level: &str, source: &str, operation: &str, message: &str) {
@@ -154,10 +142,7 @@ impl Diagnostics {
                 level: trunc(level, 16),
                 source: trunc(source, 64),
                 operation: trunc(operation, 128),
-                message: trunc(
-                    &message.split_whitespace().collect::<Vec<_>>().join(" "),
-                    500,
-                ),
+                message: normalized_message(message, 500),
             });
         }
         if changed && let Err(error) = self.persist(&log.rows) {
@@ -942,6 +927,25 @@ impl BrowserClients {
     }
 }
 
+fn normalized_message(value: &str, limit: usize) -> String {
+    let mut output = String::new();
+    let mut remaining = limit;
+    for word in value.split_whitespace() {
+        if remaining == 0 {
+            break;
+        }
+        if !output.is_empty() {
+            output.push(' ');
+            remaining -= 1;
+        }
+        for ch in word.chars().take(remaining) {
+            output.push(ch);
+            remaining -= 1;
+        }
+    }
+    output
+}
+
 pub fn trunc(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
@@ -1033,6 +1037,20 @@ mod tests {
         let reopened = Diagnostics::load(path);
         assert_eq!(reopened.counts(), (1, 1));
         assert_eq!(reopened.rows().len(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn diagnostic_external_change_blocks_durable_overwrite_and_clear() {
+        let root = temp_path("diagnostic-drift");
+        let path = root.join("diagnostics.json");
+        let log = Diagnostics::load(path.clone());
+        log.record("warning", "test", "write", "old");
+        fs::write(&path, b"external diagnostic data").unwrap();
+        log.record("error", "test", "write", "new");
+        assert!(log.clear().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"external diagnostic data");
+        assert_eq!(log.counts(), (1, 1));
         fs::remove_dir_all(root).unwrap();
     }
 

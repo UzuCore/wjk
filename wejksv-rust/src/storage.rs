@@ -66,17 +66,9 @@ fn read_handle_bounded(file: fs::File, limit: usize) -> Result<Vec<u8>> {
 }
 
 pub fn read_optional_json<T: DeserializeOwned>(path: &Path, limit: usize) -> Result<Option<T>> {
-    match read_bounded(path, limit) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
+    file_state(path, limit)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+        .transpose()
 }
 
 /// Bound the serialized byte buffer without first materializing the full JSON.
@@ -148,8 +140,9 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Snapshot only an ordinary file. A dangling link is not a missing file.
-pub fn file_state(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+/// Open ordinary files without following a final reparse point on Windows.
+/// A dangling link is not a missing file.
+pub(crate) fn open_ordinary_file(path: &Path) -> Result<Option<fs::File>> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -169,7 +162,7 @@ pub fn file_state(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
         if meta.file_attributes() & 0x400 != 0 || !meta.is_file() {
             bail!("expected an ordinary file: {}", path.display());
         }
-        Ok(Some(read_handle_bounded(file, limit)?))
+        Ok(Some(file))
     }
     #[cfg(not(windows))]
     {
@@ -178,25 +171,70 @@ pub fn file_state(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let reparse = meta.file_type().is_symlink();
-        if reparse || !meta.is_file() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             bail!("expected an ordinary file: {}", path.display());
         }
-        Ok(Some(read_bounded(path, limit)?))
+        Ok(Some(fs::File::open(path)?))
+    }
+}
+
+pub fn file_state(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    open_ordinary_file(path)?
+        .map(|file| read_handle_bounded(file, limit))
+        .transpose()
+}
+
+// Compare exact bytes in bounded chunks, without allocating a copy of the
+// receipt store or another large preimage for every atomic replacement.
+fn matches_file_state(path: &Path, expected: Option<&[u8]>) -> Result<bool> {
+    match (open_ordinary_file(path)?, expected) {
+        (None, None) => Ok(true),
+        (Some(mut file), Some(expected)) => {
+            if file.metadata()?.len() != expected.len() as u64 {
+                return Ok(false);
+            }
+            let mut buffer = [0u8; 64 * 1024];
+            for chunk in expected.chunks(buffer.len()) {
+                file.read_exact(&mut buffer[..chunk.len()])?;
+                if buffer[..chunk.len()] != *chunk {
+                    return Ok(false);
+                }
+            }
+            Ok(file.read(&mut buffer[..1])? == 0)
+        }
+        _ => Ok(false),
     }
 }
 
 pub fn check_file_state(path: &Path, expected: Option<&[u8]>) -> Result<()> {
-    let limit = expected.map_or(0, <[u8]>::len);
-    if file_state(path, limit)
-        .ok()
-        .as_ref()
-        .map(|state| state.as_deref())
-        != Some(expected)
-    {
+    if !matches_file_state(path, expected).unwrap_or(false) {
         bail!("File changed after validation: {}", path.display());
     }
     Ok(())
+}
+
+/// Compute an exact ordinary-file fingerprint without materializing its contents.
+pub fn file_fingerprint(path: &Path, limit: usize) -> Result<Option<(u64, String)>> {
+    let Some(mut file) = open_ordinary_file(path)? else {
+        return Ok(None);
+    };
+    let size = file.metadata()?.len();
+    if size > limit as u64 {
+        bail!("File is larger than {limit} bytes");
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut remaining = size;
+    while remaining != 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..count])?;
+        hash.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    if file.read(&mut buffer[..1])? != 0 {
+        bail!("File changed during fingerprint");
+    }
+    Ok(Some((size, hex::encode(hash.finalize()))))
 }
 
 pub fn delete_checked(path: &Path, expected: &[u8]) -> Result<()> {
@@ -206,14 +244,35 @@ pub fn delete_checked(path: &Path, expected: &[u8]) -> Result<()> {
 }
 
 pub fn atomic_write_checked(path: &Path, payload: &[u8], expected: Option<&[u8]>) -> Result<()> {
-    atomic_write_impl(path, payload, Some(expected))
+    use std::io::Write;
+    atomic_write_impl(
+        path,
+        || check_file_state(path, expected),
+        expected.is_none(),
+        |file| Ok(file.write_all(payload)?),
+    )
 }
 
 pub fn atomic_write(path: &Path, payload: &[u8]) -> Result<()> {
-    atomic_write_impl(path, payload, None)
+    use std::io::Write;
+    atomic_write_impl(path, || Ok(()), false, |file| Ok(file.write_all(payload)?))
 }
 
-fn atomic_write_impl(path: &Path, payload: &[u8], expected: Option<Option<&[u8]>>) -> Result<()> {
+/// Publish a new, durably flushed file with no replace-existing semantics.
+/// Stream the contents into the temporary file instead of assembling a second buffer.
+pub fn atomic_write_new_with(
+    path: &Path,
+    writer: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<()> {
+    atomic_write_impl(path, || check_file_state(path, None), true, writer)
+}
+
+fn atomic_write_impl(
+    path: &Path,
+    validate: impl Fn() -> Result<()>,
+    no_replace: bool,
+    writer: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -225,18 +284,15 @@ fn atomic_write_impl(path: &Path, payload: &[u8], expected: Option<Option<&[u8]>
         ".{name}.webjk-{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
-    use std::io::Write;
     let mut owns_temp = false;
     let result = (|| -> Result<()> {
-        if let Some(expected) = expected {
-            check_file_state(path, expected)?;
-        }
+        validate()?;
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)?;
         owns_temp = true;
-        file.write_all(payload)?;
+        writer(&mut file)?;
         file.sync_all()?;
         drop(file);
         #[cfg(windows)]
@@ -249,15 +305,13 @@ fn atomic_write_impl(path: &Path, payload: &[u8], expected: Option<Option<&[u8]>
             let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             let mut moved = false;
             for attempt in 0..20 {
-                if let Some(expected) = expected {
-                    check_file_state(path, expected)?;
-                }
+                validate()?;
                 let ok = unsafe {
                     MoveFileExW(
                         from.as_ptr(),
                         to.as_ptr(),
                         MOVEFILE_WRITE_THROUGH
-                            | if expected == Some(None) {
+                            | if no_replace {
                                 0
                             } else {
                                 MOVEFILE_REPLACE_EXISTING
@@ -280,10 +334,8 @@ fn atomic_write_impl(path: &Path, payload: &[u8], expected: Option<Option<&[u8]>
         }
         #[cfg(not(windows))]
         {
-            if let Some(expected) = expected {
-                check_file_state(path, expected)?;
-            }
-            if expected == Some(None) {
+            validate()?;
+            if no_replace {
                 fs::hard_link(&temp, path)?;
                 fs::remove_file(&temp)?;
             } else {
@@ -298,9 +350,220 @@ fn atomic_write_impl(path: &Path, payload: &[u8], expected: Option<Option<&[u8]>
     result
 }
 
+/// Private JSON snapshots retain their original schema. Loading never
+/// silently replaces malformed state; publication is conditional on the last
+/// known disk fingerprint, and serialization is streamed through a bounded
+/// writer instead of materializing another complete JSON buffer.
+pub(crate) struct JsonStore {
+    path: std::path::PathBuf,
+    limit: usize,
+    state: parking_lot::Mutex<Option<Option<(u64, String)>>>,
+}
+impl JsonStore {
+    pub fn load<T: DeserializeOwned>(path: std::path::PathBuf, limit: usize) -> (Self, Option<T>) {
+        let loaded = (|| -> Result<_> {
+            match file_state(&path, limit)? {
+                None => Ok((None, None)),
+                Some(bytes) => {
+                    let value = serde_json::from_slice::<T>(&bytes)?;
+                    Ok((Some((bytes.len() as u64, sha256(&bytes))), Some(value)))
+                }
+            }
+        })();
+        let (state, value) = match loaded {
+            Ok((fingerprint, value)) => (Some(fingerprint), value),
+            Err(_) => (None, None),
+        };
+        (
+            Self {
+                path,
+                limit,
+                state: parking_lot::Mutex::new(state),
+            },
+            value,
+        )
+    }
+    pub fn available(&self) -> bool {
+        self.state.lock().is_some()
+    }
+    pub fn invalidate(&self) {
+        *self.state.lock() = None;
+    }
+    pub fn verify(&self) -> Result<()> {
+        let mut state = self.state.lock();
+        let Some(expected) = &*state else {
+            bail!("durable JSON storage unavailable; existing state preserved");
+        };
+        if !matches!(file_fingerprint(&self.path, self.limit), Ok(ref actual) if actual == expected)
+        {
+            *state = None;
+            bail!("durable JSON file changed externally; existing state preserved");
+        }
+        Ok(())
+    }
+    pub fn save<T: serde::Serialize + ?Sized>(&self, value: &T) -> Result<()> {
+        use std::io::{BufWriter, Write};
+        struct Output<'a> {
+            file: &'a mut fs::File,
+            hash: Sha256,
+            count: usize,
+            limit: usize,
+        }
+        impl Write for Output<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes.len() > self.limit.saturating_sub(self.count) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "durable JSON size limit",
+                    ));
+                }
+                let n = self.file.write(bytes)?;
+                self.hash.update(&bytes[..n]);
+                self.count += n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.file.flush()
+            }
+        }
+        let mut state = self.state.lock();
+        let Some(expected) = &*state else {
+            bail!("durable JSON storage unavailable; existing state preserved");
+        };
+        let mut fingerprint = None;
+        let result = atomic_write_impl(
+            &self.path,
+            || {
+                if file_fingerprint(&self.path, self.limit)? != *expected {
+                    bail!("durable JSON file changed externally; existing state preserved");
+                }
+                Ok(())
+            },
+            expected.is_none(),
+            |file| {
+                let mut output = Output {
+                    file,
+                    hash: Sha256::new(),
+                    count: 0,
+                    limit: self.limit,
+                };
+                {
+                    let mut buffer = BufWriter::with_capacity(64 * 1024, &mut output);
+                    serde_json::to_writer(&mut buffer, value)?;
+                    buffer.flush()?;
+                }
+                fingerprint = Some((output.count as u64, hex::encode(output.hash.finalize())));
+                Ok(())
+            },
+        );
+        if result.is_ok() {
+            *state = Some(fingerprint);
+        } else {
+            *state = None;
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "manual real file comparison benchmark"]
+    fn benchmark_streaming_file_comparison() -> Result<()> {
+        use std::time::Instant;
+        let root = std::env::temp_dir().join(format!("wjk-stream-bench-{}", uuid::Uuid::new_v4()));
+        let path = root.join("payload");
+        let bytes = vec![0x5a; 8 * 1024 * 1024];
+        atomic_write(&path, &bytes)?;
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for trial in 0..31 {
+            for streaming in if trial % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            } {
+                let start = Instant::now();
+                if streaming {
+                    check_file_state(&path, Some(&bytes))?;
+                    after.push(start.elapsed().as_secs_f64() * 1000.0);
+                } else {
+                    assert_eq!(
+                        file_state(&path, bytes.len())?.as_deref(),
+                        Some(bytes.as_slice())
+                    );
+                    before.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
+        before.sort_by(f64::total_cmp);
+        after.sort_by(f64::total_cmp);
+        println!(
+            "FILE_COMPARE 8MiB snapshot_p50_ms={:.3} streaming_p50_ms={:.3} scratch_bytes=65536 prior_payload_bytes={}",
+            before[15],
+            after[15],
+            bytes.len()
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_json_preserves_external_state_and_never_exceeds_budget() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("wjk-json-store-{}", uuid::Uuid::new_v4()));
+        let path = root.join("snapshot.json");
+        let (store, value) = JsonStore::load::<serde_json::Value>(path.clone(), 1024);
+        assert!(value.is_none());
+        store.save(&serde_json::json!({"text":"한글🙂","count":1}))?;
+        let durable = fs::read(&path)?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&durable)?["count"],
+            1
+        );
+        assert!(
+            store
+                .save(&serde_json::json!({"text":"x".repeat(2048)}))
+                .is_err()
+        );
+        assert_eq!(fs::read(&path)?, durable);
+        let (store, _) = JsonStore::load::<serde_json::Value>(path.clone(), 1024);
+        fs::write(&path, b"external")?;
+        assert!(store.verify().is_err());
+        assert!(!store.available());
+        assert!(store.save(&serde_json::json!({})).is_err());
+        assert_eq!(fs::read(&path)?, b"external");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_state_matches_exact_bytes_and_distinguishes_empty_missing() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("webjk-stream-check-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let file = root.join("test.bin");
+        assert!(check_file_state(&file, None).is_ok());
+        assert!(check_file_state(&file, Some(b"")).is_err());
+        atomic_write_new_with(&file, |_| Ok(()))?;
+        assert!(check_file_state(&file, None).is_err());
+        assert!(check_file_state(&file, Some(b"")).is_ok());
+        let payload = vec![0x5a; 8 * 1024 * 1024];
+        atomic_write(&file, &payload)?;
+        check_file_state(&file, Some(&payload))?;
+        assert_eq!(
+            file_fingerprint(&file, payload.len())?,
+            Some((payload.len() as u64, sha256(&payload)))
+        );
+        let mut changed = payload.clone();
+        *changed.last_mut().unwrap() = 0;
+        assert!(check_file_state(&file, Some(&changed)).is_err());
+        assert!(file_fingerprint(&file, 1).is_err());
+        assert!(atomic_write_new_with(&file, |_| panic!("existing target")).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]

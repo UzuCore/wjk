@@ -4,6 +4,7 @@ mod mcp;
 mod oauth;
 mod patch;
 mod receipts;
+mod recovery;
 mod replay;
 mod state;
 mod storage;
@@ -216,6 +217,7 @@ impl AppState {
             "path_policy": self.paths.policy_state(),
             "session_pressure": session_pressure,
             "mutation_receipts": self.receipts.stats(),
+            "interrupted_edit": self.paths.recovery.status(None),
             "limits": {
                 "max_text_bytes": tools::MAX_TEXT_BYTES,
                 "max_tool_output_chars": tools::MAX_TOOL_OUTPUT,

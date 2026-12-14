@@ -4,8 +4,7 @@ use crate::{
     instructions,
     state::now,
     storage::{
-        atomic_write, atomic_write_checked, check_file_state, file_state, read_bounded,
-        read_optional_json, sha256,
+        JsonStore, atomic_write_checked, check_file_state, file_state, read_bounded, sha256,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -26,10 +25,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, process::Command};
@@ -53,18 +49,18 @@ struct WorkspaceRecord {
 
 struct Workspaces {
     rows: Mutex<HashMap<String, WorkspaceRecord>>,
-    state_path: PathBuf,
-    unavailable: AtomicBool,
+    store: JsonStore,
 }
 
-#[derive(Clone)]
+#[derive(Serialize)]
 struct UndoChange {
     path: PathBuf,
+    #[serde(rename = "before_base64", serialize_with = "serialize_before")]
     before: Option<Vec<u8>>,
     after_sha256: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Serialize)]
 struct UndoRecord {
     id: String,
     created_at: u64,
@@ -73,14 +69,14 @@ struct UndoRecord {
     instructions_digest: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct UndoChangeDisk {
     path: PathBuf,
     before_base64: Option<String>,
     after_sha256: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct UndoRecordDisk {
     id: String,
     created_at: u64,
@@ -91,14 +87,13 @@ struct UndoRecordDisk {
 
 #[derive(Default)]
 struct UndoInner {
-    rows: VecDeque<UndoRecord>,
+    rows: VecDeque<Arc<UndoRecord>>,
     stored_bytes: usize,
 }
 
 struct EditHistory {
     inner: Mutex<UndoInner>,
-    state_path: PathBuf,
-    unavailable: AtomicBool,
+    store: JsonStore,
 }
 
 #[derive(Clone)]
@@ -107,73 +102,90 @@ pub struct Paths {
     pub rg: Option<PathBuf>,
     workspaces: Arc<Workspaces>,
     edits: Arc<EditHistory>,
+    pub(crate) recovery: Arc<crate::recovery::Recovery>,
     path_rules: Arc<Vec<PathRule>>,
 }
 
 impl Workspaces {
     fn load(state_path: PathBuf) -> Self {
         let timestamp = now();
-        let loaded =
-            read_optional_json::<HashMap<String, WorkspaceRecord>>(&state_path, 16 * 1024 * 1024);
-        let unavailable = loaded.is_err();
-        let mut rows = loaded.ok().flatten().unwrap_or_default();
+        let (store, loaded) =
+            JsonStore::load::<HashMap<String, WorkspaceRecord>>(state_path, 16 * 1024 * 1024);
+        let mut rows = loaded.unwrap_or_default();
+        let original_count = rows.len();
         rows.retain(|_, row| {
             timestamp.saturating_sub(row.last_seen) <= WORKSPACE_TTL_SECONDS && row.root.is_dir()
         });
+        while rows.len() > MAX_WORKSPACES {
+            let Some(oldest) = rows
+                .iter()
+                .min_by_key(|(_, row)| row.last_seen)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            rows.remove(&oldest);
+        }
         let state = Self {
             rows: Mutex::new(rows),
-            state_path,
-            unavailable: AtomicBool::new(unavailable),
+            store,
         };
-        if unavailable {
+        if !state.store.available() {
             eprintln!("warning: workspace history unavailable; original file preserved");
-        } else {
+        } else if state.rows.lock().len() != original_count {
             let _ = state.persist();
         }
         state
     }
-
     fn persist(&self) -> Result<()> {
-        let rows = self.rows.lock();
-        if self.unavailable.load(Ordering::Acquire) {
-            bail!("workspace storage unavailable; existing state preserved")
+        self.store.save(&*self.rows.lock())
+    }
+}
+
+fn serialize_before<S: serde::Serializer>(
+    before: &Option<Vec<u8>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match before {
+        Some(bytes) => {
+            serializer.collect_str(&base64::display::Base64Display::new(bytes, &STANDARD))
         }
-        let result = atomic_write(&self.state_path, &serde_json::to_vec_pretty(&*rows)?);
-        if result.is_err() {
-            self.unavailable.store(true, Ordering::Release);
-            eprintln!("warning: workspace history could not be saved");
-        }
-        result
+        None => serializer.serialize_none(),
     }
 }
 
 impl UndoRecordDisk {
-    fn from_record(record: &UndoRecord) -> Self {
-        Self {
-            id: record.id.clone(),
-            created_at: record.created_at,
-            changes: record
-                .changes
-                .iter()
-                .map(|change| UndoChangeDisk {
-                    path: change.path.clone(),
-                    before_base64: change.before.as_ref().map(|bytes| STANDARD.encode(bytes)),
-                    after_sha256: change.after_sha256.clone(),
-                })
-                .collect(),
-            stored_bytes: record.stored_bytes,
-            instructions_digest: record.instructions_digest.clone(),
-        }
-    }
-
     fn into_record(self) -> Option<UndoRecord> {
+        if self.id.len() != 12
+            || !self.id.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.changes.is_empty()
+            || self.changes.len() > 400
+        {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::new();
         let mut changes = Vec::with_capacity(self.changes.len());
         let mut stored_bytes = 0usize;
         for change in self.changes {
+            if !change.path.is_absolute()
+                || !seen.insert(change.path.to_string_lossy().to_lowercase())
+                || change
+                    .after_sha256
+                    .as_ref()
+                    .is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return None;
+            }
             let before = match change.before_base64 {
                 Some(encoded) => {
                     let decoded = STANDARD.decode(encoded).ok()?;
+                    if decoded.len() > MAX_TEXT_BYTES {
+                        return None;
+                    }
                     stored_bytes = stored_bytes.saturating_add(decoded.len());
+                    if stored_bytes > MAX_UNDO_BYTES {
+                        return None;
+                    }
                     Some(decoded)
                 }
                 None => None,
@@ -183,6 +195,9 @@ impl UndoRecordDisk {
                 before,
                 after_sha256: change.after_sha256,
             });
+        }
+        if self.stored_bytes != stored_bytes {
+            return None;
         }
         Some(UndoRecord {
             id: self.id,
@@ -197,31 +212,36 @@ impl UndoRecordDisk {
 impl EditHistory {
     fn load(state_path: PathBuf) -> Self {
         let timestamp = now();
-        let loaded = read_optional_json::<Vec<UndoRecordDisk>>(&state_path, 64 * 1024 * 1024);
-        let mut unavailable = loaded.is_err();
-        let rows = loaded.ok().flatten().unwrap_or_default();
+        let (store, loaded) = JsonStore::load::<Vec<UndoRecordDisk>>(state_path, 64 * 1024 * 1024);
+        let rows = loaded.unwrap_or_default();
+        let original_count = rows.len();
         let mut inner = UndoInner::default();
+        let mut ids = std::collections::HashSet::new();
         for record in rows {
             if timestamp.saturating_sub(record.created_at) > UNDO_TTL_SECONDS {
                 continue;
             }
             if let Some(record) = record.into_record() {
+                if !ids.insert(record.id.clone()) {
+                    store.invalidate();
+                    continue;
+                }
                 inner.stored_bytes = inner.stored_bytes.saturating_add(record.stored_bytes);
-                inner.rows.push_back(record);
+                inner.rows.push_back(Arc::new(record));
             } else {
-                unavailable = true;
+                store.invalidate();
             }
         }
         Self::prune_locked(&mut inner, timestamp);
+        let changed = inner.rows.len() != original_count;
         let state = Self {
             inner: Mutex::new(inner),
-            state_path,
-            unavailable: AtomicBool::new(unavailable),
+            store,
         };
-        if unavailable {
+        if !state.store.available() {
             eprintln!("warning: undo history unavailable; original file preserved");
-        } else {
-            let _ = state.persist();
+        } else if changed {
+            let _ = state.persist_locked(&state.inner.lock());
         }
         state
     }
@@ -246,24 +266,9 @@ impl EditHistory {
     }
 
     fn persist_locked(&self, inner: &UndoInner) -> Result<()> {
-        if self.unavailable.load(Ordering::Acquire) {
-            bail!("undo history unavailable; existing state preserved")
-        }
-        let rows = inner
-            .rows
-            .iter()
-            .map(UndoRecordDisk::from_record)
-            .collect::<Vec<_>>();
-        let result = atomic_write(&self.state_path, &serde_json::to_vec_pretty(&rows)?);
-        if result.is_err() {
-            self.unavailable.store(true, Ordering::Release);
-            eprintln!("warning: undo history could not be saved");
-        }
-        result
-    }
-
-    fn persist(&self) -> Result<()> {
-        self.persist_locked(&self.inner.lock())
+        // Borrow existing records; base64 is emitted directly by the serializer.
+        let rows = inner.rows.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        self.store.save(&rows)
     }
 }
 
@@ -286,11 +291,14 @@ impl Paths {
             rg,
             workspaces: Arc::new(Workspaces::load(state_dir.join("workspaces.json"))),
             edits: Arc::new(EditHistory::load(state_dir.join("undo.json"))),
+            recovery: Arc::new(crate::recovery::Recovery::load(
+                state_dir.join("interrupted-edit.bin"),
+            )),
             path_rules: Arc::new(path_rules),
         }
     }
 
-    fn policy_path(path: &Path) -> PathBuf {
+    pub(crate) fn policy_path(path: &Path) -> PathBuf {
         if path.exists() {
             return path.canonicalize().unwrap_or_else(|_| path.clean());
         }
@@ -313,6 +321,9 @@ impl Paths {
     }
 
     fn allowed(&self, path: &Path, write: bool) -> bool {
+        if self.path_rules.is_empty() {
+            return true;
+        }
         let target = Self::policy_path(path);
         self.path_rules
             .iter()
@@ -329,6 +340,7 @@ impl Paths {
     }
 
     pub fn require_write(&self, path: &Path) -> Result<()> {
+        self.recovery.require_not_reserved(path)?;
         if self.allowed(path, true) {
             return Ok(());
         }
@@ -396,6 +408,9 @@ impl Paths {
         if let Some(value) = value
             && let Some((workspace_id, relative)) = workspace_reference(value)
         {
+            if !self.workspaces.store.available() {
+                return PathBuf::from(format!("NUL:\\webjk-unavailable-workspace-{workspace_id}"));
+            }
             let timestamp = now();
             let (resolved, should_persist) = {
                 let mut rows = self.workspaces.rows.lock();
@@ -422,8 +437,8 @@ impl Paths {
                 };
                 (resolved, should_persist)
             };
-            if should_persist {
-                let _ = self.workspaces.persist();
+            if should_persist && self.workspaces.persist().is_err() {
+                return PathBuf::from(format!("NUL:\\webjk-unavailable-workspace-{workspace_id}"));
             }
             return resolved;
         }
@@ -435,9 +450,10 @@ impl Paths {
         }
     }
     pub fn open_workspace(&self, value: &str, first_page_entries: Option<usize>) -> Result<Value> {
-        if self.workspaces.unavailable.load(Ordering::Acquire) {
+        if !self.workspaces.store.available() {
             bail!("workspace storage unavailable; existing state preserved")
         }
+        self.workspaces.store.verify()?;
         let requested = self.resolve(Some(value));
         self.require_read(&requested)?;
         if !requested.is_dir() {
@@ -490,6 +506,9 @@ impl Paths {
         Ok(workspace)
     }
     fn workspace_for(&self, value: Option<&str>) -> Option<WorkspaceRecord> {
+        if !self.workspaces.store.available() {
+            return None;
+        }
         let (id, _) = workspace_reference(value?)?;
         self.workspaces.rows.lock().get(id).cloned()
     }
@@ -775,6 +794,7 @@ impl Paths {
         if content.len() > MAX_TEXT_BYTES {
             bail!("Content is larger than {MAX_TEXT_BYTES} bytes")
         }
+        self.require_read(&target)?;
         if parents {
             if let Some(p) = target.parent() {
                 fs::create_dir_all(p)?
@@ -809,7 +829,9 @@ impl Paths {
         let target = self.resolve(Some(value));
         self.require_write(&target)?;
         self.require_context(&[value], std::slice::from_ref(&target), digest)?;
-        let text = String::from_utf8(read_bounded(&target, MAX_TEXT_BYTES)?)?;
+        self.require_read(&target)?;
+        let text =
+            String::from_utf8(file_state(&target, MAX_TEXT_BYTES)?.context("File not found")?)?;
         let occurrences = text.matches(old).count();
         if occurrences == 0 {
             bail!("Old text was not found")
@@ -832,12 +854,6 @@ impl Paths {
             bail!("Content is larger than {MAX_TEXT_BYTES} bytes")
         }
         let updated = text.replacen(old, new, replacements);
-        if file_sha256(&target)? != Some(sha256(text.as_bytes())) {
-            bail!(
-                "File changed after replacement validation: {}",
-                target.display()
-            );
-        }
         self.require_write(&target)?;
         atomic_write_checked(&target, updated.as_bytes(), Some(text.as_bytes()))?;
         let undo_id = self.edits.record(vec![(
@@ -1199,20 +1215,22 @@ impl Paths {
             json!({"repo_root":repo,"status":status,"stat":stat,"unstaged_diff":unstaged,"staged_diff":staged,"truncated":any}),
         )
     }
-    pub fn apply_patch(&self, patch: &str, digest: Option<&str>) -> Result<Value> {
-        self.apply_patch_expected(patch, digest, None)
+    pub fn apply_patch(&self, owner: &str, patch: &str, digest: Option<&str>) -> Result<Value> {
+        self.apply_patch_expected(owner, patch, digest, None)
     }
     pub(crate) fn apply_patch_expected(
         &self,
+        owner: &str,
         patch: &str,
         digest: Option<&str>,
         expected: Option<crate::patch::ExpectedFiles<'_>>,
     ) -> Result<Value> {
+        self.recovery.require_clear(owner)?;
         let affected = crate::patch::affected_paths(self, patch)?;
         for path in &affected {
             self.require_write(path)?;
         }
-        let (mut result, history) = crate::patch::apply(self, patch, digest, expected)?;
+        let (mut result, history) = crate::patch::apply(self, owner, patch, digest, expected)?;
         let undo_id = self.edits.record(history);
         let undo_available = undo_id.is_some();
         let object = result.as_object_mut().unwrap();
@@ -1220,11 +1238,21 @@ impl Paths {
         object.insert("undo_available".into(), json!(undo_available));
         Ok(result)
     }
-    pub fn undo_edit(&self, edit_id: Option<&str>, digest: Option<&str>) -> Result<Value> {
+    pub fn undo_edit(
+        &self,
+        owner: &str,
+        edit_id: Option<&str>,
+        digest: Option<&str>,
+    ) -> Result<Value> {
+        if let Some(id) = edit_id.filter(|id| id.starts_with("recovery-")) {
+            return self.recovery.recover(self, owner, id, digest);
+        }
+        self.recovery.require_clear(owner)?;
         for path in self.edits.paths(edit_id)? {
+            self.require_read(&path)?;
             self.require_write(&path)?;
         }
-        self.edits.undo(edit_id, digest)
+        self.edits.undo(self, owner, edit_id, digest)
     }
 }
 
@@ -1247,22 +1275,12 @@ fn path_within(path: &Path, root: &Path) -> bool {
             .is_some_and(|rest| root.ends_with(['/', '\\']) || rest.starts_with(['/', '\\']))
 }
 
-fn file_sha256(path: &Path) -> Result<Option<String>> {
-    if !path_lexists(path) {
-        return Ok(None);
-    }
-    if !path.is_file() {
-        bail!("Undo history supports files only: {}", path.display())
-    }
-    Ok(Some(sha256(&read_bounded(path, MAX_TEXT_BYTES)?)))
-}
-
 impl EditHistory {
     fn record(&self, history: crate::patch::PatchHistory) -> Option<String> {
         self.record_inner(history).ok().flatten()
     }
     fn record_inner(&self, before: crate::patch::PatchHistory) -> Result<Option<String>> {
-        if self.unavailable.load(Ordering::Acquire) {
+        if !self.store.available() {
             return Ok(None);
         }
         let stored_bytes = before
@@ -1304,21 +1322,27 @@ impl EditHistory {
         };
         let mut inner = self.inner.lock();
         inner.stored_bytes += stored_bytes;
-        inner.rows.push_back(record);
+        inner.rows.push_back(Arc::new(record));
         Self::prune_locked(&mut inner, now());
         // The edit has already happened. Do not falsely advertise durable undo
         // or turn a successful edit into a retryable failure.
         Ok(self.persist_locked(&inner).is_ok().then_some(id))
     }
 
-    fn undo(&self, edit_id: Option<&str>, digest: Option<&str>) -> Result<Value> {
-        if self.unavailable.load(Ordering::Acquire) {
+    fn undo(
+        &self,
+        paths: &Paths,
+        owner: &str,
+        edit_id: Option<&str>,
+        digest: Option<&str>,
+    ) -> Result<Value> {
+        if !self.store.available() {
             bail!("undo history unavailable; existing state preserved")
         }
+        self.store.verify()?;
         let record = {
             let mut inner = self.inner.lock();
             Self::prune_locked(&mut inner, now());
-            self.persist_locked(&inner)?;
             if let Some(edit_id) = edit_id {
                 inner
                     .rows
@@ -1334,65 +1358,49 @@ impl EditHistory {
                     .context("undo history is empty")?
             }
         };
-        let paths = record
+        let references = record
             .changes
             .iter()
             .map(|change| change.path.clone())
             .collect::<Vec<_>>();
-        let context = instructions::context(&paths)?;
+        let context = instructions::context(&references)?;
         if context["found"].as_bool() == Some(true)
             && context["digest"].as_str() != digest
             && context["digest"].as_str().unwrap_or("") != record.instructions_digest
         {
             bail!("AGENTS.md changed after this edit; read the new instructions before undoing")
         }
+        let mut current = Vec::with_capacity(record.changes.len());
+        let mut bytes = record.stored_bytes;
         for change in &record.changes {
-            if file_sha256(&change.path)? != change.after_sha256 {
+            paths.require_read(&change.path)?;
+            paths.require_write(&change.path)?;
+            let original = file_state(&change.path, MAX_TEXT_BYTES)?;
+            if original.as_ref().map(|bytes| sha256(bytes)) != change.after_sha256 {
                 bail!(
                     "Refusing undo because the file changed after the recorded edit: {}",
                     change.path.display()
-                )
+                );
             }
+            bytes = bytes.saturating_add(original.as_ref().map_or(0, Vec::len));
+            if bytes > 64 * 1024 * 1024 {
+                bail!("undo transaction exceeds image limit");
+            }
+            current.push(original);
         }
-        let mut restored_changes = Vec::new();
-        let restored = (|| -> Result<()> {
-            for change in &record.changes {
-                let original = file_state(&change.path, MAX_TEXT_BYTES)?;
-                if original.as_ref().map(|bytes| sha256(bytes)) != change.after_sha256 {
-                    bail!(
-                        "Refusing undo because file changed: {}",
-                        change.path.display()
-                    );
-                }
-                crate::patch::restore_if_unchanged(
-                    &change.path,
-                    change.before.as_deref(),
-                    original.as_deref(),
-                )?;
-                restored_changes.push((change, original));
-            }
-            Ok(())
-        })();
-        if let Err(error) = restored {
-            let mut failures = Vec::new();
-            for (change, original) in restored_changes.into_iter().rev() {
-                if let Err(rollback_error) = crate::patch::restore_if_unchanged(
-                    &change.path,
+        let images = record
+            .changes
+            .iter()
+            .zip(&current)
+            .map(|(change, original)| {
+                (
+                    change.path.as_path(),
                     original.as_deref(),
                     change.before.as_deref(),
-                ) {
-                    failures.push(format!("{}: {rollback_error}", change.path.display()));
-                }
-            }
-            if !failures.is_empty() {
-                self.unavailable.store(true, Ordering::Release);
-                bail!(
-                    "Undo failed ({error}); rollback incomplete ({}); existing history preserved",
-                    failures.join("; ")
                 )
-            }
-            bail!("Undo failed and the current state was restored: {error}")
-        }
+            })
+            .collect::<Vec<_>>();
+        let warning = paths.recovery.commit(paths, owner, "undo", &images)?;
         let mut inner = self.inner.lock();
         if let Some(index) = inner.rows.iter().position(|item| item.id == record.id)
             && let Some(removed) = inner.rows.remove(index)
@@ -1406,6 +1414,9 @@ impl EditHistory {
             "file_count":record.changes.len(),
             "files":record.changes.iter().map(|change|change.path.display().to_string()).collect::<Vec<_>>()
         });
+        if let Some(warning) = warning {
+            result["warning"] = json!(warning);
+        }
         if !persisted {
             result["warning"] = json!(
                 "undo completed, but history update failed; inspect durable state before retrying"
@@ -1415,7 +1426,7 @@ impl EditHistory {
     }
 
     fn paths(&self, edit_id: Option<&str>) -> Result<Vec<PathBuf>> {
-        if self.unavailable.load(Ordering::Acquire) {
+        if !self.store.available() {
             bail!("undo history unavailable; existing state preserved")
         }
         let mut inner = self.inner.lock();
@@ -1923,6 +1934,39 @@ mod tests {
     }
 
     #[test]
+    fn durable_history_drift_preserves_files_and_disables_undo() -> Result<()> {
+        let root = env::temp_dir().join(format!("wjk-history-drift-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let state = root.join("state");
+        let paths = Paths::new(root.clone(), &root, state.clone());
+        let workspace = paths.open_workspace(root.to_str().unwrap(), None)?;
+        fs::write(root.join("file.txt"), b"before")?;
+        let edited = paths.write_text("file.txt", "after", false, None)?;
+        let id = edited["undo_id"].as_str().unwrap();
+        let undo_file = state.join("undo.json");
+        let workspace_file = state.join("workspaces.json");
+        let before = fs::read(&undo_file)?;
+        let reopened = Paths::new(root.clone(), &root, state.clone());
+        assert_eq!(fs::read(&undo_file)?, before); // no rewrite on ordinary startup
+        drop(reopened);
+        fs::write(&undo_file, b"external undo")?;
+        assert!(paths.undo_edit("", Some(id), None).is_err());
+        assert_eq!(fs::read(root.join("file.txt"))?, b"after");
+        assert_eq!(fs::read(&undo_file)?, b"external undo");
+        fs::write(&workspace_file, b"external workspace")?;
+        assert!(paths.open_workspace(root.to_str().unwrap(), None).is_err());
+        assert_eq!(fs::read(&workspace_file)?, b"external workspace");
+        assert!(
+            paths
+                .resolve(workspace["path_prefix"].as_str())
+                .to_string_lossy()
+                .contains("unavailable-workspace")
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn corrupted_workspace_and_undo_state_are_never_overwritten() -> Result<()> {
         let root = env::temp_dir().join(format!("webjk-history-corrupt-{}", Uuid::new_v4()));
         let state = root.join("state");
@@ -1933,7 +1977,7 @@ mod tests {
         assert!(paths.open_workspace(root.to_str().unwrap(), None).is_err());
         let result = paths.write_text("note.txt", "preserved", false, None)?;
         assert_eq!(result["undo_available"], false);
-        assert!(paths.undo_edit(None, None).is_err());
+        assert!(paths.undo_edit("", None, None).is_err());
         assert_eq!(fs::read(state.join("workspaces.json"))?, b"{corrupted");
         assert_eq!(fs::read(state.join("undo.json"))?, b"[corrupted");
         assert_eq!(fs::read(root.join("note.txt"))?, b"preserved");
@@ -2141,7 +2185,7 @@ mod tests {
         let written = paths.write_text(&reference, "after", false, None)?;
         let undo_id = written["undo_id"].as_str().unwrap().to_string();
         assert_eq!(fs::read_to_string(root.join("note.txt"))?, "after");
-        paths.undo_edit(Some(&undo_id), None)?;
+        paths.undo_edit("", Some(&undo_id), None)?;
         assert_eq!(fs::read_to_string(root.join("note.txt"))?, "before");
         fs::remove_dir_all(root)?;
         Ok(())
@@ -2163,7 +2207,7 @@ mod tests {
         };
         let restored = Paths::new(root.clone(), &root, state);
         assert_eq!(restored.resolve(Some(&reference)), file.canonicalize()?);
-        restored.undo_edit(Some(&undo_id), None)?;
+        restored.undo_edit("", Some(&undo_id), None)?;
         assert_eq!(fs::read_to_string(&file)?, "before");
         fs::remove_dir_all(root)?;
         Ok(())
@@ -2179,7 +2223,7 @@ mod tests {
         let written = paths.write_text(file.to_string_lossy().as_ref(), "after", false, None)?;
         let undo_id = written["undo_id"].as_str().unwrap();
         fs::write(&file, b"changed elsewhere")?;
-        assert!(paths.undo_edit(Some(undo_id), None).is_err());
+        assert!(paths.undo_edit("", Some(undo_id), None).is_err());
         assert_eq!(fs::read_to_string(&file)?, "changed elsewhere");
         fs::remove_dir_all(root)?;
         Ok(())

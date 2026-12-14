@@ -247,10 +247,15 @@ fn plan(paths: &Paths, ops: &[Operation]) -> Result<Vec<Change>> {
         let source = paths.resolve(Some(&op.path));
         let destination = op.moveto.as_deref().map(|p| paths.resolve(Some(p)));
         for identity in std::iter::once(&source).chain(destination.iter()) {
-            if !reserved.insert(identity.display().to_string().to_lowercase()) {
+            if !reserved.insert(
+                Paths::policy_path(identity)
+                    .to_string_lossy()
+                    .to_lowercase(),
+            ) {
                 bail!("A patch path is used more than once: {}", op.path)
             }
         }
+        paths.require_read(&source)?;
         let change = if op.kind == "add" {
             if file_state(&source, MAX_TEXT_BYTES)?.is_some() {
                 bail!("{}", source.display())
@@ -345,13 +350,13 @@ pub(crate) fn affected_paths(paths: &Paths, patch: &str) -> Result<Vec<PathBuf>>
 }
 
 pub type PatchHistory = Vec<(PathBuf, Option<Vec<u8>>, Option<Vec<u8>>)>;
-type AppliedChange<'a> = (&'a Path, Option<&'a [u8]>, Option<&'a [u8]>);
 pub type ExpectedFiles<'a> = (
     &'a Path,
     &'a std::collections::BTreeMap<PathBuf, Option<String>>,
 );
 pub fn apply(
     paths: &Paths,
+    owner: &str,
     patch: &str,
     digest: Option<&str>,
     expected: Option<ExpectedFiles<'_>>,
@@ -393,78 +398,35 @@ pub fn apply(
             }
         }
     }
+    let mut images: Vec<crate::recovery::ImageChange<'_>> = Vec::new();
     for c in &changes {
-        check_file_state(&c.source, c.original.as_deref())?;
-        if let Some(d) = &c.destination {
-            check_file_state(d, None)?;
+        if let Some(destination) = &c.destination {
+            images.push((destination, None, c.payload.as_deref()));
+            images.push((&c.source, c.original.as_deref(), None));
+        } else {
+            images.push((&c.source, c.original.as_deref(), c.payload.as_deref()));
         }
     }
-    let mut changed: Vec<AppliedChange<'_>> = Vec::new();
-    let result = (|| -> Result<()> {
-        for c in &changes {
-            paths.require_write(&c.source)?;
-            match c.kind {
-                "delete" => {
-                    delete_checked(&c.source, c.original.as_deref().unwrap())?;
-                    changed.push((&c.source, c.original.as_deref(), None));
-                }
-                "move" => {
-                    let d = c.destination.as_ref().unwrap();
-                    paths.require_write(d)?;
-                    atomic_write_checked(d, c.payload.as_deref().unwrap(), None)?;
-                    changed.push((d, None, c.payload.as_deref()));
-                    delete_checked(&c.source, c.original.as_deref().unwrap())?;
-                    changed.push((&c.source, c.original.as_deref(), None));
-                }
-                _ => {
-                    atomic_write_checked(
-                        &c.source,
-                        c.payload.as_deref().unwrap(),
-                        c.original.as_deref(),
-                    )?;
-                    changed.push((&c.source, c.original.as_deref(), c.payload.as_deref()));
-                }
-            }
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        if changed.is_empty() {
-            bail!("Patch failed before any files were changed: {error}")
-        }
-        let mut rollback_errors = Vec::new();
-        for (path, original, written) in changed.into_iter().rev() {
-            let restored = (|| {
-                paths.require_write(path)?;
-                restore_if_unchanged(path, original, written)
-            })();
-            if let Err(e) = restored {
-                rollback_errors.push(format!("{}: {e}", path.display()))
-            }
-        }
-        if rollback_errors.is_empty() {
-            bail!("Patch failed and original files were restored: {error}")
-        }
-        bail!(
-            "Patch failed: {error}; rollback errors: {}",
-            rollback_errors.join("; ")
-        )
-    }
-    let history = changed
-        .into_iter()
-        .map(|(path, before, after)| {
-            (
-                path.to_path_buf(),
-                before.map(<[u8]>::to_vec),
-                after.map(<[u8]>::to_vec),
-            )
-        })
-        .collect();
+    let warning = paths.recovery.commit(paths, owner, "patch", &images)?;
     let files:Vec<Value>=changes.iter().map(|c|json!({"path":c.destination.as_ref().unwrap_or(&c.source).display().to_string(),"previous_path":c.destination.as_ref().map(|_|c.source.display().to_string()),"operation":c.kind,"additions":c.additions,"removals":c.removals})).collect();
-    Ok((
-        json!({"status":"applied","file_count":files.len(),"additions":changes.iter().map(|c|c.additions).sum::<usize>(),"removals":changes.iter().map(|c|c.removals).sum::<usize>(),"files":files}),
-        history,
-    ))
+    let additions = changes.iter().map(|c| c.additions).sum::<usize>();
+    let removals = changes.iter().map(|c| c.removals).sum::<usize>();
+    let mut history = Vec::with_capacity(images.len());
+    // Transfer owned buffers from the plan into undo history, not clones of
+    // the complete 64MiB transaction.
+    for change in changes {
+        if let Some(destination) = change.destination {
+            history.push((destination, None, change.payload));
+            history.push((change.source, change.original, None));
+        } else {
+            history.push((change.source, change.original, change.payload));
+        }
+    }
+    let mut value = json!({"status":"applied","file_count":files.len(),"additions":additions,"removals":removals,"files":files});
+    if let Some(warning) = warning {
+        value["warning"] = json!(warning);
+    }
+    Ok((value, history))
 }
 
 pub(crate) fn restore_if_unchanged(
@@ -526,6 +488,7 @@ mod tests {
         let paths = Paths::new(root.clone(), &root, root.join("state"));
         let error = apply(
             &paths,
+            "",
             "*** Begin Patch\n*** Update File: readonly.txt\n@@\n-before\n+after\n*** End Patch",
             None,
             None,

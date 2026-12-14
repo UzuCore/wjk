@@ -358,6 +358,7 @@ impl Workflows {
         });
         self.save(&inspection, &mut durable)?;
         let applied = paths.apply_patch_expected(
+            owner,
             patch_text,
             Some(&inspection.instruction_digest),
             Some((&inspection.root, &inspection.files)),
@@ -452,7 +453,11 @@ impl Workflows {
         reason: &str,
     ) -> Result<Value> {
         let message = match undo_id {
-            Some(id) => match paths.undo_edit(Some(id), Some(&inspection.instruction_digest)) {
+            Some(id) => match paths.undo_edit(
+                &inspection.owner,
+                Some(id),
+                Some(&inspection.instruction_digest),
+            ) {
                 Ok(_) => format!("{reason}; applied changes were rolled back"),
                 Err(error) => format!("{reason}; CRITICAL: rollback failed: {error:#}"),
             },
@@ -679,6 +684,7 @@ mod tests {
         assert!(
             paths
                 .apply_patch_expected(
+                    "",
                     &patch,
                     Some(&record.instruction_digest),
                     Some((&record.root, &record.files))

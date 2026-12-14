@@ -1582,8 +1582,30 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
     };
     ctx.check(state)?;
     let p = &state.paths;
+    // Do not compound a partially applied edit through internal mutations.
+    // Reading and inspection remain available; recovery must name its ID.
+    if matches!(
+        name,
+        "workflow_apply"
+            | "apply_patch"
+            | "write_text_file"
+            | "replace_text"
+            | "make_directory"
+            | "move_path"
+            | "copy_path"
+            | "delete_path"
+            | "path_operation"
+    ) || (matches!(name, "translation_batch" | "translation_review_batch")
+        && opt(a, "action") != Some("status"))
+    {
+        p.recovery.require_clear(&ctx.auth.owner)?;
+    }
     match name {
-        "server_status" => Ok(state.status()),
+        "server_status" => {
+            let mut status = state.status();
+            status["interrupted_edit"] = p.recovery.status(Some(&ctx.auth.owner));
+            Ok(status)
+        }
         "read_text_files" => read_text_files_batch(state, a, ctx).await,
         "workflow_inspect" => state.workflows.inspect(&ctx.auth.owner, p, a).await,
         "workflow_apply" => {
@@ -1714,7 +1736,12 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
                         })? as usize,
                 ),
             };
-            p.open_workspace(s(a, "path")?, entries)
+            let mut result = p.open_workspace(s(a, "path")?, entries)?;
+            let recovery = p.recovery.status(Some(&ctx.auth.owner));
+            if recovery["pending"] == true {
+                result["interrupted_edit"] = recovery;
+            }
+            Ok(result)
         }
         "project_instructions" => {
             let paths: Vec<String> = a
@@ -1746,14 +1773,22 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
             state
                 .receipts
                 .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
-                    p.apply_patch(s(a, "patch")?, opt(a, "instructions_digest"))
+                    p.apply_patch(
+                        &ctx.auth.owner,
+                        s(a, "patch")?,
+                        opt(a, "instructions_digest"),
+                    )
                 })
         }
         "undo_edit" => {
             state
                 .receipts
                 .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
-                    p.undo_edit(opt(a, "edit_id"), opt(a, "instructions_digest"))
+                    p.undo_edit(
+                        &ctx.auth.owner,
+                        opt(a, "edit_id"),
+                        opt(a, "instructions_digest"),
+                    )
                 })
         }
         "write_text_file" => {
