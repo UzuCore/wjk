@@ -52,6 +52,7 @@ pub(crate) struct AppState {
     pub paths: tools::Paths,
     pub receipts: receipts::MutationReceipts,
     pub workflows: workflow::Workflows,
+    pub mutation_lane: tokio::sync::Mutex<()>,
     pub processes: tools::Processes,
     pub tool_mode: String,
     tool_catalog: mcp::ToolCatalog,
@@ -121,6 +122,7 @@ async fn run(args: Args) -> Result<()> {
             data_dir.join("state").join("mutation-receipts.json"),
         ),
         workflows: workflow::Workflows::new(data_dir.join("state").join("workflows")),
+        mutation_lane: tokio::sync::Mutex::new(()),
         processes,
         tool_mode,
         tool_catalog,
@@ -170,6 +172,7 @@ async fn run(args: Args) -> Result<()> {
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown(app_state.clone()))
         .await;
+    app_state.mcp_sessions.wait_idle().await;
     app_state.processes.shutdown().await;
     let _ = fs::remove_file(data_dir.join("wejksv.pid"));
     result?;
@@ -280,7 +283,10 @@ async fn browser_disconnect(
     }
 }
 
-async fn admin_state(State(state): State<Arc<AppState>>) -> axum::Json<serde_json::Value> {
+async fn admin_state(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> axum::Json<serde_json::Value> {
     let open_conversations = state.browser.open_conversation_ids();
     state
         .chats
@@ -301,7 +307,16 @@ async fn admin_state(State(state): State<Arc<AppState>>) -> axum::Json<serde_jso
         "processes".into(),
         state.processes.list().await["processes"].clone(),
     );
-    object.insert("diagnostic_events".into(), json!(state.diagnostics.rows()));
+    let known = headers
+        .get("x-webjk-diagnostics-revision")
+        .and_then(|v| v.to_str().ok());
+    let (revision, rows, errors, warnings) = state.diagnostics.conditional_rows(known);
+    object.insert("diagnostic_revision".into(), json!(revision));
+    object.insert("diagnostic_errors".into(), json!(errors));
+    object.insert("diagnostic_warnings".into(), json!(warnings));
+    if let Some(rows) = rows {
+        object.insert("diagnostic_events".into(), json!(rows));
+    }
     object.insert(
         "oauth_clients".into(),
         state
@@ -322,8 +337,18 @@ async fn admin_clear(State(state): State<Arc<AppState>>) -> impl axum::response:
         ),
     }
 }
-async fn admin_shutdown(State(state): State<Arc<AppState>>) -> StatusCode {
-    state.shutdown.notify_waiters();
+async fn admin_shutdown(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> StatusCode {
+    let idle = query.get("idle").is_some_and(|v| v == "1");
+    if !state
+        .mcp_sessions
+        .begin_shutdown(idle, || state.processes.count() == 0)
+    {
+        return StatusCode::CONFLICT;
+    }
+    state.shutdown.notify_one();
     StatusCode::OK
 }
 async fn admin_process_stop(
@@ -621,5 +646,5 @@ async fn shutdown(state: Arc<AppState>) {
         _ = tokio::signal::ctrl_c() => {},
         _ = state.shutdown.notified() => {},
     }
-    state.mcp_sessions.close_all();
+    state.mcp_sessions.begin_shutdown(false, || true);
 }

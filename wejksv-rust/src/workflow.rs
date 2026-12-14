@@ -31,6 +31,8 @@ struct ApplyRecord {
 #[derive(Clone, Serialize, Deserialize)]
 struct Inspection {
     workflow_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    owner: String,
     created_at: u64,
     root: PathBuf,
     instruction_digest: String,
@@ -94,7 +96,7 @@ impl Workflows {
         Ok(value)
     }
 
-    pub async fn inspect(&self, paths: &Paths, args: &Value) -> Result<Value> {
+    pub async fn inspect(&self, owner: &str, paths: &Paths, args: &Value) -> Result<Value> {
         let _guard = self.lock.lock().await;
         let root = paths.resolve(args.get("path").and_then(Value::as_str));
         paths.require_read(&root)?;
@@ -125,6 +127,7 @@ impl Workflows {
         let workflow_id = uuid::Uuid::new_v4().simple().to_string();
         let inspection = Inspection {
             workflow_id: workflow_id.clone(),
+            owner: owner.to_owned(),
             created_at: now(),
             root: root.clone(),
             instruction_digest: instruction_digest.clone(),
@@ -165,7 +168,13 @@ impl Workflows {
         }))
     }
 
-    pub async fn apply(&self, paths: &Paths, processes: &Processes, args: &Value) -> Result<Value> {
+    pub async fn apply(
+        &self,
+        owner: &str,
+        paths: &Paths,
+        processes: &Processes,
+        args: &Value,
+    ) -> Result<Value> {
         let _guard = self.lock.lock().await;
         let workflow_id = required(args, "workflow_id")?;
         let request_id = required(args, "request_id")?;
@@ -175,6 +184,9 @@ impl Workflows {
         let patch_text = required(args, "patch")?;
         let patch_digest = sha256(patch_text.as_bytes());
         let mut inspection = self.load(workflow_id)?;
+        if inspection.owner != owner {
+            bail!("unknown workflow_id");
+        }
         if let Some(record) = &inspection.apply {
             if record.request_id != request_id || record.patch_digest != patch_digest {
                 bail!("workflow was already applied with a different request")
@@ -492,6 +504,7 @@ mod tests {
         let (root, paths, processes, workflows) = fixture();
         let inspected = workflows
             .inspect(
+                "",
                 &paths,
                 &json!({
                     "path":root, "changed_paths":["note.txt"], "read_paths":["note.txt"]
@@ -506,24 +519,34 @@ mod tests {
         );
         let args =
             json!({"workflow_id":id,"request_id":"request-123","patch":patch,"verify":false});
-        let applied = workflows.apply(&paths, &processes, &args).await.unwrap();
+        let applied = workflows
+            .apply("", &paths, &processes, &args)
+            .await
+            .unwrap();
         assert_eq!(applied["status"], "completed");
         assert_eq!(
             fs::read_to_string(root.join("note.txt")).unwrap(),
             "after\n"
         );
-        let replay = workflows.apply(&paths, &processes, &args).await.unwrap();
+        let replay = workflows
+            .apply("", &paths, &processes, &args)
+            .await
+            .unwrap();
         assert_eq!(replay["replayed"], true);
 
         let second = workflows
-            .inspect(&paths, &json!({"path":root,"changed_paths":["note.txt"]}))
+            .inspect(
+                "",
+                &paths,
+                &json!({"path":root,"changed_paths":["note.txt"]}),
+            )
             .await
             .unwrap();
         fs::write(root.join("note.txt"), "external\n").unwrap();
         let drift_args = json!({"workflow_id":second["workflow_id"],"request_id":"request-456","patch":format!("*** Begin Patch\n*** Update File: {}\n@@\n-after\n+later\n*** End Patch", root.join("note.txt").display()),"verify":false});
         assert!(
             workflows
-                .apply(&paths, &processes, &drift_args)
+                .apply("", &paths, &processes, &drift_args)
                 .await
                 .is_err()
         );
@@ -535,14 +558,18 @@ mod tests {
         let (root, paths, processes, workflows) = fixture();
         fs::write(root.join("other.txt"), "before\n").unwrap();
         let inspected = workflows
-            .inspect(&paths, &json!({"path":root,"changed_paths":["note.txt"]}))
+            .inspect(
+                "",
+                &paths,
+                &json!({"path":root,"changed_paths":["note.txt"]}),
+            )
             .await
             .unwrap();
         let patch = format!(
             "*** Begin Patch\n*** Update File: {}\n@@\n-before\n+bad\n*** End Patch",
             root.join("other.txt").display()
         );
-        let result = workflows.apply(&paths, &processes,
+        let result = workflows.apply("", &paths, &processes,
             &json!({"workflow_id":inspected["workflow_id"],"request_id":"request-undeclared","patch":patch,"verify":false})).await;
         assert!(result.unwrap_err().to_string().contains("not declared"));
         assert_eq!(
@@ -557,10 +584,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_handle_and_replay_are_bound_to_grant() {
+        let (root, paths, processes, workflows) = fixture();
+        let inspected = workflows
+            .inspect(
+                "grant-a",
+                &paths,
+                &json!({"path":root,"changed_paths":["note.txt"]}),
+            )
+            .await
+            .unwrap();
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {}\n@@\n-before\n+after\n*** End Patch",
+            root.join("note.txt").display()
+        );
+        let args = json!({"workflow_id":inspected["workflow_id"],"request_id":"owner-test","patch":patch,"verify":false});
+        assert!(
+            workflows
+                .apply("grant-b", &paths, &processes, &args)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("note.txt")).unwrap(),
+            "before\n"
+        );
+        assert!(
+            workflows
+                .apply("grant-a", &paths, &processes, &args)
+                .await
+                .is_ok()
+        );
+        assert!(
+            workflows
+                .apply("grant-b", &paths, &processes, &args)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            workflows
+                .apply("grant-a", &paths, &processes, &args)
+                .await
+                .unwrap()["replayed"],
+            true
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn inspect_rejects_parent_escape() {
         let (root, paths, _, workflows) = fixture();
         let result = workflows
             .inspect(
+                "",
                 &paths,
                 &json!({"path":root,"changed_paths":["..\\outside.txt"]}),
             )
@@ -573,7 +649,11 @@ mod tests {
     async fn failed_verification_rolls_back_the_patch() {
         let (root, paths, processes, workflows) = fixture();
         let inspected = workflows
-            .inspect(&paths, &json!({"path":root,"changed_paths":["note.txt"]}))
+            .inspect(
+                "",
+                &paths,
+                &json!({"path":root,"changed_paths":["note.txt"]}),
+            )
             .await
             .unwrap();
         let id = inspected["workflow_id"].as_str().unwrap();
@@ -586,6 +666,7 @@ mod tests {
         );
         let result = workflows
             .apply(
+                "",
                 &paths,
                 &processes,
                 &json!({

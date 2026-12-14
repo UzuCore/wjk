@@ -7,13 +7,17 @@ use crate::{
 struct McpCallGuard {
     state: Arc<AppState>,
     session_id: String,
+    request: String,
 }
 
 impl Drop for McpCallGuard {
     fn drop(&mut self) {
-        self.state.mcp_sessions.end_call(&self.session_id);
+        self.state
+            .mcp_sessions
+            .end_call(&self.session_id, &self.request);
     }
 }
+use crate::state::SessionError;
 use anyhow::{Result, bail};
 use axum::{
     Json,
@@ -24,7 +28,15 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
-use std::{convert::Infallible, fmt::Write as _, sync::Arc, time::Instant};
+use std::{
+    convert::Infallible,
+    fmt::Write as _,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -49,31 +61,108 @@ fn json_error(status: StatusCode, code: i64, message: &str) -> Response {
         .into_response()
 }
 
-fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Response> {
-    let oauth = state.oauth.as_ref()?;
+#[derive(Clone)]
+struct AuthContext {
+    owner: String,
+    token_hash: Option<String>,
+}
+
+impl AuthContext {
+    fn active(&self, state: &AppState) -> bool {
+        match (&self.token_hash, &state.oauth) {
+            (Some(hash), Some(oauth)) => oauth.access_owner(hash).as_ref() == Some(&self.owner),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CallContext {
+    auth: AuthContext,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CallContext {
+    fn active(&self, state: &AppState) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && self.auth.active(state)
+    }
+    fn check(&self, state: &AppState) -> Result<()> {
+        if !self.active(state) {
+            bail!("request cancelled or authorization expired");
+        }
+        Ok(())
+    }
+}
+
+fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<AuthContext, Response> {
+    let Some(oauth) = state.oauth.as_ref() else {
+        return Ok(AuthContext {
+            owner: String::new(),
+            token_hash: None,
+        });
+    };
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     if !oauth.allowed_host(host) {
-        return Some(StatusCode::MISDIRECTED_REQUEST.into_response());
+        return Err(StatusCode::MISDIRECTED_REQUEST.into_response());
     }
     let access = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if access.is_some_and(|value| oauth.valid_access(value)) {
-        return None;
+    if let Some(access) = access {
+        let digest = crate::storage::sha256(access.as_bytes());
+        if let Some(owner) = oauth.access_owner(&digest) {
+            return Ok(AuthContext {
+                owner,
+                token_hash: Some(digest),
+            });
+        }
     }
     let mut response = StatusCode::UNAUTHORIZED.into_response();
     let metadata = format!("{}/.well-known/oauth-protected-resource/wjk", oauth.issuer);
-    response.headers_mut().insert(
-        header::WWW_AUTHENTICATE,
-        format!("Bearer resource_metadata=\"{metadata}\"")
-            .parse()
-            .unwrap(),
-    );
-    Some(response)
+    if let Ok(value) = format!("Bearer resource_metadata=\"{metadata}\"").parse() {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, value);
+    }
+    Err(response)
+}
+
+fn session_error(error: SessionError) -> Response {
+    match error {
+        SessionError::Missing => json_error(StatusCode::NOT_FOUND, -32001, "Session not found"),
+        SessionError::Protocol => json_error(
+            StatusCode::BAD_REQUEST,
+            -32000,
+            "Mcp-Protocol-Version does not match initialized session",
+        ),
+        SessionError::Conflict => {
+            json_error(StatusCode::CONFLICT, -32000, "Request ID is already active")
+        }
+        SessionError::Capacity | SessionError::Draining => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            -32002,
+            "MCP session or call capacity unavailable",
+        ),
+    }
+}
+
+fn protocol_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("mcp-protocol-version")
+        .and_then(|value| value.to_str().ok())
+}
+
+fn request_key(id: &Value) -> Option<String> {
+    if !id.is_string() && !id.is_number() {
+        return None;
+    }
+    let key = id.to_string();
+    (key.len() <= 1024).then_some(key)
 }
 
 fn header_contains(headers: &HeaderMap, name: header::HeaderName, expected: &str) -> bool {
@@ -103,9 +192,14 @@ fn validate_post_headers(headers: &HeaderMap) -> Option<Response> {
 }
 
 fn validate_protocol_header(headers: &HeaderMap) -> Option<Response> {
-    let protocol = headers
-        .get("mcp-protocol-version")
-        .and_then(|value| value.to_str().ok())?;
+    if headers.contains_key("mcp-protocol-version") && protocol_header(headers).is_none() {
+        return Some(json_error(
+            StatusCode::BAD_REQUEST,
+            -32000,
+            "Invalid MCP protocol header",
+        ));
+    }
+    let protocol = protocol_header(headers)?;
     if SUPPORTED_PROTOCOL_VERSIONS.contains(&protocol) {
         return None;
     }
@@ -194,9 +288,10 @@ impl ToolCatalog {
 }
 
 pub async fn get_endpoint(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Some(response) = authenticate(&state, &headers) {
-        return response;
-    }
+    let auth = match authenticate(&state, &headers) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
     if !header_contains(&headers, header::ACCEPT, "text/event-stream") {
         return json_error(
             StatusCode::NOT_ACCEPTABLE,
@@ -218,16 +313,29 @@ pub async fn get_endpoint(State(state): State<Arc<AppState>>, headers: HeaderMap
         );
     };
     let (sender, receiver) = mpsc::channel(8);
-    match state.mcp_sessions.attach_sse(session_id, sender) {
-        crate::state::AttachSseResult::Attached(protocol) => {
-            if !SUPPORTED_PROTOCOL_VERSIONS.contains(&protocol.as_str()) {
-                state.mcp_sessions.close(session_id);
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    -32000,
-                    "Unsupported session protocol",
-                );
-            }
+    match state.mcp_sessions.attach_sse(
+        session_id,
+        &auth.owner,
+        protocol_header(&headers),
+        sender.clone(),
+    ) {
+        crate::state::AttachSseResult::Attached(mut lifetime) => {
+            let stream_session = session_id.to_owned();
+            tokio::spawn(async move {
+                let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+                heartbeat.tick().await; // do not send an initial event to old clients
+                loop {
+                    tokio::select! {
+                        _ = sender.closed() => break,
+                        _ = lifetime.changed() => break,
+                        _ = heartbeat.tick() => {
+                            if !auth.active(&state) { break; }
+                            let _ = sender.try_send(Ok(Bytes::from_static(b": keep-alive\n\n")));
+                        }
+                    }
+                }
+                state.mcp_sessions.detach_sse(&stream_session, &sender);
+            });
             sse_response(receiver, Some(session_id))
         }
         crate::state::AttachSseResult::Conflict => json_error(
@@ -235,9 +343,9 @@ pub async fn get_endpoint(State(state): State<Arc<AppState>>, headers: HeaderMap
             -32000,
             "Conflict: session already has an active SSE stream",
         ),
-        crate::state::AttachSseResult::Missing => {
-            json_error(StatusCode::NOT_FOUND, -32001, "Session not found")
-        }
+        crate::state::AttachSseResult::Missing => session_error(SessionError::Missing),
+        crate::state::AttachSseResult::Protocol => session_error(SessionError::Protocol),
+        crate::state::AttachSseResult::Draining => session_error(SessionError::Draining),
     }
 }
 
@@ -246,9 +354,10 @@ pub async fn endpoint(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Some(response) = authenticate(&state, &headers) {
-        return response;
-    }
+    let auth = match authenticate(&state, &headers) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
     if let Some(response) = validate_post_headers(&headers) {
         return response;
     }
@@ -292,9 +401,14 @@ pub async fn endpoint(
                 "Bad Request: Mcp-Session-Id header is required",
             );
         };
-        let Some(protocol) = state.mcp_sessions.touch(session_id) else {
-            return json_error(StatusCode::NOT_FOUND, -32001, "Session not found");
-        };
+        let protocol =
+            match state
+                .mcp_sessions
+                .touch(session_id, &auth.owner, protocol_header(&headers))
+            {
+                Ok(protocol) => protocol,
+                Err(error) => return session_error(error),
+            };
         negotiated_protocol = SUPPORTED_PROTOCOL_VERSIONS
             .iter()
             .copied()
@@ -302,14 +416,37 @@ pub async fn endpoint(
             .unwrap_or(LATEST_PROTOCOL_VERSION);
         response_session = Some(session_id.to_string());
     }
-    if method.starts_with("notifications/") {
-        return StatusCode::ACCEPTED.into_response();
-    }
-    if !object.contains_key("id") {
+    if body["jsonrpc"] != "2.0" {
         return json_error(StatusCode::BAD_REQUEST, -32600, "Invalid Request");
     }
+    if method.starts_with("notifications/") {
+        if object.contains_key("id") {
+            return json_error(StatusCode::BAD_REQUEST, -32600, "Invalid Request");
+        }
+        if method == "notifications/cancelled" {
+            let Some(key) = params.get("requestId").and_then(request_key) else {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    -32602,
+                    "Invalid cancellation request ID",
+                );
+            };
+            if let Some(session) = &response_session
+                && let Err(error) =
+                    state
+                        .mcp_sessions
+                        .cancel(session, &auth.owner, protocol_header(&headers), &key)
+            {
+                return session_error(error);
+            }
+        }
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let Some(key) = request_key(&id) else {
+        return json_error(StatusCode::BAD_REQUEST, -32600, "Invalid Request");
+    };
     let response_session = if is_initialize {
-        let Some(session_id) = state.mcp_sessions.create(negotiated_protocol) else {
+        let Some(session_id) = state.mcp_sessions.create(negotiated_protocol, &auth.owner) else {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 -32002,
@@ -321,9 +458,25 @@ pub async fn endpoint(
         response_session
     };
     let call_session = response_session.clone().unwrap();
-    if state.mcp_sessions.begin_call(&call_session).is_none() {
-        return json_error(StatusCode::NOT_FOUND, -32001, "Session not found");
-    }
+    let cancelled = match state.mcp_sessions.begin_call(
+        &call_session,
+        &auth.owner,
+        if is_initialize {
+            None
+        } else {
+            protocol_header(&headers)
+        },
+        &key,
+    ) {
+        Ok(cancelled) => cancelled,
+        Err(error) => {
+            if is_initialize {
+                let _ = state.mcp_sessions.close(&call_session, &auth.owner, None);
+            }
+            return session_error(error);
+        }
+    };
+    let ctx = CallContext { auth, cancelled };
     let (sender, receiver) = mpsc::channel(1);
     let protocol = negotiated_protocol.to_string();
     let method = method.to_string();
@@ -331,11 +484,15 @@ pub async fn endpoint(
         let _call_guard = McpCallGuard {
             state: state.clone(),
             session_id: call_session,
+            request: key,
         };
+        if !ctx.active(&state) {
+            return;
+        }
         let response_event = if method == "tools/list" {
             state.tool_catalog.list_event(&id)
         } else {
-            let response = match dispatch(&state, &method, params, &protocol).await {
+            let response = match dispatch(&state, &method, params, &protocol, &ctx).await {
                 Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                 Err(error) => {
                     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":error.to_string()}})
@@ -343,15 +500,18 @@ pub async fn endpoint(
             };
             sse_event(&response)
         };
-        let _ = sender.send(Ok(response_event)).await;
+        if ctx.active(&state) {
+            let _ = sender.send(Ok(response_event)).await;
+        }
     });
     sse_response(receiver, response_session.as_deref())
 }
 
 pub async fn delete_endpoint(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Some(response) = authenticate(&state, &headers) {
-        return response;
-    }
+    let auth = match authenticate(&state, &headers) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
     if let Some(response) = validate_protocol_header(&headers) {
         return response;
     }
@@ -365,8 +525,11 @@ pub async fn delete_endpoint(State(state): State<Arc<AppState>>, headers: Header
             "Bad Request: Mcp-Session-Id header is required",
         );
     };
-    if !state.mcp_sessions.close(session_id) {
-        return json_error(StatusCode::NOT_FOUND, -32001, "Session not found");
+    if let Err(error) = state
+        .mcp_sessions
+        .close(session_id, &auth.owner, protocol_header(&headers))
+    {
+        return session_error(error);
     }
     StatusCode::OK.into_response()
 }
@@ -376,7 +539,9 @@ async fn dispatch(
     method: &str,
     params: Value,
     protocol_version: &str,
+    ctx: &CallContext,
 ) -> Result<Value> {
+    ctx.check(state)?;
     match method {
         "initialize" => {
             let base = instructions::context(std::slice::from_ref(&state.paths.base))?;
@@ -414,7 +579,7 @@ async fn dispatch(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let meta = params.get("_meta");
-            call_tool(state, name, args, meta).await
+            call_tool(state, name, args, meta, ctx).await
         }
         _ => bail!("Method not found: {method}"),
     }
@@ -1116,7 +1281,11 @@ async fn persist_wave_diagnostics(
     Ok(())
 }
 
-async fn read_text_files_batch(state: &Arc<AppState>, a: &Value) -> Result<Value> {
+async fn read_text_files_batch(
+    state: &Arc<AppState>,
+    a: &Value,
+    ctx: &CallContext,
+) -> Result<Value> {
     let limits = state.config.work_profile.limits();
     let requests = a
         .get("requests")
@@ -1144,6 +1313,7 @@ async fn read_text_files_batch(state: &Arc<AppState>, a: &Value) -> Result<Value
     let mut errors = 0usize;
     let mut next = 0usize;
     while next < requests.len() && remaining >= 1000 {
+        ctx.check(state)?;
         let active = limits
             .batch_concurrency
             .min(requests.len() - next)
@@ -1214,7 +1384,7 @@ async fn read_text_files_batch(state: &Arc<AppState>, a: &Value) -> Result<Value
     }))
 }
 
-async fn search_files_batch(state: &Arc<AppState>, a: &Value) -> Result<Value> {
+async fn search_files_batch(state: &Arc<AppState>, a: &Value, ctx: &CallContext) -> Result<Value> {
     let limits = state.config.work_profile.limits();
     let requests = a
         .get("requests")
@@ -1242,6 +1412,7 @@ async fn search_files_batch(state: &Arc<AppState>, a: &Value) -> Result<Value> {
     let mut errors = 0usize;
     let mut next = 0usize;
     while next < requests.len() && remaining >= 1000 {
+        ctx.check(state)?;
         let active = limits
             .batch_concurrency
             .min(requests.len() - next)
@@ -1319,13 +1490,42 @@ async fn search_files_batch(state: &Arc<AppState>, a: &Value) -> Result<Value> {
 // Keep blocking filesystem and mutation operations off Tokio's network workers.
 static SYNC_TOOL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
-async fn execute(state: &Arc<AppState>, name: &str, a: &Value) -> Result<Value> {
+async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext) -> Result<Value> {
+    ctx.check(state)?;
+    // Workflow verification and receipt-backed changes must not interleave.
+    // External commands are intentionally not included in this internal lane.
+    let _mutation = if matches!(
+        name,
+        "workflow_apply"
+            | "workflow_inspect"
+            | "apply_patch"
+            | "undo_edit"
+            | "write_text_file"
+            | "replace_text"
+            | "make_directory"
+            | "move_path"
+            | "copy_path"
+            | "delete_path"
+            | "translation_batch"
+            | "translation_review_batch"
+            | "path_operation"
+    ) {
+        Some(state.mutation_lane.lock().await)
+    } else {
+        None
+    };
+    ctx.check(state)?;
     let p = &state.paths;
     match name {
         "server_status" => Ok(state.status()),
-        "read_text_files" => read_text_files_batch(state, a).await,
-        "workflow_inspect" => state.workflows.inspect(p, a).await,
-        "workflow_apply" => state.workflows.apply(p, &state.processes, a).await,
+        "read_text_files" => read_text_files_batch(state, a, ctx).await,
+        "workflow_inspect" => state.workflows.inspect(&ctx.auth.owner, p, a).await,
+        "workflow_apply" => {
+            state
+                .workflows
+                .apply(&ctx.auth.owner, p, &state.processes, a)
+                .await
+        }
         "search_files" => {
             p.search(
                 s(a, "query")?,
@@ -1337,7 +1537,7 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value) -> Result<Value> 
             )
             .await
         }
-        "search_files_batch" => search_files_batch(state, a).await,
+        "search_files_batch" => search_files_batch(state, a, ctx).await,
         "show_changes" => {
             p.git_changes(opt(a, "path"), u(a, "max_output_chars", 100000) as usize)
                 .await
@@ -1417,9 +1617,11 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value) -> Result<Value> 
             let state = state.clone();
             let name = name.to_owned();
             let args = a.clone();
+            let ctx = ctx.clone();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                execute_sync(&state, &name, &args)
+                ctx.check(&state)?;
+                execute_sync(&state, &name, &args, &ctx)
             })
             .await
             .map_err(|error| anyhow::anyhow!("tool worker failed: {error}"))?
@@ -1427,7 +1629,7 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value) -> Result<Value> 
     }
 }
 
-fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value) -> Result<Value> {
+fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext) -> Result<Value> {
     let p = &state.paths;
     match name {
         "list_roots" => Ok(json!({"roots":p.roots()})),
@@ -1474,107 +1676,149 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value) -> Result<Value> {
             u(a, "max_chars", 20000) as usize,
             u(a, "start_char", 0) as usize,
         ),
-        "apply_patch" => state.receipts.execute(opt(a, "request_id"), name, a, || {
-            p.apply_patch(s(a, "patch")?, opt(a, "instructions_digest"))
-        }),
-        "undo_edit" => state.receipts.execute(opt(a, "request_id"), name, a, || {
-            p.undo_edit(opt(a, "edit_id"), opt(a, "instructions_digest"))
-        }),
-        "write_text_file" => state.receipts.execute(opt(a, "request_id"), name, a, || {
-            p.write_text(
-                s(a, "path")?,
-                s(a, "content")?,
-                b(a, "create_parents", true),
-                opt(a, "instructions_digest"),
-            )
-        }),
-        "replace_text" => state.receipts.execute(opt(a, "request_id"), name, a, || {
-            p.replace_text(
-                s(a, "path")?,
-                s(a, "old")?,
-                s(a, "new")?,
-                u(a, "count", 0) as usize,
-                opt(a, "instructions_digest"),
-            )
-        }),
-        "make_directory" => state.receipts.execute(opt(a, "request_id"), name, a, || {
-            p.mkdir(
-                s(a, "path")?,
-                b(a, "parents", true),
-                opt(a, "instructions_digest"),
-            )
-        }),
-        "move_path" => state.receipts.execute(opt(a, "request_id"), name, a, || {
-            p.move_path(
-                s(a, "source")?,
-                s(a, "destination")?,
-                b(a, "overwrite", false),
-                opt(a, "instructions_digest"),
-            )
-        }),
-        "copy_path" => state.receipts.execute(opt(a, "request_id"), name, a, || {
-            p.copy(
-                s(a, "source")?,
-                s(a, "destination")?,
-                b(a, "overwrite", false),
-                opt(a, "instructions_digest"),
-            )
-        }),
-        "delete_path" => state.receipts.execute(opt(a, "request_id"), name, a, || {
-            p.delete(
-                s(a, "path")?,
-                b(a, "recursive", false),
-                s(a, "confirm_path")?,
-                opt(a, "instructions_digest"),
-            )
-        }),
+        "apply_patch" => {
+            state
+                .receipts
+                .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
+                    p.apply_patch(s(a, "patch")?, opt(a, "instructions_digest"))
+                })
+        }
+        "undo_edit" => {
+            state
+                .receipts
+                .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
+                    p.undo_edit(opt(a, "edit_id"), opt(a, "instructions_digest"))
+                })
+        }
+        "write_text_file" => {
+            state
+                .receipts
+                .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
+                    p.write_text(
+                        s(a, "path")?,
+                        s(a, "content")?,
+                        b(a, "create_parents", true),
+                        opt(a, "instructions_digest"),
+                    )
+                })
+        }
+        "replace_text" => {
+            state
+                .receipts
+                .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
+                    p.replace_text(
+                        s(a, "path")?,
+                        s(a, "old")?,
+                        s(a, "new")?,
+                        u(a, "count", 0) as usize,
+                        opt(a, "instructions_digest"),
+                    )
+                })
+        }
+        "make_directory" => {
+            state
+                .receipts
+                .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
+                    p.mkdir(
+                        s(a, "path")?,
+                        b(a, "parents", true),
+                        opt(a, "instructions_digest"),
+                    )
+                })
+        }
+        "move_path" => {
+            state
+                .receipts
+                .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
+                    p.move_path(
+                        s(a, "source")?,
+                        s(a, "destination")?,
+                        b(a, "overwrite", false),
+                        opt(a, "instructions_digest"),
+                    )
+                })
+        }
+        "copy_path" => {
+            state
+                .receipts
+                .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
+                    p.copy(
+                        s(a, "source")?,
+                        s(a, "destination")?,
+                        b(a, "overwrite", false),
+                        opt(a, "instructions_digest"),
+                    )
+                })
+        }
+        "delete_path" => {
+            state
+                .receipts
+                .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
+                    p.delete(
+                        s(a, "path")?,
+                        b(a, "recursive", false),
+                        s(a, "confirm_path")?,
+                        opt(a, "instructions_digest"),
+                    )
+                })
+        }
         "translation_batch" => {
             if opt(a, "action") == Some("status") {
                 translation_workflow::execute(p, WorkflowKind::Translation, a)
             } else {
-                state.receipts.execute(opt(a, "request_id"), name, a, || {
-                    translation_workflow::execute(p, WorkflowKind::Translation, a)
-                })
+                state
+                    .receipts
+                    .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
+                        translation_workflow::execute(p, WorkflowKind::Translation, a)
+                    })
             }
         }
         "translation_review_batch" => {
             if opt(a, "action") == Some("status") {
                 translation_workflow::execute(p, WorkflowKind::Review, a)
             } else {
-                state.receipts.execute(opt(a, "request_id"), name, a, || {
-                    translation_workflow::execute(p, WorkflowKind::Review, a)
-                })
+                state
+                    .receipts
+                    .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
+                        translation_workflow::execute(p, WorkflowKind::Review, a)
+                    })
             }
         }
         "path_operation" => {
             state
                 .receipts
-                .execute(opt(a, "request_id"), name, a, || match s(a, "operation")? {
-                    "mkdir" => p.mkdir(
-                        s(a, "path")?,
-                        b(a, "parents", true),
-                        opt(a, "instructions_digest"),
-                    ),
-                    "copy" => p.copy(
-                        s(a, "path")?,
-                        s(a, "destination")?,
-                        b(a, "overwrite", false),
-                        opt(a, "instructions_digest"),
-                    ),
-                    "move" => p.move_path(
-                        s(a, "path")?,
-                        s(a, "destination")?,
-                        b(a, "overwrite", false),
-                        opt(a, "instructions_digest"),
-                    ),
-                    "delete" => p.delete(
-                        s(a, "path")?,
-                        b(a, "recursive", false),
-                        s(a, "confirm_path")?,
-                        opt(a, "instructions_digest"),
-                    ),
-                    x => bail!("unknown path operation: {x}"),
-                })
+                .execute(
+                    &ctx.auth.owner,
+                    opt(a, "request_id"),
+                    name,
+                    a,
+                    || match s(a, "operation")? {
+                        "mkdir" => p.mkdir(
+                            s(a, "path")?,
+                            b(a, "parents", true),
+                            opt(a, "instructions_digest"),
+                        ),
+                        "copy" => p.copy(
+                            s(a, "path")?,
+                            s(a, "destination")?,
+                            b(a, "overwrite", false),
+                            opt(a, "instructions_digest"),
+                        ),
+                        "move" => p.move_path(
+                            s(a, "path")?,
+                            s(a, "destination")?,
+                            b(a, "overwrite", false),
+                            opt(a, "instructions_digest"),
+                        ),
+                        "delete" => p.delete(
+                            s(a, "path")?,
+                            b(a, "recursive", false),
+                            s(a, "confirm_path")?,
+                            opt(a, "instructions_digest"),
+                        ),
+                        x => bail!("unknown path operation: {x}"),
+                    },
+                )
         }
         _ => bail!("Unknown tool: {name}"),
     }
@@ -1594,11 +1838,12 @@ async fn call_tool(
     name: &str,
     args: Value,
     meta: Option<&Value>,
+    ctx: &CallContext,
 ) -> Result<Value> {
     let browser = state.browser.snapshot();
     let session = state.chats.begin(meta, name, Some(&browser));
     let started = Instant::now();
-    let result = execute(state, name, &args).await;
+    let result = execute(state, name, &args, ctx).await;
     match result {
         Ok(value) => {
             let truncated = value
@@ -1623,6 +1868,9 @@ async fn call_tool(
                 started.elapsed().as_millis(),
                 false,
             );
+            if !ctx.active(state) {
+                return Err(error);
+            }
             let level = diagnostic_level(&error, &message);
             let diagnostic_state = state.clone();
             let diagnostic_name = name.to_owned();

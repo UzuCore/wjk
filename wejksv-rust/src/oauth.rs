@@ -163,14 +163,38 @@ impl OAuth {
             });
         }
     }
-    pub fn valid_access(&self, value: &str) -> bool {
-        self.cleanup_tokens();
+    // Stable grant identity survives refresh rotation. Never use a raw bearer
+    // token as a session owner or persist it in a session/receipt.
+    fn grant_owner(record: &Value) -> Option<String> {
+        let grant = record["grant_id"]
+            .as_str()
+            .or_else(|| record["pair_id"].as_str())?;
+        let client = record["client_id"].as_str()?;
+        let subject = record["subject"].as_str()?;
+        let resource = record["resource"].as_str()?;
+        if grant.is_empty() || client.is_empty() || subject.is_empty() || resource.is_empty() {
+            return None;
+        }
+        Some(sha256(
+            &serde_json::to_vec(&(grant, client, subject, resource)).ok()?,
+        ))
+    }
+
+    pub fn access_owner(&self, digest: &str) -> Option<String> {
         let d = self.data.lock();
-        !self.unavailable.load(Ordering::Acquire)
-            && d["access_tokens"].get(hash(value)).is_some_and(|r| {
-                r["resource"] == self.public_endpoint
-                    && r["expires_at"].as_u64().unwrap_or(0) > now()
-            })
+        if self.unavailable.load(Ordering::Acquire) {
+            return None;
+        }
+        let r = d["access_tokens"].get(digest)?;
+        if r["resource"] != self.public_endpoint || r["expires_at"].as_u64().unwrap_or(0) <= now() {
+            return None;
+        }
+        Self::grant_owner(r)
+    }
+
+    #[cfg(test)]
+    pub fn valid_access(&self, value: &str) -> bool {
+        self.access_owner(&hash(value)).is_some()
     }
     fn client(&self, id: &str) -> Option<Value> {
         let d = self.data.lock();
@@ -203,7 +227,7 @@ impl OAuth {
         consume: Option<&str>,
     ) -> Result<Value> {
         self.mutate(|d| {
-        if let Some(old) = consume {
+        let grant_id = if let Some(old) = consume {
             let key = hash(old);
             let record = d["refresh_tokens"].get(&key).ok_or_else(|| anyhow::anyhow!("invalid_grant"))?;
             if record["client_id"] != client_id || record["resource"] != resource ||
@@ -212,8 +236,11 @@ impl OAuth {
                     .is_some_and(|allowed| allowed.iter().any(|v| v.as_str() == Some(scope.as_str())))) {
                 bail!("invalid_grant")
             }
+            let grant = record["grant_id"].as_str().or_else(|| record["pair_id"].as_str())
+                .ok_or_else(|| anyhow::anyhow!("invalid_grant"))?.to_owned();
             d["refresh_tokens"].as_object_mut().unwrap().remove(&key);
-        }
+            grant
+        } else { uuid::Uuid::new_v4().simple().to_string() };
         let access = token("access");
         let refresh = token("refresh");
         for key in ["access_tokens", "refresh_tokens"] {
@@ -230,7 +257,7 @@ impl OAuth {
             }
         }
         let pair = uuid::Uuid::new_v4().simple().to_string();
-        let common = json!({"pair_id":pair,"client_id":client_id,"scopes":scopes,"resource":resource,"subject":"owner","claims":{"iss":self.issuer}});
+        let common = json!({"pair_id":pair,"grant_id":grant_id,"client_id":client_id,"scopes":scopes,"resource":resource,"subject":"owner","claims":{"iss":self.issuer}});
         let mut a = common.clone();
         a.as_object_mut()
             .unwrap()
@@ -818,28 +845,31 @@ pub async fn revoke(
     };
     if let Some(value) = form.get("token") {
         let h = hash(value);
-        if let Err(error) = o.mutate(|d| {
-            let pair = d["access_tokens"]
+        match o.mutate(|d| {
+            let owner = d["access_tokens"]
                 .get(&h)
                 .or_else(|| d["refresh_tokens"].get(&h))
-                .and_then(|r| r["pair_id"].as_str())
-                .map(str::to_string);
-            if let Some(pair) = pair {
+                .and_then(OAuth::grant_owner);
+            if let Some(owner) = &owner {
                 for key in ["access_tokens", "refresh_tokens"] {
                     d[key]
                         .as_object_mut()
                         .unwrap()
-                        .retain(|_, r| r["pair_id"].as_str() != Some(&pair));
+                        .retain(|_, r| OAuth::grant_owner(r).as_ref() != Some(owner));
                 }
             }
-            Ok(())
+            Ok(owner)
         }) {
-            eprintln!("warning: OAuth revocation could not be saved: {error}");
-            return self::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "server_error",
-                "OAuth storage unavailable",
-            );
+            Ok(Some(owner)) => state.mcp_sessions.close_owner(&owner),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("warning: OAuth revocation could not be saved: {error}");
+                return self::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "OAuth storage unavailable",
+                );
+            }
         }
     }
     StatusCode::OK.into_response()
@@ -872,6 +902,49 @@ fn page(p: Option<&Pending>, request: &str, error: Option<&str>) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn grant_identity_is_stable_across_refresh_but_not_new_approval() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("webjk-oauth-grant-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let mut config = Config {
+            data_dir: root.clone(),
+            ..Config::default()
+        };
+        config.oauth.public_endpoint = "https://example.invalid/wjk".into();
+        let o = OAuth::load(&config)?;
+        let first = o.issue("client", vec!["wjk".into()], &o.public_endpoint, None)?;
+        let first_owner = o
+            .access_owner(&hash(first["access_token"].as_str().unwrap()))
+            .unwrap();
+        let second = o.issue(
+            "client",
+            vec!["wjk".into()],
+            &o.public_endpoint,
+            Some(first["refresh_token"].as_str().unwrap()),
+        )?;
+        assert_eq!(
+            o.access_owner(&hash(second["access_token"].as_str().unwrap()))
+                .as_deref(),
+            Some(first_owner.as_str())
+        );
+        let separate = o.issue("client", vec!["wjk".into()], &o.public_endpoint, None)?;
+        assert_ne!(
+            o.access_owner(&hash(separate["access_token"].as_str().unwrap()))
+                .as_deref(),
+            Some(first_owner.as_str())
+        );
+        drop(o);
+        let reopened = OAuth::load(&config)?;
+        assert_eq!(
+            reopened
+                .access_owner(&hash(second["access_token"].as_str().unwrap()))
+                .as_deref(),
+            Some(first_owner.as_str())
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn failed_oauth_commit_preserves_prior_durable_tokens_and_fails_closed() -> Result<()> {

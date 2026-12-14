@@ -38,6 +38,7 @@ namespace WebJku
         private Control _oauthPanel;
         private Control _serverControls;
         private Dictionary<string, object> _state;
+        private object[] _renderedDiagnostics;
         private bool _refreshBusy;
         private bool _refreshPending;
         private bool _loading = true;
@@ -116,7 +117,7 @@ namespace WebJku
                 new[] { 145, 65, 100, 150, 430 });
             _pathRules = CreatePathRuleGrid();
 
-            Text = "웹쫀쿠 UI";
+            Text = RunningVersionTitle();
             ClientSize = new Size(1000, DefaultWindowHeight);
             MinimumSize = new Size(900, MinimumWindowHeight);
             StartPosition = FormStartPosition.CenterScreen;
@@ -174,7 +175,7 @@ namespace WebJku
             var tray = new NotifyIcon
             {
                 Icon = Icon ?? SystemIcons.Application,
-                Text = "웹쫀쿠 UI",
+                Text = RunningVersionTitle(),
                 ContextMenuStrip = menu,
                 Visible = true
             };
@@ -352,6 +353,7 @@ namespace WebJku
         {
             if (_state == null)
             {
+                _renderedDiagnostics = null;
                 ReplaceStableRows(_sessions, Enumerable.Empty<KeyValuePair<string, object[]>>());
                 ReplaceStableRows(_connections, Enumerable.Empty<KeyValuePair<string, object[]>>());
                 ReplaceStableRows(_diagnostics, Enumerable.Empty<KeyValuePair<string, object[]>>());
@@ -362,7 +364,14 @@ namespace WebJku
             else if (_selectedPageIndex == ConnectionPageIndex)
                 RenderConnections(Json.Array(_state, "connections"));
             else if (_selectedPageIndex == DiagnosticPageIndex)
-                RenderDiagnostics(Json.Array(_state, "diagnostic_events"));
+            {
+                var rows = Json.Array(_state, "diagnostic_events");
+                if (!ReferenceEquals(rows, _renderedDiagnostics))
+                {
+                    RenderDiagnostics(rows);
+                    _renderedDiagnostics = rows;
+                }
+            }
         }
 
         private void RenderSessions(object[] rows)
@@ -671,7 +680,7 @@ namespace WebJku
             else if (state == "starting") { _statusText.Text = "시작 중"; _statusDot.ForeColor = Color.FromArgb(217, 119, 6); }
             else if (state == "error") { _statusText.Text = "오류"; _statusDot.ForeColor = Color.FromArgb(220, 38, 38); }
             else { _statusText.Text = "중지됨"; _statusDot.ForeColor = Color.FromArgb(156, 163, 175); }
-            if (_trayIcon != null) _trayIcon.Text = "웹쫀쿠 UI · " + _statusText.Text;
+            if (_trayIcon != null) _trayIcon.Text = RunningVersionTitle() + " · " + _statusText.Text;
         }
 
         private void SetMessage(string text) { _message.Text = text; }

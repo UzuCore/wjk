@@ -215,6 +215,12 @@ namespace WebJku
             return controls;
         }
 
+        // Read the loaded assembly, not a potentially replaced on-disk image.
+        internal static string RunningVersionTitle()
+        {
+            return "🍪  v" + typeof(MainForm).Assembly.GetName().Version.ToString(3);
+        }
+
         private Control BuildTitleBar()
         {
             var titleBar = new Panel
@@ -252,7 +258,7 @@ namespace WebJku
             titleBar.Paint += (sender, args) =>
             {
                 var titleBounds = new Rectangle(223, 0, Math.Max(0, titleBar.ClientSize.Width - 223 - controls.Width), titleBar.ClientSize.Height);
-                TextRenderer.DrawText(args.Graphics, "🍪  웹쫀쿠 UI", titleBar.Font, titleBounds, TextColor,
+                TextRenderer.DrawText(args.Graphics, Text, titleBar.Font, titleBounds, TextColor,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             };
 

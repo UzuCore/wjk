@@ -16,6 +16,8 @@ const RECEIPT_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 #[derive(Clone, Serialize, Deserialize)]
 struct Receipt {
     request_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    owner: String,
     tool: String,
     request_digest: String,
     status: String,
@@ -144,6 +146,7 @@ impl MutationReceipts {
 
     pub fn execute<F>(
         &self,
+        owner: &str,
         request_id: Option<&str>,
         tool: &str,
         args: &Value,
@@ -168,6 +171,9 @@ impl MutationReceipts {
         Self::prune(&mut state.rows);
 
         if let Some(existing) = state.rows.iter().find(|row| row.request_id == request_id) {
+            if existing.owner != owner {
+                bail!("request_id belongs to a different authorization grant");
+            }
             if existing.tool != tool || existing.request_digest != request_digest {
                 bail!("request_id was already used with different tool arguments")
             }
@@ -197,6 +203,7 @@ impl MutationReceipts {
         let timestamp = now();
         state.rows.push_back(Receipt {
             request_id: request_id.to_string(),
+            owner: owner.to_owned(),
             tool: tool.to_string(),
             request_digest,
             status: "pending".into(),
@@ -294,14 +301,14 @@ mod tests {
         let receipts = MutationReceipts::load(path.clone());
         assert!(
             receipts
-                .execute(Some("request-123"), "write", &json!({}), || panic!(
+                .execute("", Some("request-123"), "write", &json!({}), || panic!(
                     "effect"
                 ))
                 .is_err()
         );
         assert!(
             receipts
-                .execute(None, "write", &json!({}), || panic!("effect"))
+                .execute("", None, "write", &json!({}), || panic!("effect"))
                 .is_err()
         );
         assert_eq!(fs::read(&path).unwrap(), damaged);
@@ -317,6 +324,7 @@ mod tests {
         let rows = (0..MAX_RECEIPTS)
             .map(|i| Receipt {
                 request_id: format!("pending-{i}"),
+                owner: String::new(),
                 tool: "write".into(),
                 request_digest: MutationReceipts::digest("write", &args).unwrap(),
                 status: "pending".into(),
@@ -331,12 +339,14 @@ mod tests {
         assert_eq!(receipts.stats()["pending"], MAX_RECEIPTS);
         assert!(
             receipts
-                .execute(Some("pending-0"), "write", &args, || panic!("replayed"))
+                .execute("", Some("pending-0"), "write", &args, || panic!("replayed"))
                 .is_err()
         );
         assert!(
             receipts
-                .execute(Some("new-id-123"), "write", &args, || panic!("capacity"))
+                .execute("", Some("new-id-123"), "write", &args, || panic!(
+                    "capacity"
+                ))
                 .is_err()
         );
         assert_eq!(
@@ -356,7 +366,7 @@ mod tests {
         fs::create_dir(&path).unwrap();
         assert!(
             receipts
-                .execute(Some("request-123"), "write", &json!({}), || panic!(
+                .execute("", Some("request-123"), "write", &json!({}), || panic!(
                     "effect"
                 ))
                 .is_err()
@@ -364,7 +374,7 @@ mod tests {
         fs::remove_dir(&path).unwrap();
         assert!(
             receipts
-                .execute(Some("request-124"), "write", &json!({}), || panic!(
+                .execute("", Some("request-124"), "write", &json!({}), || panic!(
                     "poisoned"
                 ))
                 .is_err()
@@ -382,7 +392,7 @@ mod tests {
         let (end_tx, end_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             worker
-                .execute(Some("request-123"), "write", &json!({}), || {
+                .execute("", Some("request-123"), "write", &json!({}), || {
                     started_tx.send(()).unwrap();
                     end_rx
                         .recv_timeout(std::time::Duration::from_secs(3))
@@ -407,12 +417,12 @@ mod tests {
         let receipts = MutationReceipts::load(root.join("receipts.json"));
         let args = json!({"request_id":"request-123","value":1});
         let first = receipts
-            .execute(Some("request-123"), "write", &args, || {
+            .execute("", Some("request-123"), "write", &args, || {
                 Ok(json!({"count":1}))
             })
             .unwrap();
         let second = receipts
-            .execute(Some("request-123"), "write", &args, || {
+            .execute("", Some("request-123"), "write", &args, || {
                 panic!("must not execute")
             })
             .unwrap();
@@ -422,19 +432,64 @@ mod tests {
     }
 
     #[test]
+    fn completed_receipt_is_bound_to_grant_across_reopen() {
+        let root =
+            std::env::temp_dir().join(format!("webjk-receipt-owner-{}", uuid::Uuid::new_v4()));
+        let path = root.join("receipts.json");
+        let args = json!({"value":1});
+        let receipts = MutationReceipts::load(path.clone());
+        receipts
+            .execute("grant-a", Some("request-owner"), "write", &args, || {
+                Ok(json!({"count":1}))
+            })
+            .unwrap();
+        drop(receipts);
+        let receipts = MutationReceipts::load(path);
+        assert!(
+            receipts
+                .execute("grant-b", Some("request-owner"), "write", &args, || panic!(
+                    "cross-grant effect"
+                ))
+                .is_err()
+        );
+        assert!(
+            receipts
+                .execute("", Some("request-owner"), "write", &args, || panic!(
+                    "local effect"
+                ))
+                .is_err()
+        );
+        let replay = receipts
+            .execute("grant-a", Some("request-owner"), "write", &args, || {
+                panic!("duplicate effect")
+            })
+            .unwrap();
+        assert_eq!(replay["mutation_receipt"]["replayed"], true);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn reused_id_with_changed_arguments_is_rejected() {
         let root = std::env::temp_dir().join(format!("webjk-receipt-{}", uuid::Uuid::new_v4()));
         let receipts = MutationReceipts::load(root.join("receipts.json"));
         receipts
-            .execute(Some("request-123"), "write", &json!({"value":1}), || {
-                Ok(json!({}))
-            })
+            .execute(
+                "",
+                Some("request-123"),
+                "write",
+                &json!({"value":1}),
+                || Ok(json!({})),
+            )
             .unwrap();
         assert!(
             receipts
-                .execute(Some("request-123"), "write", &json!({"value":2}), || Ok(
-                    json!({})
-                ))
+                .execute(
+                    "",
+                    Some("request-123"),
+                    "write",
+                    &json!({"value":2}),
+                    || Ok(json!({}))
+                )
                 .is_err()
         );
         let _ = fs::remove_dir_all(root);

@@ -23,6 +23,8 @@ namespace WebJku
         private readonly HttpClient _http;
         private readonly JavaScriptSerializer _json = Json.CreateSerializer();
         private Process _updateLaunch;
+        private readonly SemaphoreSlim _stateGate = new SemaphoreSlim(1, 1);
+        private readonly DiagnosticRevisionCache _diagnosticCache = new DiagnosticRevisionCache();
 
         public ServerController(JsonStore config)
         {
@@ -36,7 +38,25 @@ namespace WebJku
 
         public async Task<Dictionary<string, object>> GetStateAsync()
         {
-            return await GetMapAsync("http://127.0.0.1:" + _config.Port + "/admin/state", 1.2).ConfigureAwait(true);
+            await _stateGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                int port = _config.Port;
+                string url = "http://127.0.0.1:" + port + "/admin/state";
+                string revision = _diagnosticCache.RequestRevision(port);
+                var state = await GetMapAsync(url, 1.2, revision).ConfigureAwait(false);
+                if (!_diagnosticCache.Merge(port, revision, state))
+                {
+                    _diagnosticCache.Clear();
+                    state = await GetMapAsync(url, 1.2).ConfigureAwait(false);
+                    if (!_diagnosticCache.Merge(port, null, state))
+                        throw new InvalidDataException("서버 진단 응답이 올바르지 않습니다.");
+                }
+                if (port != _config.Port) throw new IOException("서버 포트가 변경되었습니다.");
+                return state;
+            }
+            catch { _diagnosticCache.Clear(); throw; }
+            finally { _stateGate.Release(); }
         }
 
         public async Task<Dictionary<string, object>> GetDiagnosticsAsync()
@@ -46,24 +66,31 @@ namespace WebJku
 
         public async Task ClearDiagnosticsAsync()
         {
-            using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
-            using (var response = await _http.PostAsync(
-                "http://127.0.0.1:" + _config.Port + "/admin/diagnostics/clear",
-                new ByteArrayContent(new byte[0]),
-                cancellation.Token).ConfigureAwait(true))
+            await _stateGate.WaitAsync().ConfigureAwait(false);
+            try
             {
-                response.EnsureSuccessStatusCode();
+                using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+                using (var response = await _http.PostAsync(
+                    "http://127.0.0.1:" + _config.Port + "/admin/diagnostics/clear",
+                    new ByteArrayContent(new byte[0]), cancellation.Token).ConfigureAwait(false))
+                    response.EnsureSuccessStatusCode();
             }
+            finally { _diagnosticCache.Clear(); _stateGate.Release(); }
         }
 
-        private async Task<Dictionary<string, object>> GetMapAsync(string url, double timeoutSeconds)
+        private async Task<Dictionary<string, object>> GetMapAsync(string url, double timeoutSeconds, string revision = null)
         {
             using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
-            using (var response = await _http.GetAsync(url, cancellation.Token).ConfigureAwait(false))
+            using (var request = new HttpRequestMessage(HttpMethod.Get, url))
             {
-                response.EnsureSuccessStatusCode();
-                var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                return await Task.Run(() => Json.CreateSerializer().DeserializeObject(text) as Dictionary<string, object>, cancellation.Token).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(revision))
+                    request.Headers.Add("X-WebJK-Diagnostics-Revision", revision);
+                using (var response = await _http.SendAsync(request, cancellation.Token).ConfigureAwait(false))
+                {
+                    response.EnsureSuccessStatusCode();
+                    var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    return await Task.Run(() => Json.CreateSerializer().DeserializeObject(text) as Dictionary<string, object>, cancellation.Token).ConfigureAwait(false);
+                }
             }
         }
 
@@ -152,18 +179,29 @@ namespace WebJku
                 while (!target.HasExited)
                 {
                     if (ReadPid() != target.Id) throw new IOException("서버 프로세스가 변경되었습니다.");
-                    if (UpdateServerIsIdle(await GetHealthAsync().ConfigureAwait(false))) break;
+                    var health = await GetHealthAsync().ConfigureAwait(false);
+                    if (UpdateServerIsIdle(health))
+                    {
+                        // New servers atomically check idle + close admission.
+                        // Older servers ignore the query and retain their preflight.
+                        using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+                        using (var response = await _http.PostAsync(
+                            "http://127.0.0.1:" + _config.Port + "/admin/shutdown?idle=1",
+                            new ByteArrayContent(new byte[0]), cancellation.Token).ConfigureAwait(false))
+                        {
+                            if (response.StatusCode != System.Net.HttpStatusCode.Conflict)
+                            {
+                                response.EnsureSuccessStatusCode();
+                                break;
+                            }
+                        }
+                    }
                     if (DateTime.UtcNow >= deadline)
                         throw new IOException("진행 중인 서버 작업이 있습니다. 완료 후 업데이트를 다시 시도하세요.");
                     await Task.Delay(250).ConfigureAwait(false);
                 }
                 if (!target.HasExited)
                 {
-                    using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
-                    using (var response = await _http.PostAsync(
-                        "http://127.0.0.1:" + _config.Port + "/admin/shutdown",
-                        new ByteArrayContent(new byte[0]), cancellation.Token).ConfigureAwait(false))
-                        response.EnsureSuccessStatusCode();
                     if (!await Task.Run(() => target.WaitForExit(30000)).ConfigureAwait(false))
                         throw new IOException("서버 정상 종료 시간이 초과되었습니다. 파일을 교체하지 않았습니다.");
                 }

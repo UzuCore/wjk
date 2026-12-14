@@ -167,6 +167,18 @@ async def exercise_transport_sessions(server: Server) -> None:
         assert total_elapsed >= 1.0, total_elapsed
         assert "streamed" in streamed_body
 
+        mismatched = await client.post(
+            f"{server.base}/wjk",
+            headers={**call_headers, "Mcp-Protocol-Version": "2025-03-26"},
+            json={"jsonrpc": "2.0", "id": 91, "method": "ping"},
+        )
+        assert mismatched.status_code == 400
+        malformed_id = await client.post(
+            f"{server.base}/wjk", headers=call_headers,
+            json={"jsonrpc": "2.0", "id": True, "method": "ping"},
+        )
+        assert malformed_id.status_code == 400
+
         missing = await client.post(
             f"{server.base}/wjk",
             headers=headers,
@@ -880,6 +892,74 @@ async def exercise_oauth(server: Server) -> None:
         )
         assert reused.status_code == 400
 
+        # Refresh stays within the original grant, whereas a second approval
+        # for the very same client is a separate authorization.
+        authorization = await client.get(f"{server.base}/authorize", params={
+            "response_type": "code", "client_id": client_id, "redirect_uri": callback,
+            "code_challenge": challenge, "code_challenge_method": "S256", "scope": "wjk",
+            "state": "second-grant", "resource": "https://example.com/wjk",
+        })
+        assert authorization.status_code == 302
+        request = parse_qs(urlsplit(authorization.headers["location"]).query)["request"][0]
+        approved = await client.post(f"{server.base}/approve",
+            data={"request": request, "owner_token": server.owner})
+        assert approved.status_code == 302
+        second_code = parse_qs(urlsplit(approved.headers["location"]).query)["code"][0]
+        second = await client.post(f"{server.base}/token", data={
+            "grant_type": "authorization_code", "client_id": client_id,
+            "code": second_code, "redirect_uri": callback, "code_verifier": verifier,
+            "resource": "https://example.com/wjk",
+        })
+        assert second.status_code == 200
+        separate_tokens = second.json()
+        def auth_headers(access):
+            return {"Accept": "application/json, text/event-stream",
+                    "Authorization": f"Bearer {access}"}
+        url = f"{server.base}/wjk"
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                           "clientInfo": {"name": "grant-test", "version": "1"}}}
+        first = await client.post(url, headers=auth_headers(tokens["access_token"]), json=init)
+        assert first.status_code == 200
+        session = {"Mcp-Session-Id": first.headers["mcp-session-id"],
+                   "Mcp-Protocol-Version": "2025-06-18"}
+        refreshed_headers = {**auth_headers(refreshed_tokens["access_token"]), **session}
+        other_headers = {**auth_headers(separate_tokens["access_token"]), **session}
+        ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        assert (await client.post(url, headers=refreshed_headers, json=ping)).status_code == 200
+        assert (await client.post(url, headers=other_headers, json=ping)).status_code == 404
+        assert (await client.get(url, headers=other_headers)).status_code == 404
+        assert (await client.delete(url, headers=other_headers)).status_code == 404
+        other_init = await client.post(url, headers=auth_headers(separate_tokens["access_token"]), json=init)
+        assert other_init.status_code == 200
+        separate_headers = {**auth_headers(separate_tokens["access_token"]),
+            "Mcp-Session-Id": other_init.headers["mcp-session-id"],
+            "Mcp-Protocol-Version": "2025-06-18"}
+        target = server.root / "grant-test.txt"
+        patch = f"*** Begin Patch\n*** Add File: {target}\n+grant fixture\n*** End Patch"
+        args = {"patch": patch, "request_id": "grant-receipt-001"}
+        call = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "apply_patch", "arguments": args}}
+        first_effect = parse_sse_json(await client.post(url, headers=refreshed_headers, json=call))["result"]
+        assert first_effect["structuredContent"]["mutation_receipt"]["replayed"] is False
+        cross_grant = parse_sse_json(await client.post(url, headers=separate_headers, json=call))["result"]
+        assert cross_grant.get("isError") is True
+        replay = parse_sse_json(await client.post(url, headers=refreshed_headers, json=call))["result"]
+        assert replay["structuredContent"]["mutation_receipt"]["replayed"] is True
+        assert target.read_text(encoding="utf-8") == "grant fixture\n"
+        # Revoke the independently approved family without affecting the
+        # refreshed original session, including its active standalone stream.
+        async with client.stream("GET", url, headers=separate_headers) as stream:
+            assert stream.status_code == 200
+            revoked = await client.post(f"{server.base}/revoke",
+                                        data={"token": separate_tokens["refresh_token"]})
+            assert revoked.status_code == 200
+            assert not await stream.aread()
+        assert (await client.post(url, headers=separate_headers, json=ping)).status_code == 401
+        assert (await client.post(url, headers=refreshed_headers, json=ping)).status_code == 200
+        assert (await client.delete(url, headers=refreshed_headers)).status_code == 200
+        print("OAuth grant PASS: refresh continuity, cross-grant session/receipt rejection, revocation stream close")
+
         for method in ("client_secret_post", "client_secret_basic"):
             secret_registration = await client.post(
                 f"{server.base}/register",
@@ -930,9 +1010,72 @@ async def exercise_oauth(server: Server) -> None:
                 assert len((await session.list_tools()).tools) == 16
 
 
+async def exercise_cancel_and_idle_shutdown(server: Server) -> None:
+    # Cancellation must not forget an already started effect or allow update
+    # shutdown to race past it. Numeric/string JSON-RPC IDs remain distinct.
+    async with httpx2.AsyncClient(timeout=10) as client:
+        url = f"{server.base}/wjk"
+        headers = {"Accept": "application/json, text/event-stream"}
+        r = await client.post(url, headers=headers, json={
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "lifecycle-test", "version": "1"}},
+        })
+        assert r.status_code == 200
+        headers.update({"Mcp-Session-Id": r.headers["mcp-session-id"],
+                        "Mcp-Protocol-Version": "2025-06-18"})
+        started = server.root / "started.txt"
+        finished = server.root / "finished.txt"
+        command = (
+            f"[IO.File]::WriteAllText('{started}', 'started'); "
+            "Start-Sleep -Milliseconds 1800; "
+            f"[IO.File]::WriteAllText('{finished}', 'finished')"
+        )
+        async with client.stream("POST", url, headers=headers, json={
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": {"name": "exec_command", "arguments": {
+                "command": command, "cwd": str(server.root), "timeout_seconds": 8}},
+        }) as stream:
+            assert stream.status_code == 200
+            with anyio.fail_after(4):
+                while not started.exists():
+                    await anyio.sleep(.02)
+            duplicate = await client.post(url, headers=headers, json={
+                "jsonrpc": "2.0", "id": 22, "method": "ping"})
+            assert duplicate.status_code == 409
+            distinct = await client.post(url, headers=headers, json={
+                "jsonrpc": "2.0", "id": "22", "method": "ping"})
+            assert parse_sse_json(distinct)["id"] == "22"
+            cancel = await client.post(url, headers=headers, json={
+                "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": {"requestId": 22}})
+            assert cancel.status_code == 202
+            assert (await client.delete(url, headers=headers)).status_code == 200
+            health = (await client.get(f"{server.base}/healthz")).json()
+            assert health["session_pressure"]["active_calls"] >= 1
+            busy = await client.post(f"{server.base}/admin/shutdown?idle=1")
+            assert busy.status_code == 409
+            assert not await stream.aread()
+        assert finished.read_text(encoding="utf-8") == "finished"
+        with anyio.fail_after(3):
+            while (await client.get(f"{server.base}/healthz")).json()["session_pressure"]["active_calls"]:
+                await anyio.sleep(.02)
+        full = (await client.get(f"{server.base}/admin/state")).json()
+        revision = full["diagnostic_revision"]
+        unchanged = (await client.get(f"{server.base}/admin/state",
+            headers={"X-WebJK-Diagnostics-Revision": revision})).json()
+        assert unchanged["diagnostic_revision"] == revision and "diagnostic_events" not in unchanged
+        assert (await client.post(f"{server.base}/admin/diagnostics/clear")).status_code == 200
+        cleared = (await client.get(f"{server.base}/admin/state",
+            headers={"X-WebJK-Diagnostics-Revision": revision})).json()
+        assert cleared["diagnostic_revision"] != revision and cleared["diagnostic_events"] == []
+        print("Lifecycle PASS: typed IDs, duplicate rejection, cancel, retained active call, idle gate, diagnostic revision")
+
+
 async def exercise_graceful_shutdown(server: Server) -> None:
     assert server.process is not None
-    response = await httpx2.AsyncClient(timeout=5).post(f"{server.base}/admin/shutdown")
+    async with httpx2.AsyncClient(timeout=5) as client:
+        response = await client.post(f"{server.base}/admin/shutdown?idle=1")
     assert response.status_code == 200, response.text
     await anyio.to_thread.run_sync(server.process.wait, 8)
     assert server.process.returncode == 0
@@ -951,6 +1094,7 @@ async def run(executable: Path, expected_version: str) -> None:
         with Server(executable, base / "oauth", oauth=True) as server:
             await exercise_oauth(server)
         with Server(executable, base / "shutdown") as server:
+            await exercise_cancel_and_idle_shutdown(server)
             await exercise_graceful_shutdown(server)
 
 

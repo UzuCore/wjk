@@ -8,10 +8,13 @@ use std::{
     convert::Infallible,
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const MAX_CONNECTION_RECORDS: usize = 256;
 const MAX_CHAT_SESSION_RECORDS: usize = 512;
@@ -21,6 +24,8 @@ const SOFT_MCP_SESSION_RECORDS: usize = 384;
 const MCP_SESSION_TTL_SECONDS: u64 = 86400;
 pub const MCP_IDLE_SESSION_TTL_SECONDS: u64 = 900;
 const MCP_SOFT_IDLE_SECONDS: u64 = 120;
+const MAX_SESSION_CALLS: usize = 32;
+const MAX_TOTAL_CALLS: usize = 512;
 pub const BROWSER_HEARTBEAT_TTL_SECONDS: u64 = 15;
 pub const MAX_DIAGNOSTIC_RECORDS: usize = 10_000;
 
@@ -46,6 +51,7 @@ struct DiagnosticLog {
     rows: VecDeque<DiagnosticEvent>,
     errors: usize,
     warnings: usize,
+    revision: u64,
 }
 
 impl DiagnosticLog {
@@ -58,6 +64,7 @@ impl DiagnosticLog {
     }
 
     fn push(&mut self, row: DiagnosticEvent) {
+        self.revision = self.revision.wrapping_add(1);
         if self.rows.len() == MAX_DIAGNOSTIC_RECORDS {
             let oldest = self.rows.pop_front().expect("full diagnostic log");
             match oldest.level.as_str() {
@@ -78,6 +85,7 @@ impl DiagnosticLog {
 pub struct Diagnostics {
     log: Mutex<DiagnosticLog>,
     next: AtomicU64,
+    epoch: String,
     state_path: PathBuf,
     // A failed initial decode must not turn a damaged durable history into an empty file.
     storage_readable: bool,
@@ -110,6 +118,7 @@ impl Diagnostics {
         let diagnostics = Self {
             log: Mutex::new(DiagnosticLog::from_rows(rows)),
             next: AtomicU64::new(next),
+            epoch: uuid::Uuid::new_v4().simple().to_string(),
             state_path,
             storage_readable,
         };
@@ -155,15 +164,30 @@ impl Diagnostics {
             eprintln!("warning: failed to persist diagnostics: {error}");
         }
     }
+    #[cfg(test)]
     pub fn rows(&self) -> Vec<DiagnosticEvent> {
         self.log.lock().rows.iter().rev().cloned().collect()
+    }
+    // Boot epoch + revision prevents reuse across restart or clear.
+    pub fn conditional_rows(
+        &self,
+        known: Option<&str>,
+    ) -> (String, Option<Vec<DiagnosticEvent>>, usize, usize) {
+        let log = self.log.lock();
+        let revision = format!("{}-{:016x}", self.epoch, log.revision);
+        let rows =
+            (known != Some(revision.as_str())).then(|| log.rows.iter().rev().cloned().collect());
+        (revision, rows, log.errors, log.warnings)
     }
     pub fn clear(&self) -> anyhow::Result<()> {
         let mut log = self.log.lock();
         // Do not report a successful clear or discard the in-memory history
         // when the durable replacement fails.
         self.persist(&VecDeque::new())?;
-        *log = DiagnosticLog::default();
+        *log = DiagnosticLog {
+            revision: log.revision.wrapping_add(1),
+            ..Default::default()
+        };
         self.next.store(0, Ordering::Relaxed);
         Ok(())
     }
@@ -187,6 +211,13 @@ pub struct Connections {
     rows: Mutex<HashMap<String, ConnectionRecord>>,
 }
 
+#[derive(Clone)]
+struct StandaloneSse {
+    sender: mpsc::Sender<Result<Bytes, Infallible>>,
+    // Dropping this sender wakes the heartbeat task immediately on close/revoke.
+    _lifetime: watch::Sender<()>,
+}
+
 #[derive(Clone, Serialize)]
 pub struct McpSessionRecord {
     pub session_id: String,
@@ -195,17 +226,35 @@ pub struct McpSessionRecord {
     pub last_seen: u64,
     pub active_calls: u32,
     #[serde(skip)]
-    standalone_sse: Option<mpsc::Sender<Result<Bytes, Infallible>>>,
+    owner: String,
+    #[serde(skip)]
+    closed: bool,
+    #[serde(skip)]
+    calls: HashMap<String, Arc<AtomicBool>>,
+    #[serde(skip)]
+    standalone_sse: Option<StandaloneSse>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionError {
+    Missing,
+    Protocol,
+    Conflict,
+    Capacity,
+    Draining,
 }
 
 pub enum AttachSseResult {
-    Attached(String),
+    Attached(watch::Receiver<()>),
     Conflict,
     Missing,
+    Protocol,
+    Draining,
 }
 
 pub struct McpSessions {
     rows: Mutex<HashMap<String, McpSessionRecord>>,
+    accepting: AtomicBool,
     idle_closed: AtomicU64,
     pressure_closed: AtomicU64,
     rejected: AtomicU64,
@@ -215,6 +264,7 @@ impl Default for McpSessions {
     fn default() -> Self {
         Self {
             rows: Mutex::new(HashMap::new()),
+            accepting: AtomicBool::new(true),
             idle_closed: AtomicU64::new(0),
             pressure_closed: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -226,7 +276,21 @@ impl McpSessions {
     fn has_live_sse(row: &McpSessionRecord) -> bool {
         row.standalone_sse
             .as_ref()
-            .is_some_and(|sender| !sender.is_closed())
+            .is_some_and(|stream| !stream.sender.is_closed())
+    }
+
+    fn authorize(
+        row: &McpSessionRecord,
+        owner: &str,
+        protocol: Option<&str>,
+    ) -> Result<(), SessionError> {
+        if row.closed || row.owner != owner {
+            return Err(SessionError::Missing);
+        }
+        if protocol.is_some_and(|p| p != row.protocol_version) {
+            return Err(SessionError::Protocol);
+        }
+        Ok(())
     }
 
     fn prune(&self, rows: &mut HashMap<String, McpSessionRecord>, timestamp: u64) {
@@ -234,6 +298,9 @@ impl McpSessions {
         rows.retain(|_, row| {
             if row.active_calls > 0 {
                 return true;
+            }
+            if row.closed {
+                return false;
             }
             let ttl = if Self::has_live_sse(row) {
                 MCP_SESSION_TTL_SECONDS
@@ -246,9 +313,12 @@ impl McpSessions {
             .fetch_add(before.saturating_sub(rows.len()) as u64, Ordering::Relaxed);
     }
 
-    pub fn create(&self, protocol_version: &str) -> Option<String> {
+    pub fn create(&self, protocol_version: &str, owner: &str) -> Option<String> {
         let timestamp = now();
         let mut rows = self.rows.lock();
+        if !self.accepting.load(Ordering::Acquire) {
+            return None;
+        }
         self.prune(&mut rows, timestamp);
         if rows.len() >= SOFT_MCP_SESSION_RECORDS {
             let mut candidates = rows
@@ -292,67 +362,190 @@ impl McpSessions {
                 created_at: timestamp,
                 last_seen: timestamp,
                 active_calls: 0,
+                owner: owner.to_owned(),
+                closed: false,
+                calls: HashMap::new(),
                 standalone_sse: None,
             },
         );
         Some(session_id)
     }
 
-    pub fn touch(&self, session_id: &str) -> Option<String> {
+    pub fn touch(
+        &self,
+        session_id: &str,
+        owner: &str,
+        protocol: Option<&str>,
+    ) -> Result<String, SessionError> {
         let timestamp = now();
         let mut rows = self.rows.lock();
         self.prune(&mut rows, timestamp);
-        let row = rows.get_mut(session_id)?;
+        let row = rows.get_mut(session_id).ok_or(SessionError::Missing)?;
+        Self::authorize(row, owner, protocol)?;
         row.last_seen = timestamp;
-        Some(row.protocol_version.clone())
+        Ok(row.protocol_version.clone())
     }
 
-    pub fn begin_call(&self, session_id: &str) -> Option<String> {
+    // Request IDs are type-preserving serialized JSON values, not display strings.
+    pub fn begin_call(
+        &self,
+        session_id: &str,
+        owner: &str,
+        protocol: Option<&str>,
+        request: &str,
+    ) -> Result<Arc<AtomicBool>, SessionError> {
         let timestamp = now();
         let mut rows = self.rows.lock();
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err(SessionError::Draining);
+        }
         self.prune(&mut rows, timestamp);
-        let row = rows.get_mut(session_id)?;
+        let total = rows.values().map(|row| row.calls.len()).sum::<usize>();
+        let row = rows.get_mut(session_id).ok_or(SessionError::Missing)?;
+        Self::authorize(row, owner, protocol)?;
+        if row.calls.contains_key(request) {
+            return Err(SessionError::Conflict);
+        }
+        if row.calls.len() >= MAX_SESSION_CALLS || total >= MAX_TOTAL_CALLS {
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(SessionError::Capacity);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        row.calls.insert(request.to_owned(), cancelled.clone());
+        row.active_calls = row.calls.len() as u32;
         row.last_seen = timestamp;
-        row.active_calls = row.active_calls.saturating_add(1);
-        Some(row.protocol_version.clone())
+        Ok(cancelled)
     }
 
-    pub fn end_call(&self, session_id: &str) {
-        if let Some(row) = self.rows.lock().get_mut(session_id) {
-            row.active_calls = row.active_calls.saturating_sub(1);
+    pub fn end_call(&self, session_id: &str, request: &str) {
+        let mut rows = self.rows.lock();
+        if let Some(row) = rows.get_mut(session_id) {
+            row.calls.remove(request);
+            row.active_calls = row.calls.len() as u32;
             row.last_seen = now();
+            if row.active_calls == 0 && (row.closed || !self.accepting.load(Ordering::Acquire)) {
+                rows.remove(session_id);
+            }
         }
     }
 
-    pub fn close(&self, session_id: &str) -> bool {
-        self.rows.lock().remove(session_id).is_some()
+    pub fn cancel(
+        &self,
+        session_id: &str,
+        owner: &str,
+        protocol: Option<&str>,
+        request: &str,
+    ) -> Result<(), SessionError> {
+        let rows = self.rows.lock();
+        let row = rows.get(session_id).ok_or(SessionError::Missing)?;
+        Self::authorize(row, owner, protocol)?;
+        if let Some(flag) = row.calls.get(request) {
+            flag.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn retire(row: &mut McpSessionRecord) {
+        row.closed = true;
+        row.standalone_sse = None;
+        for flag in row.calls.values() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn close(
+        &self,
+        session_id: &str,
+        owner: &str,
+        protocol: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let mut rows = self.rows.lock();
+        let row = rows.get_mut(session_id).ok_or(SessionError::Missing)?;
+        Self::authorize(row, owner, protocol)?;
+        Self::retire(row);
+        if row.active_calls == 0 {
+            rows.remove(session_id);
+        }
+        Ok(())
+    }
+
+    pub fn close_owner(&self, owner: &str) {
+        let mut rows = self.rows.lock();
+        rows.retain(|_, row| {
+            if row.owner == owner {
+                Self::retire(row);
+            }
+            !row.closed || row.active_calls != 0
+        });
     }
 
     pub fn attach_sse(
         &self,
         session_id: &str,
+        owner: &str,
+        protocol: Option<&str>,
         sender: mpsc::Sender<Result<Bytes, Infallible>>,
     ) -> AttachSseResult {
         let timestamp = now();
         let mut rows = self.rows.lock();
+        if !self.accepting.load(Ordering::Acquire) {
+            return AttachSseResult::Draining;
+        }
         self.prune(&mut rows, timestamp);
         let Some(row) = rows.get_mut(session_id) else {
             return AttachSseResult::Missing;
         };
-        if row
-            .standalone_sse
-            .as_ref()
-            .is_some_and(|current| !current.is_closed())
-        {
+        match Self::authorize(row, owner, protocol) {
+            Ok(()) => {}
+            Err(SessionError::Protocol) => return AttachSseResult::Protocol,
+            Err(_) => return AttachSseResult::Missing,
+        }
+        if Self::has_live_sse(row) {
             return AttachSseResult::Conflict;
         }
+        let (lifetime, receiver) = watch::channel(());
         row.last_seen = timestamp;
-        row.standalone_sse = Some(sender);
-        AttachSseResult::Attached(row.protocol_version.clone())
+        row.standalone_sse = Some(StandaloneSse {
+            sender,
+            _lifetime: lifetime,
+        });
+        AttachSseResult::Attached(receiver)
     }
 
-    pub fn close_all(&self) {
-        self.rows.lock().clear();
+    pub fn detach_sse(&self, session_id: &str, sender: &mpsc::Sender<Result<Bytes, Infallible>>) {
+        if let Some(row) = self.rows.lock().get_mut(session_id)
+            && row
+                .standalone_sse
+                .as_ref()
+                .is_some_and(|stream| stream.sender.same_channel(sender))
+        {
+            row.standalone_sse = None;
+        }
+    }
+
+    // Check idle and close admission under the same lock as begin_call. Keep
+    // admitted work tracked even when a client has disconnected or deleted.
+    pub fn begin_shutdown(
+        &self,
+        require_idle: bool,
+        processes_idle: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut rows = self.rows.lock();
+        if require_idle && (rows.values().any(|row| row.active_calls != 0) || !processes_idle()) {
+            return false;
+        }
+        self.accepting.store(false, Ordering::Release);
+        rows.retain(|_, row| {
+            row.standalone_sse = None;
+            row.active_calls != 0
+        });
+        true
+    }
+
+    pub async fn wait_idle(&self) {
+        while self.rows.lock().values().any(|row| row.active_calls != 0) {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
     }
 
     pub fn snapshot(&self) -> (usize, usize, Value) {
@@ -372,6 +565,9 @@ impl McpSessions {
         let pressure = json!({
             "status": if records >= MAX_MCP_SESSION_RECORDS { "red" } else if records >= SOFT_MCP_SESSION_RECORDS { "yellow" } else { "green" },
             "records": records,
+            "accepting": self.accepting.load(Ordering::Acquire),
+            "call_limit": MAX_TOTAL_CALLS,
+            "per_session_call_limit": MAX_SESSION_CALLS,
             "soft_limit": SOFT_MCP_SESSION_RECORDS,
             "hard_limit": MAX_MCP_SESSION_RECORDS,
             "headroom": MAX_MCP_SESSION_RECORDS.saturating_sub(records),
@@ -756,10 +952,10 @@ mod tests {
         AttachSseResult, BROWSER_HEARTBEAT_TTL_SECONDS, BrowserClients, BrowserHeartbeat,
         BrowserTabHeartbeat, ChatSessions, DiagnosticEvent, Diagnostics, MAX_DIAGNOSTIC_RECORDS,
         MAX_MCP_SESSION_RECORDS, MCP_IDLE_SESSION_TTL_SECONDS, MCP_SESSION_TTL_SECONDS,
-        McpSessions, now,
+        McpSessions, SessionError, now,
     };
     use serde_json::json;
-    use std::{collections::VecDeque, fs};
+    use std::{collections::VecDeque, fs, sync::atomic::Ordering};
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -1030,50 +1226,74 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_revision_tracks_changes_clear_and_restart() {
+        let root = temp_path("diagnostic-revision");
+        let path = root.join("diagnostics.json");
+        let d = Diagnostics::load(path.clone());
+        let (first, rows, _, _) = d.conditional_rows(None);
+        assert!(rows.unwrap().is_empty());
+        assert!(d.conditional_rows(Some(&first)).1.is_none());
+        d.record("warning", "test", "read", "한글");
+        let (second, rows, errors, warnings) = d.conditional_rows(Some(&first));
+        assert_ne!(first, second);
+        assert_eq!((errors, warnings), (0, 1));
+        assert_eq!(rows.unwrap().len(), 1);
+        assert!(d.conditional_rows(Some(&second)).1.is_none());
+        d.clear().unwrap();
+        let (third, rows, _, _) = d.conditional_rows(Some(&second));
+        assert_ne!(first, third);
+        assert!(rows.unwrap().is_empty());
+        let restarted = Diagnostics::load(path);
+        assert!(restarted.conditional_rows(Some(&third)).1.is_some());
+        assert_ne!(restarted.conditional_rows(None).0, third);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn mcp_sessions_create_touch_and_close() {
         let sessions = McpSessions::default();
-        let id = sessions.create("2025-06-18").unwrap();
+        let id = sessions.create("2025-06-18", "").unwrap();
         assert_eq!(id.len(), 32);
         assert_eq!(sessions.snapshot().0, 1);
-        assert_eq!(sessions.touch(&id).as_deref(), Some("2025-06-18"));
+        assert_eq!(sessions.touch(&id, "", None).as_deref(), Ok("2025-06-18"));
         assert_eq!(sessions.rows()[0].session_id, id);
-        assert!(sessions.close(&id));
-        assert!(!sessions.close(&id));
+        assert!(sessions.close(&id, "", None).is_ok());
+        assert!(sessions.close(&id, "", None).is_err());
         assert_eq!(sessions.snapshot().0, 0);
     }
 
     #[test]
     fn mcp_session_allows_one_live_get_stream() {
         let sessions = McpSessions::default();
-        let id = sessions.create("2025-06-18").unwrap();
+        let id = sessions.create("2025-06-18", "").unwrap();
         let (first_sender, first_receiver) = tokio::sync::mpsc::channel(1);
         assert!(matches!(
-            sessions.attach_sse(&id, first_sender),
+            sessions.attach_sse(&id, "", None, first_sender),
             AttachSseResult::Attached(_)
         ));
         let (conflict_sender, _conflict_receiver) = tokio::sync::mpsc::channel(1);
         assert!(matches!(
-            sessions.attach_sse(&id, conflict_sender),
+            sessions.attach_sse(&id, "", None, conflict_sender),
             AttachSseResult::Conflict
         ));
         drop(first_receiver);
         let (replacement_sender, _replacement_receiver) = tokio::sync::mpsc::channel(1);
         assert!(matches!(
-            sessions.attach_sse(&id, replacement_sender),
+            sessions.attach_sse(&id, "", None, replacement_sender),
             AttachSseResult::Attached(_)
         ));
-        sessions.close_all();
+        sessions.begin_shutdown(false, || true);
         assert_eq!(sessions.snapshot().0, 0);
     }
 
     #[test]
     fn stale_idle_mcp_sessions_are_pruned_but_live_sse_is_retained() {
         let sessions = McpSessions::default();
-        let idle_id = sessions.create("2025-06-18").unwrap();
-        let live_id = sessions.create("2025-06-18").unwrap();
+        let idle_id = sessions.create("2025-06-18", "").unwrap();
+        let live_id = sessions.create("2025-06-18", "").unwrap();
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         assert!(matches!(
-            sessions.attach_sse(&live_id, sender),
+            sessions.attach_sse(&live_id, "", None, sender),
             AttachSseResult::Attached(_)
         ));
         let stale = now().saturating_sub(MCP_IDLE_SESSION_TTL_SECONDS + 1);
@@ -1096,8 +1316,8 @@ mod tests {
         let sessions = McpSessions::default();
         let mut ids = Vec::new();
         for _ in 0..MAX_MCP_SESSION_RECORDS {
-            let id = sessions.create("2025-06-18").unwrap();
-            assert!(sessions.begin_call(&id).is_some());
+            let id = sessions.create("2025-06-18", "").unwrap();
+            assert!(sessions.begin_call(&id, "", None, "1").is_ok());
             ids.push(id);
         }
         {
@@ -1107,14 +1327,65 @@ mod tests {
             }
         }
         assert_eq!(sessions.snapshot().0, MAX_MCP_SESSION_RECORDS);
-        assert!(sessions.create("2025-06-18").is_none());
+        assert!(sessions.create("2025-06-18", "").is_none());
         let (_, _, pressure) = sessions.snapshot();
         assert_eq!(pressure["status"], "red");
         assert_eq!(pressure["active_calls"], MAX_MCP_SESSION_RECORDS);
         assert_eq!(pressure["rejected"], 1);
         for id in ids {
-            sessions.end_call(&id);
+            sessions.end_call(&id, "1");
         }
+    }
+
+    #[test]
+    fn session_ownership_protocol_and_typed_cancel_are_isolated() {
+        let sessions = McpSessions::default();
+        let id = sessions.create("2025-06-18", "grant-a").unwrap();
+        assert_eq!(
+            sessions.touch(&id, "grant-b", None),
+            Err(SessionError::Missing)
+        );
+        assert_eq!(
+            sessions.touch(&id, "grant-a", Some("2025-03-26")),
+            Err(SessionError::Protocol)
+        );
+        let number = sessions.begin_call(&id, "grant-a", None, "7").unwrap();
+        let string = sessions.begin_call(&id, "grant-a", None, "\"7\"").unwrap();
+        assert!(matches!(
+            sessions.begin_call(&id, "grant-a", None, "7"),
+            Err(SessionError::Conflict)
+        ));
+        assert!(sessions.cancel(&id, "grant-b", None, "7").is_err());
+        sessions.cancel(&id, "grant-a", None, "7").unwrap();
+        assert!(number.load(Ordering::Acquire));
+        assert!(!string.load(Ordering::Acquire));
+        assert!(sessions.close(&id, "grant-b", None).is_err());
+        sessions.close(&id, "grant-a", None).unwrap();
+        assert!(string.load(Ordering::Acquire));
+        assert!(sessions.touch(&id, "grant-a", None).is_err());
+        assert_eq!(sessions.snapshot().2["active_calls"], 2);
+        assert!(!sessions.begin_shutdown(true, || true));
+        sessions.end_call(&id, "7");
+        sessions.end_call(&id, "\"7\"");
+        assert_eq!(sessions.snapshot().0, 0);
+        assert!(!sessions.begin_shutdown(true, || false));
+        assert!(sessions.begin_shutdown(true, || true));
+        assert!(sessions.create("2025-06-18", "grant-a").is_none());
+    }
+
+    #[test]
+    fn revoke_closes_only_matching_grant_and_preserves_active_work() {
+        let sessions = McpSessions::default();
+        let a = sessions.create("2025-06-18", "a").unwrap();
+        let b = sessions.create("2025-06-18", "b").unwrap();
+        let call = sessions.begin_call(&a, "a", None, "1").unwrap();
+        sessions.close_owner("a");
+        assert!(call.load(Ordering::Acquire));
+        assert!(sessions.touch(&a, "a", None).is_err());
+        assert!(sessions.touch(&b, "b", None).is_ok());
+        assert_eq!(sessions.snapshot().2["active_calls"], 1);
+        sessions.end_call(&a, "1");
+        assert_eq!(sessions.snapshot().0, 1);
     }
 
     #[test]

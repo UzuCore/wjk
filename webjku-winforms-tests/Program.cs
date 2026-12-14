@@ -159,6 +159,9 @@ namespace WebJku.Tests
 
                 VerifyStableRows();
                 VerifyUpdateButton();
+                VerifyDiagnosticRevision();
+                Assert(MainForm.RunningVersionTitle() == "🍪  v" + typeof(MainForm).Assembly.GetName().Version.ToString(3),
+                    "title shows actual loaded UI version");
                 VerifyUpdater(root);
                 VerifyAutomaticRestart(root);
                 if (args.Length != 0)
@@ -203,6 +206,26 @@ namespace WebJku.Tests
                 MainForm.ReplaceStableRows(grid, Enumerable.Empty<System.Collections.Generic.KeyValuePair<string, object[]>>());
                 Assert(grid.Rows.Count == 0, "disconnect clears all rows");
             }
+        }
+
+        private static void VerifyDiagnosticRevision()
+        {
+            var cache = new DiagnosticRevisionCache();
+            string first = new string('a', 32) + "-" + new string('0', 16);
+            string second = new string('b', 32) + "-" + new string('0', 16);
+            var rows = new object[] { new Dictionary<string, object> { ["event_id"] = 1 } };
+            var full = new Dictionary<string, object> { ["diagnostic_revision"] = first, ["diagnostic_events"] = rows };
+            Assert(cache.RequestRevision(32147) == null && cache.Merge(32147, null, full), "first diagnostics response");
+            Assert(cache.RequestRevision(32147) == first, "conditional diagnostics revision");
+            var same = new Dictionary<string, object> { ["diagnostic_revision"] = first };
+            Assert(cache.Merge(32147, first, same) && ReferenceEquals(rows, same["diagnostic_events"]), "unchanged diagnostics reuse row identity");
+            var stale = new Dictionary<string, object> { ["diagnostic_revision"] = second };
+            Assert(!cache.Merge(32147, first, stale), "mismatching epoch cannot reuse old rows");
+            cache.Clear();
+            Assert(!cache.Merge(32147, first, same.Where(p => p.Key != "diagnostic_events").ToDictionary(p => p.Key, p => p.Value)), "clear invalidates cache");
+            Assert(cache.Merge(32147, null, full) && cache.RequestRevision(32148) == null, "port change invalidates cache");
+            var legacy = new Dictionary<string, object> { ["diagnostic_events"] = rows };
+            Assert(cache.Merge(32147, null, legacy) && cache.RequestRevision(32147) == null, "legacy server receives full requests");
         }
 
         private static void VerifyUpdateButton()
