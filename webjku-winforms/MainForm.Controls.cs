@@ -179,7 +179,7 @@ namespace WebJku
             var value = Convert.ToString(args.Value);
             var color = value == "오류" ? DashboardTheme.Red :
                 value == "경고" ? DashboardTheme.Amber :
-                value == "최근 활동" || value == "예" ? DashboardTheme.Green :
+                value == "작업 중" || value == "최근 활동" || value == "예" ? DashboardTheme.Green :
                 value == "대기" || value == "아니오" ? DashboardTheme.Muted : TextColor;
             args.CellStyle.ForeColor = color;
             args.CellStyle.SelectionForeColor = color;
@@ -207,16 +207,30 @@ namespace WebJku
                     row.Value != null && row.Value.Length == grid.ColumnCount &&
                     (i >= common || string.Equals(grid.Rows[i].Tag as string, row.Key, StringComparison.Ordinal));
             }
+            string selectedKey = grid.CurrentRow != null && grid.CurrentRow.Selected ? grid.CurrentRow.Tag as string : null;
+            int selectedColumn = grid.CurrentCell == null ? 0 : grid.CurrentCell.ColumnIndex;
+            var pane = RecordPane.ForGrid(grid);
+            pane?.BeginDataRefresh();
             grid.SuspendLayout();
             try
             {
                 if (!stable)
                 {
                     grid.Rows.Clear();
+                    DataGridViewRow selected = null;
                     foreach (var row in desired)
                     {
                         var index = grid.Rows.Add(row.Value);
                         grid.Rows[index].Tag = row.Key;
+                        if (selectedKey != null && row.Key == selectedKey) selected = grid.Rows[index];
+                    }
+                    if (selected != null)
+                    {
+                        int column = selectedColumn < grid.ColumnCount && grid.Columns[selectedColumn].Visible
+                            ? selectedColumn : grid.Columns.Cast<DataGridViewColumn>().First(c => c.Visible).Index;
+                        grid.ClearSelection();
+                        grid.CurrentCell = selected.Cells[column];
+                        selected.Selected = true;
                     }
                     return;
                 }
@@ -231,7 +245,11 @@ namespace WebJku
                     grid.Rows[index].Tag = desired[i].Key;
                 }
             }
-            finally { grid.ResumeLayout(); }
+            finally
+            {
+                try { grid.ResumeLayout(); }
+                finally { pane?.EndDataRefresh(); }
+            }
         }
 
         private static void ReplaceRows(DataGridView grid, IEnumerable<object[]> rows)

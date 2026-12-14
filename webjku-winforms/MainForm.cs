@@ -52,7 +52,7 @@ namespace WebJku
         private int _selectedPageIndex;
         private string _lastError = "";
 
-        private static readonly Color SidebarColor = DashboardTheme.Surface;
+        private static readonly Color SidebarColor = DashboardTheme.Sidebar;
         private static readonly Color SidebarSelectedColor = DashboardTheme.Accent;
         private static readonly Color WorkAreaColor = DashboardTheme.Canvas;
         private static readonly Color BorderColor = DashboardTheme.Border;
@@ -63,6 +63,8 @@ namespace WebJku
         private Control _serverCard;
         private Control _metricStrip;
 
+        private const int SidebarWidth = 168;
+        private const int TitleBarHeight = 46;
         private const int SessionPageIndex = 0;
         private const int ConnectionPageIndex = 1;
         private const int DiagnosticPageIndex = 2;

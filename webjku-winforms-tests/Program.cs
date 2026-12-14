@@ -388,27 +388,40 @@ namespace WebJku.Tests
                                             "whole metric card fits shared strip");
                                     }
 
-                                if (width == 1120 && !string.IsNullOrWhiteSpace(previewDir))
+                                if (page < 3)
+                                {
+                                    var pane = AllChildren(pages[page]).OfType<RecordPane>().Single();
+                                    var grid = new[] { sessions, connections, diagnostics }[page];
+                                    Assert(grid.Columns.Cast<DataGridViewColumn>().Count(c => c.Visible) == 2,
+                                        "compact inbox displays the two summary columns");
+                                    Assert(pane.Width > 500 && pane.GetColumnWidths()[1] > 260,
+                                        "master and detail remain usable at every width");
+                                }
+
+                                if (width == 1120)
                                 {
                                     if (page == 0)
                                     {
                                         sessions.Rows.Add("웹쫀쿠 개발", "작업 중", "…a12b34c56d78", "로컬", "2026-12-14 09:15:00", "2026-12-14 11:26:32", 128, "read_text_files", "성공 · 4,829자", "ChatGPT");
                                         sessions.Rows.Add("프로젝트 검토", "최근 활동", "…b12c34d56e78", "로컬", "2026-12-14 10:20:00", "2026-12-14 11:24:20", 42, "search_files", "성공 · 716자", "ChatGPT");
                                         sessions.Rows.Add("파일 정리", "대기", "…c12d34e56f78", "로컬", "2026-12-14 08:03:00", "2026-12-14 10:58:12", 16, "workflow_inspect", "성공 · 1,240자", "ChatGPT");
-                                        sessions.ClearSelection();
+                                        VerifyRecordPane(pages[page], sessions, "workflow_inspect", "파일 정리", "성공 · 1,240자");
+                                        SelectFixtureRow(sessions, 0);
                                     }
                                     if (page == 1)
                                     {
                                         connections.Rows.Add("127.0.0.1", "예", "2026-12-14 09:15:00", "2026-12-14 11:26:32", 128, "ChatGPT");
                                         connections.Rows.Add("127.0.0.1", "아니오", "2026-12-14 08:03:00", "2026-12-14 10:58:12", 16, "Local MCP client");
-                                        connections.ClearSelection();
+                                        VerifyRecordPane(pages[page], connections, "Local MCP client", "127.0.0.1", "Local MCP client");
+                                        SelectFixtureRow(connections, 0);
                                     }
                                     if (page == 2)
                                     {
                                         diagnostics.Rows.Add("2026-12-14 11:24:20", "경고", "MCP 도구", "apply_patch", "패치 문맥을 다시 확인해 주세요.");
                                         diagnostics.Rows.Add("2026-12-14 11:15:11", "오류", "MCP 도구", "search_files", "격리된 예시 오류");
                                         diagnostics.Rows.Add("2026-12-14 10:58:12", "정보", "서버", "startup", "서버를 시작했습니다.");
-                                        diagnostics.ClearSelection();
+                                        VerifyRecordPane(pages[page], diagnostics, "격리된 예시 오류", "search_files", "격리된 예시 오류");
+                                        SelectFixtureRow(diagnostics, 0);
                                     }
                                     if (page == 3)
                                     {
@@ -416,6 +429,7 @@ namespace WebJku.Tests
                                         rules.Rows.Add(@"D:\Example\Protected", true, false);
                                         rules.ClearSelection();
                                     }
+                                    if (!string.IsNullOrWhiteSpace(previewDir))
                                     using (var bitmap = new System.Drawing.Bitmap(form.ClientSize.Width, form.ClientSize.Height))
                                     {
                                         form.DrawToBitmap(bitmap, new System.Drawing.Rectangle(System.Drawing.Point.Empty, bitmap.Size));
@@ -436,6 +450,61 @@ namespace WebJku.Tests
             }
             finally { Environment.SetEnvironmentVariable("WEBJK_DATA_DIR", oldData); }
             Console.WriteLine("Dashboard layout tests passed (5 pages, 3 window sizes, synthetic fixture)");
+        }
+
+        private static void SelectFixtureRow(DataGridView grid, int index)
+        {
+            grid.ClearSelection();
+            grid.CurrentCell = grid.Rows[index].Cells[0];
+            grid.Rows[index].Selected = true;
+            Application.DoEvents();
+        }
+
+        private static void VerifyRecordPane(Control page, DataGridView grid, string query, string expectedTitle, string expectedDetail)
+        {
+            var pane = AllChildren(page).OfType<RecordPane>().Single();
+            var details = AllChildren(pane).OfType<RichTextBox>().Single(x => x.Name == "recordDetailText");
+            var title = AllChildren(pane).OfType<Label>().Single(x => x.Name == "recordDetailTitle");
+            var search = AllChildren(pane).OfType<TextBox>().Single(x => x.Name == "recordSearch");
+            var toggle = AllChildren(pane).OfType<Button>().Single(x => x.Name == "recordViewToggle");
+            SelectFixtureRow(grid, 0);
+            search.Text = query;
+            Assert(pane.FindNext(), "search includes hidden metadata columns");
+            Assert(title.Text == expectedTitle && details.Text.Contains(expectedDetail), "detail reflects selected row");
+            var selected = grid.CurrentRow;
+            var original = selected.Cells.Cast<DataGridViewCell>().Select(c => c.Value).ToArray();
+            toggle.PerformClick();
+            Assert(grid.Columns.Cast<DataGridViewColumn>().All(c => c.Visible) &&
+                grid.CurrentRow == selected && !details.Visible, "full table retains every value and selection");
+            grid.CurrentCell = selected.Cells[grid.ColumnCount - 1];
+            toggle.PerformClick();
+            Assert(grid.CurrentRow == selected && details.Visible && details.Text.Contains(expectedDetail) &&
+                grid.Columns.Cast<DataGridViewColumn>().Count(c => c.Visible) == 2 &&
+                selected.Cells.Cast<DataGridViewCell>().Select(c => c.Value).SequenceEqual(original),
+                "switching back to details does not lose selection or mutate data");
+            search.Text = "no-match-fixture-7d4c";
+            Assert(!pane.FindNext() && grid.CurrentRow == selected, "missing search leaves selection intact");
+            search.Clear();
+
+            // New diagnostics arrive first; the previously selected row
+            // must still be the same record after a real list refresh.
+            var rows = grid.Rows.Cast<DataGridViewRow>().Select((row, i) =>
+                new KeyValuePair<string, object[]>("fixture-" + i,
+                    row.Cells.Cast<DataGridViewCell>().Select(c => c.Value).ToArray())).ToArray();
+            MainForm.ReplaceStableRows(grid, rows);
+            var matchIndex = Array.FindIndex(rows, r => r.Value.SequenceEqual(original));
+            Assert(matchIndex >= 0, "fixture row exists");
+            SelectFixtureRow(grid, matchIndex);
+            MainForm.ReplaceStableRows(grid, rows.Reverse());
+            pane.RefreshDetail();
+            Assert((string)grid.CurrentRow.Tag == rows[matchIndex].Key && title.Text == expectedTitle &&
+                details.Text.Contains(expectedDetail), "reordered records preserve selected identity");
+            MainForm.ReplaceStableRows(grid, rows);
+            MainForm.ReplaceStableRows(grid, Enumerable.Empty<KeyValuePair<string, object[]>>());
+            Assert(title.Text == "선택한 기록 없음", "disconnected view clears the selected record");
+            MainForm.ReplaceStableRows(grid, rows);
+            Assert(grid.CurrentRow != null && grid.CurrentRow.Selected &&
+                title.Text != "선택한 기록 없음", "newly populated inbox selects a real record");
         }
 
         private static void VerifyAutomaticRestart(string root)
