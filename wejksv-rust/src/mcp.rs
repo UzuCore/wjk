@@ -1350,7 +1350,7 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
         write.clone(),
     ));
     if !full {
-        all.push(descriptor("path_operation","Create, copy, move or delete a path. For copy/move, transfer_action=start requires request_id and returns a transfer_id; status/cancel/list inspect managed transfers.",obj(json!({"operation":{"type":"string","enum":["mkdir","copy","move","delete"]},"path":{"type":"string"},"destination":nullable("string",Value::Null),"overwrite":{"type":"boolean","default":false},"recursive":{"type":"boolean","default":false},"parents":{"type":"boolean","default":true},"confirm_path":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list"]},"transfer_id":{"type":"string"}}),&[]),destructive));
+        all.push(descriptor("path_operation","Create, copy, move or delete a path. For copy/move, transfer_action=start requires request_id; status/cancel/list inspect managed transfers. Optional security_mode=access preserves owner/group/DACL; audit also requests SACL without elevation.",obj(json!({"operation":{"type":"string","enum":["mkdir","copy","move","delete"]},"path":{"type":"string"},"destination":nullable("string",Value::Null),"overwrite":{"type":"boolean","default":false},"recursive":{"type":"boolean","default":false},"parents":{"type":"boolean","default":true},"confirm_path":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list"]},"transfer_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),destructive));
         all.push(descriptor("exec_command","Run PowerShell using command, or launch a .exe directly with program and literal arguments. For long work use background or background_after_seconds. Managed jobs support enable_stdin and max_runtime_seconds.",command_input(true,true),execute));
         let mut control = process_status_properties();
         control["action"] =
@@ -1360,8 +1360,8 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
         all.push(descriptor("write_text_file","Write one UTF-8 text file atomically.",obj(json!({"path":{"type":"string"},"content":{"type":"string"},"create_parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","content"]),write.clone()));
         all.push(descriptor("replace_text","Replace exact text atomically. Optional expected_occurrences rejects a different total match count before any write.",obj(json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"count":{"type":"integer","default":0},"expected_occurrences":{"type":"integer","minimum":0},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","old","new"]),write.clone()));
         all.push(descriptor("make_directory","Create a directory.",obj(json!({"path":{"type":"string"},"parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path"]),write.clone()));
-        all.push(descriptor("move_path","Move a file or directory. Optional transfer_action=start/status/cancel/list manages long transfers; start requires request_id.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list"]},"transfer_id":{"type":"string"}}),&[]),destructive.clone()));
-        all.push(descriptor("copy_path","Copy a file or directory. Optional transfer_action=start/status/cancel/list manages long transfers; start requires request_id.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list"]},"transfer_id":{"type":"string"}}),&[]),write.clone()));
+        all.push(descriptor("move_path","Move a file or directory. Optional transfer_action=start/status/cancel/list manages long transfers; start requires request_id. Optional security_mode=access or audit preserves security on staged cross-volume moves.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list"]},"transfer_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),destructive.clone()));
+        all.push(descriptor("copy_path","Copy a file or directory. Optional transfer_action=start/status/cancel/list manages long transfers; start requires request_id. Optional security_mode=access preserves owner/group/DACL; audit also requests SACL without elevation.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list"]},"transfer_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),write.clone()));
         all.push(descriptor("delete_path","Delete a confirmed path.",obj(json!({"path":{"type":"string"},"recursive":{"type":"boolean","default":false},"confirm_path":{"type":"string"},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","confirm_path"]),destructive.clone()));
         all.push(descriptor("run_command","Run a bounded PowerShell command or a direct .exe with literal arguments. Optional background_after_seconds returns the managed process; enable_stdin and max_runtime_seconds apply to managed jobs.",command_input(false,true),execute.clone()));
         all.push(descriptor("start_process","Start a background PowerShell command or direct .exe. Optional UTF-8 stdin and max_runtime_seconds.",command_input(false,false),execute));
@@ -2101,6 +2101,8 @@ fn transfer_action(
             let destination = s(args, "destination")?;
             let overwrite = checked_bool(args, "overwrite")?;
             let digest = checked_str(args, "instructions_digest")?;
+            let security_mode =
+                crate::tools::security::Mode::parse(checked_str(args, "security_mode")?)?;
             let request_id = s(args, "request_id")?;
             if source.len() > 32768
                 || destination.len() > 32768
@@ -2110,7 +2112,10 @@ fn transfer_action(
             }
             // Normalize the durable request independently of status requests
             // and do not retain unrelated caller-supplied values.
-            let canonical = json!({"operation":operation,"source":source,"destination":destination,"overwrite":overwrite,"instructions_digest":digest,"transfer_action":"start"});
+            let mut canonical = json!({"operation":operation,"source":source,"destination":destination,"overwrite":overwrite,"instructions_digest":digest,"transfer_action":"start"});
+            if security_mode != crate::tools::security::Mode::Inherit {
+                canonical["security_mode"] = json!(security_mode.name());
+            }
             let (job, fresh) = registry.reserve(owner, request_id, name, &canonical)?;
             if fresh {
                 let state = state.clone();
@@ -2142,6 +2147,7 @@ fn transfer_action(
                                         b(a, "overwrite", false),
                                         opt(a, "instructions_digest"),
                                         Some(&blocking_job),
+                                        security_mode,
                                     )
                                 } else {
                                     p.move_with_progress(
@@ -2150,6 +2156,7 @@ fn transfer_action(
                                         b(a, "overwrite", false),
                                         opt(a, "instructions_digest"),
                                         Some(&blocking_job),
+                                        security_mode,
                                     )
                                 };
                                 match result {
@@ -2577,11 +2584,13 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
             state
                 .receipts
                 .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
-                    p.move_path(
+                    p.move_with_progress(
                         s(a, "source")?,
                         s(a, "destination")?,
                         b(a, "overwrite", false),
                         opt(a, "instructions_digest"),
+                        None,
+                        crate::tools::security::Mode::parse(checked_str(a, "security_mode")?)?,
                     )
                 })
         }
@@ -2589,11 +2598,13 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
             state
                 .receipts
                 .execute(&ctx.auth.owner, opt(a, "request_id"), name, a, || {
-                    p.copy(
+                    p.copy_with_progress(
                         s(a, "source")?,
                         s(a, "destination")?,
                         b(a, "overwrite", false),
                         opt(a, "instructions_digest"),
+                        None,
+                        crate::tools::security::Mode::parse(checked_str(a, "security_mode")?)?,
                     )
                 })
         }
@@ -2645,17 +2656,21 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
                             b(a, "parents", true),
                             opt(a, "instructions_digest"),
                         ),
-                        "copy" => p.copy(
+                        "copy" => p.copy_with_progress(
                             s(a, "path")?,
                             s(a, "destination")?,
                             b(a, "overwrite", false),
                             opt(a, "instructions_digest"),
+                            None,
+                            crate::tools::security::Mode::parse(checked_str(a, "security_mode")?)?,
                         ),
-                        "move" => p.move_path(
+                        "move" => p.move_with_progress(
                             s(a, "path")?,
                             s(a, "destination")?,
                             b(a, "overwrite", false),
                             opt(a, "instructions_digest"),
+                            None,
+                            crate::tools::security::Mode::parse(checked_str(a, "security_mode")?)?,
                         ),
                         "delete" => p.delete(
                             s(a, "path")?,

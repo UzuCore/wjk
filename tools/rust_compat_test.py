@@ -1165,6 +1165,48 @@ async def exercise_transfer_and_argv(session: ClientSession, root: Path, mode: s
     assert abs(destination.stat().st_mtime - stamp) < 2, destination.stat()
     replay = await session.call_tool(transfer_tool, args)
     assert not replay.is_error and replay.structured_content["transfer_id"] == transfer_id, replay
+    # Verify owner, group, protected DACL and data through the actual MCP API.
+    secure_source = fixture / "security-source"
+    secure_source.mkdir()
+    secure_file = secure_source / "data.txt"
+    secure_file.write_bytes(b"protected payload")
+    for path in (secure_source, secure_file):
+        subprocess.run(["icacls.exe", str(path), "/inheritance:d"], check=True, capture_output=True)
+    secure_destination = fixture / "security-destination"
+    secure_args = {"destination": str(secure_destination), "security_mode": "access"}
+    secure_args.update({"operation":"copy", "path":str(secure_source)} if mode == "compact" else {"source":str(secure_source)})
+    if digest:
+        secure_args["instructions_digest"] = digest
+    secure = await session.call_tool(transfer_tool, secure_args)
+    assert not secure.is_error, secure
+    assert secure.structured_content["security_verified"] is True, secure
+    assert (secure_destination / "data.txt").read_bytes() == b"protected payload"
+    def descriptor(path: Path) -> str:
+        env = dict(os.environ, WEBJK_FIXTURE_ACL=str(path))
+        output = subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:WEBJK_FIXTURE_ACL).Sddl"], env=env, text=True).strip()
+        # Windows may clear the AI provenance bit when setting a protected ACL.
+        return output.replace("D:PAI", "D:P")
+    assert descriptor(secure_source) == descriptor(secure_destination)
+    assert descriptor(secure_file) == descriptor(secure_destination / "data.txt")
+    invalid_args = dict(secure_args, destination=str(fixture / "invalid-security"), security_mode="unknown")
+    invalid = await session.call_tool(transfer_tool, invalid_args)
+    assert invalid.is_error and not (fixture / "invalid-security").exists(), invalid
+    managed_secure_args = dict(secure_args, destination=str(fixture / "managed-security"),
+                               transfer_action="start", request_id="phase05-security-test")
+    managed_secure = await session.call_tool(transfer_tool, managed_secure_args)
+    assert not managed_secure.is_error, managed_secure
+    row = managed_secure.structured_content
+    deadline = anyio.current_time() + 20
+    while not row["finished"]:
+        assert anyio.current_time() < deadline, row
+        await anyio.sleep(0.025)
+        managed_secure = await session.call_tool(transfer_tool, {"transfer_action":"status", "transfer_id":row["transfer_id"]})
+        assert not managed_secure.is_error, managed_secure
+        row = managed_secure.structured_content
+    assert row["status"] == "completed" and row["result"]["security_verified"] is True, row
+    assert descriptor(secure_file) == descriptor(fixture / "managed-security" / "data.txt")
+    conflict = await session.call_tool(transfer_tool, dict(managed_secure_args, security_mode="inherit"))
+    assert conflict.is_error, conflict
     if mode == "compact":
         cancel_source = fixture / "cancel-source"
         cancel_source.mkdir()

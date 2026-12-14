@@ -33,7 +33,7 @@ pub(crate) fn open_validated_file(
 }
 
 #[cfg(windows)]
-fn opened_path(file: &fs::File) -> Result<std::path::PathBuf> {
+pub(crate) fn opened_path(file: &fs::File) -> Result<std::path::PathBuf> {
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let mut buffer = vec![0u16; 512];

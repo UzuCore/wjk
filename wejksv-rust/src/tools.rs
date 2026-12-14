@@ -1,6 +1,7 @@
 mod process;
 mod search_json;
 mod search_sessions;
+pub(crate) mod security;
 mod text_window;
 pub(crate) mod transfers;
 use crate::{
@@ -1376,6 +1377,7 @@ impl Paths {
         }
         Ok(json!({"path":target.display().to_string(),"created":true}))
     }
+    #[cfg(test)]
     pub fn copy(
         &self,
         src: &str,
@@ -1383,7 +1385,7 @@ impl Paths {
         overwrite: bool,
         digest: Option<&str>,
     ) -> Result<Value> {
-        self.copy_with_progress(src, dst, overwrite, digest, None)
+        self.copy_with_progress(src, dst, overwrite, digest, None, security::Mode::Inherit)
     }
     pub(crate) fn copy_with_progress(
         &self,
@@ -1392,6 +1394,7 @@ impl Paths {
         overwrite: bool,
         digest: Option<&str>,
         progress: Option<&transfers::Transfer>,
+        security_mode: security::Mode,
     ) -> Result<Value> {
         if let Some(job) = progress {
             job.phase("scanning")?;
@@ -1419,6 +1422,7 @@ impl Paths {
             fs::create_dir_all(p)?
         }
         let stage = CopyStage::with_progress(&source, &destination, progress)?;
+        security::copy_tree(&source, &stage.payload, security_mode, progress)?;
         self.require_read(&source)?;
         self.require_write(&destination)?;
         self.require_nonoverlapping_paths(&source, &destination)?;
@@ -1430,6 +1434,7 @@ impl Paths {
         if destination.is_dir() {
             self.require_subtree(&destination, true)?;
         }
+        security::verify_tree(&source, &stage.payload, security_mode, progress)?;
         if let Some(job) = progress {
             job.begin_publish()?;
         }
@@ -1439,9 +1444,24 @@ impl Paths {
             return Err(error.into());
         }
         let mut result = json!({"source":source.display().to_string(),"destination":destination.display().to_string(),"copied":true});
+        if security_mode != security::Mode::Inherit {
+            result["security_mode"] = json!(security_mode.name());
+            if let Err(error) = security::verify_tree(&source, &destination, security_mode, None) {
+                result["security_verified"] = json!(false);
+                result["warning"] = json!(format!(
+                    "copy published; security verification failed: {error}"
+                ));
+                if let Some(backup) = backup {
+                    result["preserved_backup"] = json!(backup);
+                }
+                return Ok(result);
+            }
+            result["security_verified"] = json!(true);
+        }
         finish_backup(&mut result, backup.as_deref());
         Ok(result)
     }
+    #[cfg(test)]
     pub fn move_path(
         &self,
         src: &str,
@@ -1449,7 +1469,7 @@ impl Paths {
         overwrite: bool,
         digest: Option<&str>,
     ) -> Result<Value> {
-        self.move_with_progress(src, dst, overwrite, digest, None)
+        self.move_with_progress(src, dst, overwrite, digest, None, security::Mode::Inherit)
     }
     pub(crate) fn move_with_progress(
         &self,
@@ -1458,6 +1478,7 @@ impl Paths {
         overwrite: bool,
         digest: Option<&str>,
         progress: Option<&transfers::Transfer>,
+        security_mode: security::Mode,
     ) -> Result<Value> {
         if let Some(job) = progress {
             job.phase("scanning")?;
@@ -1501,6 +1522,10 @@ impl Paths {
             let backup = backup_existing(&destination, overwrite)?;
             match publish_new_path(&source, &destination) {
                 Ok(()) => {
+                    if security_mode != security::Mode::Inherit {
+                        result["security_mode"] = json!(security_mode.name());
+                        result["security_method"] = json!("native_rename");
+                    }
                     finish_backup(&mut result, backup.as_deref());
                     return Ok(result);
                 }
@@ -1524,11 +1549,12 @@ impl Paths {
         #[cfg(windows)]
         {
             let stage = CopyStage::with_progress(&source, &destination, progress)?;
+            security::copy_tree(&source, &stage.payload, security_mode, progress)?;
             if let Some(job) = progress {
                 job.phase("verifying")?;
             }
-            let manifest = tree_manifest_checked(&stage.payload, progress)?;
-            if tree_manifest_checked(&source, progress)? != manifest {
+            let manifest = tree_manifest_checked(&stage.payload, progress, security_mode)?;
+            if tree_manifest_checked(&source, progress, security_mode)? != manifest {
                 bail!("source changed while copying across volumes");
             }
             // Do not move the previous destination away until all slow I/O and
@@ -1554,11 +1580,22 @@ impl Paths {
                 restore_backup(&destination, backup.as_deref())?;
                 return Err(error.into());
             }
-            match finish_cross_volume_move(&source, &destination, &manifest) {
-                Ok(()) => finish_backup(&mut result, backup.as_deref()),
+            if security_mode != security::Mode::Inherit {
+                result["security_mode"] = json!(security_mode.name());
+            }
+            match finish_cross_volume_move(&source, &destination, &manifest, security_mode) {
+                Ok(()) => {
+                    if security_mode != security::Mode::Inherit {
+                        result["security_verified"] = json!(true);
+                    }
+                    finish_backup(&mut result, backup.as_deref());
+                }
                 Err(error) => {
                     result["moved"] = json!(false);
                     result["copied"] = json!(true);
+                    if security_mode != security::Mode::Inherit {
+                        result["security_verified"] = json!(false);
+                    }
                     result["warning"] = json!(format!(
                         "copy completed; source cleanup deferred: {error}; destination kept"
                     ));
@@ -2581,16 +2618,18 @@ enum TreeImage {
 }
 
 #[cfg(windows)]
-type TreeManifest = std::collections::BTreeMap<PathBuf, TreeImage>;
+type TreeManifest = std::collections::BTreeMap<PathBuf, (TreeImage, Option<String>)>;
 
 #[cfg(windows)]
+#[cfg(test)]
 fn tree_manifest(root: &Path) -> Result<TreeManifest> {
-    tree_manifest_checked(root, None)
+    tree_manifest_checked(root, None, security::Mode::Inherit)
 }
 #[cfg(windows)]
 fn tree_manifest_checked(
     root: &Path,
     progress: Option<&transfers::Transfer>,
+    security_mode: security::Mode,
 ) -> Result<TreeManifest> {
     let mut entries = TreeManifest::new();
     let mut pending = vec![root.to_path_buf()];
@@ -2649,7 +2688,12 @@ fn tree_manifest_checked(
         } else {
             bail!("unsupported cross-volume source");
         };
-        entries.insert(relative, image);
+        let descriptor = security::snapshot(&path, security_mode)?;
+        path_bytes = path_bytes.saturating_add(descriptor.as_ref().map_or(0, String::len));
+        if path_bytes > 32 * 1024 * 1024 {
+            bail!("cross-volume verification manifest exceeds safety limit");
+        }
+        entries.insert(relative, (image, descriptor));
     }
     Ok(entries)
 }
@@ -2659,14 +2703,19 @@ fn finish_cross_volume_move(
     source: &Path,
     destination: &Path,
     expected: &TreeManifest,
+    security_mode: security::Mode,
 ) -> Result<()> {
-    if &tree_manifest(source)? != expected || &tree_manifest(destination)? != expected {
+    if &tree_manifest_checked(source, None, security_mode)? != expected
+        || &tree_manifest_checked(destination, None, security_mode)? != expected
+    {
         bail!("source or destination changed; original source retained");
     }
     let quarantine = source.with_file_name(format!(".webjk-move-{}", Uuid::new_v4().simple()));
     publish_new_path(source, &quarantine)?;
     let verified = (|| -> Result<()> {
-        if &tree_manifest(&quarantine)? != expected || &tree_manifest(destination)? != expected {
+        if &tree_manifest_checked(&quarantine, None, security_mode)? != expected
+            || &tree_manifest_checked(destination, None, security_mode)? != expected
+        {
             bail!("source or destination changed during cleanup");
         }
         Ok(())
@@ -3757,14 +3806,18 @@ mod tests {
         copy_path_data(&source, &dest)?;
         let expected = tree_manifest(&dest)?;
         fs::write(source.join("file"), b"external")?;
-        assert!(finish_cross_volume_move(&source, &dest, &expected).is_err());
+        assert!(
+            finish_cross_volume_move(&source, &dest, &expected, security::Mode::Inherit).is_err()
+        );
         assert_eq!(fs::read(source.join("file"))?, b"external");
         fs::write(source.join("file"), b"before")?;
         fs::write(dest.join("file"), b"external")?;
-        assert!(finish_cross_volume_move(&source, &dest, &expected).is_err());
+        assert!(
+            finish_cross_volume_move(&source, &dest, &expected, security::Mode::Inherit).is_err()
+        );
         assert!(source.exists());
         fs::write(dest.join("file"), b"before")?;
-        finish_cross_volume_move(&source, &dest, &expected)?;
+        finish_cross_volume_move(&source, &dest, &expected, security::Mode::Inherit)?;
         assert!(!source.exists());
         assert_eq!(fs::read(dest.join("file"))?, b"before");
         fs::remove_dir_all(root)?;

@@ -129,7 +129,10 @@ impl Transfers {
         Self::prune_rows(&mut rows);
         if let Some(old) = rows.iter().find(|row| row.request_id == request_id) {
             if old.owner != owner || old.tool != tool || old.args != *args {
-                bail!("request_id already belongs to a different file transfer");
+                return Err(crate::tool_error::user(
+                    crate::tool_error::ToolErrorKind::InvalidInput,
+                    "request_id already belongs to a different file transfer",
+                ));
             }
             return Ok((old.clone(), false));
         }
