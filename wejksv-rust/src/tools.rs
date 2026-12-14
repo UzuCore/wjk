@@ -336,7 +336,10 @@ impl Paths {
         if self.allowed(path, false) {
             return Ok(());
         }
-        bail!("path read access is denied: {}", path.display())
+        Err(crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            format!("path read access is denied: {}", path.display()),
+        ))
     }
 
     pub fn require_write(&self, path: &Path) -> Result<()> {
@@ -344,7 +347,10 @@ impl Paths {
         if self.allowed(path, true) {
             return Ok(());
         }
-        bail!("path write access is denied: {}", path.display())
+        Err(crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            format!("path write access is denied: {}", path.display()),
+        ))
     }
 
     fn require_subtree(&self, root: &Path, write: bool) -> Result<()> {
@@ -429,7 +435,9 @@ impl Paths {
             && let Some((workspace_id, relative)) = workspace_reference(value)
         {
             if !self.workspaces.store.available() {
-                return Err(invalid("workspace history unavailable; use an explicit path or inspect the local workspace state".into()));
+                bail!(
+                    "workspace history unavailable; use an explicit path or inspect the local workspace state"
+                );
             }
             let timestamp = now();
             let (resolved, should_persist) = {

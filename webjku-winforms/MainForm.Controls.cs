@@ -42,7 +42,7 @@ namespace WebJku
             content.Dock = DockStyle.Fill;
             content.Margin = new Padding(0);
             var frame = new FlatInputPanel(BorderColor, new Padding(4)) {
-                BackColor = DashboardTheme.Surface, CornerRadius = 7,
+                BackColor = DashboardTheme.Surface, CornerRadius = 2,
                 Dock = DockStyle.Fill,
                 Margin = new Padding(0)
             };
@@ -101,9 +101,9 @@ namespace WebJku
                 EnableHeadersVisualStyles = false,
                 ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None,
                 CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal,
-                ColumnHeadersHeight = 34,
+                ColumnHeadersHeight = 31,
                 ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
-                RowTemplate = { Height = 33 }
+                RowTemplate = { Height = 30 }
             };
             grid.ColumnHeadersDefaultCellStyle.BackColor = HeaderColor;
             grid.ColumnHeadersDefaultCellStyle.ForeColor = TextColor;
@@ -164,7 +164,8 @@ namespace WebJku
                 var right = args.CellBounds.Right - 1;
                 var bottom = args.CellBounds.Bottom - 1;
                 args.Graphics.DrawLine(pen, args.CellBounds.Left, bottom, right, bottom);
-
+                if (args.ColumnIndex < ((DataGridView)sender).Columns.Count - 1)
+                    args.Graphics.DrawLine(pen, right, args.CellBounds.Top + 5, right, bottom - 5);
             }
             args.Handled = true;
         }

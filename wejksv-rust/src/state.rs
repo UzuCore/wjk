@@ -27,6 +27,7 @@ const MAX_SESSION_CALLS: usize = 32;
 const MAX_TOTAL_CALLS: usize = 512;
 pub const BROWSER_HEARTBEAT_TTL_SECONDS: u64 = 15;
 pub const MAX_DIAGNOSTIC_RECORDS: usize = 10_000;
+const DIAGNOSTIC_CLASSIFICATION_VERSION: u8 = 1;
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -43,6 +44,8 @@ pub struct DiagnosticEvent {
     pub source: String,
     pub operation: String,
     pub message: String,
+    #[serde(default)]
+    pub classification_version: u8,
 }
 
 #[derive(Default)]
@@ -98,8 +101,19 @@ impl Diagnostics {
         }
         let mut reclassified = false;
         for row in &mut rows {
-            if row.level == "error" && crate::tool_error::expected_user_message(&row.message) {
-                row.level = "warning".into();
+            if row.level == "error"
+                && row.classification_version < DIAGNOSTIC_CLASSIFICATION_VERSION
+            {
+                // The old format lacks a typed severity. Only migrate known
+                // local tool rejections, not unknown external integration errors.
+                if matches!(
+                    row.source.as_str(),
+                    "MCP 도구" | "일괄 읽기" | "일괄 검색" | "mixed inspection"
+                ) && crate::tool_error::expected_user_message(&row.message)
+                {
+                    row.level = "warning".into();
+                }
+                row.classification_version = DIAGNOSTIC_CLASSIFICATION_VERSION;
                 reclassified = true;
             }
         }
@@ -143,6 +157,7 @@ impl Diagnostics {
                 source: trunc(source, 64),
                 operation: trunc(operation, 128),
                 message: normalized_message(message, 500),
+                classification_version: DIAGNOSTIC_CLASSIFICATION_VERSION,
             });
         }
         if changed && let Err(error) = self.persist(&log.rows) {
@@ -954,9 +969,9 @@ pub fn trunc(value: &str, max: usize) -> String {
 mod tests {
     use super::{
         AttachSseResult, BROWSER_HEARTBEAT_TTL_SECONDS, BrowserClients, BrowserHeartbeat,
-        BrowserTabHeartbeat, ChatSessions, DiagnosticEvent, Diagnostics, MAX_DIAGNOSTIC_RECORDS,
-        MAX_MCP_SESSION_RECORDS, MCP_IDLE_SESSION_TTL_SECONDS, MCP_SESSION_TTL_SECONDS,
-        McpSessions, SessionError, now,
+        BrowserTabHeartbeat, ChatSessions, DIAGNOSTIC_CLASSIFICATION_VERSION, DiagnosticEvent,
+        Diagnostics, MAX_DIAGNOSTIC_RECORDS, MAX_MCP_SESSION_RECORDS, MCP_IDLE_SESSION_TTL_SECONDS,
+        MCP_SESSION_TTL_SECONDS, McpSessions, SessionError, now,
     };
     use serde_json::json;
     use std::{collections::VecDeque, fs, sync::atomic::Ordering};
@@ -987,6 +1002,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let oversized = (1..=(MAX_DIAGNOSTIC_RECORDS as u64 + 5))
             .map(|event_id| DiagnosticEvent {
+                classification_version: 0,
                 event_id,
                 timestamp: event_id,
                 level: "warning".into(),
@@ -1088,6 +1104,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let seed = (1..=MAX_DIAGNOSTIC_RECORDS as u64)
             .map(|event_id| DiagnosticEvent {
+                classification_version: 0,
                 event_id,
                 timestamp: event_id,
                 level: "warning".into(),
@@ -1146,6 +1163,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let rows = VecDeque::from([
             DiagnosticEvent {
+                classification_version: 0,
                 event_id: 1,
                 timestamp: 1,
                 level: "error".into(),
@@ -1155,6 +1173,7 @@ mod tests {
                     .into(),
             },
             DiagnosticEvent {
+                classification_version: 0,
                 event_id: 2,
                 timestamp: 2,
                 level: "error".into(),
@@ -1164,6 +1183,7 @@ mod tests {
                     .into(),
             },
             DiagnosticEvent {
+                classification_version: 0,
                 event_id: 3,
                 timestamp: 3,
                 level: "error".into(),
@@ -1173,6 +1193,7 @@ mod tests {
                     .into(),
             },
             DiagnosticEvent {
+                classification_version: 0,
                 event_id: 4,
                 timestamp: 4,
                 level: "error".into(),
@@ -1181,6 +1202,7 @@ mod tests {
                 message: "Error executing tool undo_edit: unknown or expired edit_id".into(),
             },
             DiagnosticEvent {
+                classification_version: 0,
                 event_id: 5,
                 timestamp: 5,
                 level: "error".into(),
@@ -1219,6 +1241,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(index, message)| DiagnosticEvent {
+                classification_version: 0,
                 event_id: index as u64 + 1,
                 timestamp: index as u64 + 1,
                 level: "error".into(),
@@ -1240,6 +1263,52 @@ mod tests {
         let reloaded = Diagnostics::load(path);
         assert_eq!(reloaded.counts(), (3, 6));
         assert_eq!(reloaded.rows().len(), messages.len());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migration_keeps_unknown_external_failures_and_verified_errors() {
+        let root = temp_path("diagnostic-severity-version");
+        let path = root.join("diagnostics.json");
+        fs::create_dir_all(&root).unwrap();
+        let make = |id, source: &str, message: &str, version| DiagnosticEvent {
+            event_id: id,
+            timestamp: id,
+            level: "error".into(),
+            source: source.into(),
+            operation: "apply_patch".into(),
+            message: message.into(),
+            classification_version: version,
+        };
+        let rows = VecDeque::from([
+            make(
+                1,
+                "MCP 도구",
+                "Error executing tool apply_patch: Update File needs a hunk or Move to: sample",
+                0,
+            ),
+            make(2, "EmuCap MCP", "file not found", 0),
+            make(
+                3,
+                "MCP 도구",
+                "file not found",
+                DIAGNOSTIC_CLASSIFICATION_VERSION,
+            ),
+            make(
+                4,
+                "MCP 도구",
+                "translation workflow ledger is invalid: invalid UTF-8",
+                0,
+            ),
+        ]);
+        fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+        let log = Diagnostics::load(path.clone());
+        assert_eq!(log.counts(), (3, 1));
+        assert_eq!(log.rows().len(), 4);
+        let first = fs::read(&path).unwrap();
+        drop(log);
+        assert_eq!(Diagnostics::load(path.clone()).counts(), (3, 1));
+        assert_eq!(fs::read(&path).unwrap(), first);
         fs::remove_dir_all(root).unwrap();
     }
 

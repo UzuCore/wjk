@@ -8,13 +8,13 @@ namespace WebJku
     // A single palette shared by forms, cards, buttons, and tooltips.
     internal static class DashboardTheme
     {
-        internal static readonly Color Canvas = Color.FromArgb(244, 245, 248);
+        internal static readonly Color Canvas = Color.FromArgb(245, 245, 246);
         internal static readonly Color Surface = Color.White;
-        internal static readonly Color Field = Color.FromArgb(248, 249, 251);
+        internal static readonly Color Field = Color.FromArgb(247, 248, 249);
         internal static readonly Color Ink = Color.FromArgb(39, 44, 58);
         internal static readonly Color Muted = Color.FromArgb(104, 112, 129);
-        internal static readonly Color Border = Color.FromArgb(219, 223, 231);
-        internal static readonly Color Divider = Color.FromArgb(232, 235, 241);
+        internal static readonly Color Border = Color.FromArgb(211, 214, 222);
+        internal static readonly Color Divider = Color.FromArgb(226, 229, 234);
         internal static readonly Color Accent = Color.FromArgb(61, 70, 101);
         internal static readonly Color AccentHover = Color.FromArgb(76, 86, 119);
         internal static readonly Color AccentPressed = Color.FromArgb(48, 56, 84);
@@ -95,7 +95,7 @@ namespace WebJku
 
     internal class RoundedSurface : Panel
     {
-        internal int CornerRadius { get; set; } = 10;
+        internal int CornerRadius { get; set; } = 3;
         internal Color StrokeColor { get; set; } = DashboardTheme.Border;
 
         internal RoundedSurface()
@@ -159,23 +159,27 @@ namespace WebJku
         {
             if (SystemInformation.HighContrast) { base.OnPaint(e); return; }
             bool navigation = NavigationIcon >= 0;
-            bool strong = Primary || (navigation && Selected);
+            bool strong = Primary;
+            bool active = navigation && Selected;
             Color fill = !Enabled ? DashboardTheme.Field
                 : strong ? (_pressed ? DashboardTheme.AccentPressed : _hover ? DashboardTheme.AccentHover : DashboardTheme.Accent)
-                : _pressed ? DashboardTheme.Tint : _hover ? DashboardTheme.Field : DashboardTheme.Surface;
+                : active ? Color.FromArgb(220, 224, 234) : _pressed ? DashboardTheme.Tint : _hover ? DashboardTheme.Field : DashboardTheme.Surface;
             Color ink = !Enabled ? DashboardTheme.Muted : strong ? Color.White : DashboardTheme.Ink;
             var outside = Parent == null ? DashboardTheme.Canvas : Parent.BackColor;
             e.Graphics.Clear(outside);
             DashboardTheme.PaintRounded(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1),
-                navigation ? 8 : 7, fill, navigation || strong ? Color.Empty : DashboardTheme.Border);
+                2, fill, navigation || strong ? Color.Empty : DashboardTheme.Border);
+            if (active)
+                using (var brush = new SolidBrush(DashboardTheme.Accent))
+                    e.Graphics.FillRectangle(brush, 0, 2, 3, Math.Max(0, Height - 4));
             var textBounds = new Rectangle(7, 0, Math.Max(0, Width - 14), Height);
             var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
             if (navigation)
             {
                 var iconSize = Math.Min(18, Math.Max(12, Height - 12));
-                DashboardTheme.DrawIcon(e.Graphics, NavigationIcon, new Rectangle(13, (Height - iconSize) / 2, iconSize, iconSize), ink);
-                textBounds = new Rectangle(42, 0, Math.Max(0, Width - 49), Height);
+                DashboardTheme.DrawIcon(e.Graphics, NavigationIcon, new Rectangle(Math.Max(0, Width - iconSize - 12), (Height - iconSize) / 2, iconSize, iconSize), ink);
+                textBounds = new Rectangle(12, 0, Math.Max(0, Width - iconSize - 30), Height);
                 flags |= TextFormatFlags.Left;
             }
             else flags |= TextFormatFlags.HorizontalCenter;

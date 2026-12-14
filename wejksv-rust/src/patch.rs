@@ -308,7 +308,10 @@ fn plan(paths: &Paths, ops: &[Operation]) -> Result<Vec<Change>> {
         paths.require_read(&source)?;
         let change = if op.kind == "add" {
             if file_state(&source, MAX_TEXT_BYTES)?.is_some() {
-                bail!("{}", source.display())
+                return Err(crate::tool_error::user(
+                    crate::tool_error::ToolErrorKind::InvalidInput,
+                    format!("File already exists: {}", source.display()),
+                ));
             }
             let payload = if op.content.is_empty() {
                 Vec::new()
@@ -332,7 +335,13 @@ fn plan(paths: &Paths, ops: &[Operation]) -> Result<Vec<Change>> {
             }
         } else {
             if !source.is_file() {
-                bail!("{}", source.display())
+                return Err(crate::tool_error::user(
+                    crate::tool_error::ToolErrorKind::NotFound,
+                    format!(
+                        "Patch target is not a file or does not exist: {}",
+                        source.display()
+                    ),
+                ));
             }
             let original = file_state(&source, MAX_TEXT_BYTES)?
                 .ok_or_else(|| anyhow::anyhow!("patch source disappeared"))?;
@@ -352,7 +361,13 @@ fn plan(paths: &Paths, ops: &[Operation]) -> Result<Vec<Change>> {
                     .as_ref()
                     .is_some_and(|d| d.exists() || fs::symlink_metadata(d).is_ok())
                 {
-                    bail!("{}", destination.as_ref().unwrap().display())
+                    return Err(crate::tool_error::user(
+                        crate::tool_error::ToolErrorKind::InvalidInput,
+                        format!(
+                            "Patch destination already exists: {}",
+                            destination.as_ref().unwrap().display()
+                        ),
+                    ));
                 }
                 let payload = if op.hunks.is_empty() {
                     original.clone()

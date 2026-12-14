@@ -1467,11 +1467,7 @@ async fn mixed_inspect_batch(
                 Err(error) => {
                     errors += 1;
                     let message = error.to_string();
-                    diagnostics.push((
-                        diagnostic_level(&error, &message),
-                        kind.to_owned(),
-                        message.clone(),
-                    ));
+                    diagnostics.push((diagnostic_level(&error), kind.to_owned(), message.clone()));
                     json!({"request_index":index,"kind":kind,"error":message.chars().take(500).collect::<String>()})
                 }
             };
@@ -1584,7 +1580,7 @@ async fn read_text_files_batch(
                 Err(error) => {
                     errors += 1;
                     let message = error.to_string();
-                    let level = diagnostic_level(&error, &message);
+                    let level = diagnostic_level(&error);
                     wave_diagnostics.push((level, label.clone(), message.clone()));
                     results.push(json!({"path":label,"error":message,"returned_chars":0,"truncated":false,"request_index":index}));
                 }
@@ -1687,7 +1683,7 @@ async fn search_files_batch(state: &Arc<AppState>, a: &Value, ctx: &CallContext)
                 Err(error) => {
                     errors += 1;
                     let message = error.to_string();
-                    let level = diagnostic_level(&error, &message);
+                    let level = diagnostic_level(&error);
                     wave_diagnostics.push((level, label.clone(), message.clone()));
                     results.push(json!({"query":label,"error":message,"returned_chars":0,"truncated":false,"request_index":index}));
                 }
@@ -2125,13 +2121,13 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
     }
 }
 
+#[cfg(test)]
 fn warning(message: &str) -> bool {
     crate::tool_error::expected_user_message(message)
 }
 
-fn diagnostic_level(error: &anyhow::Error, message: &str) -> &'static str {
-    crate::tool_error::diagnostic_level(error)
-        .unwrap_or_else(|| if warning(message) { "warning" } else { "error" })
+fn diagnostic_level(error: &anyhow::Error) -> &'static str {
+    crate::tool_error::classify(error)
 }
 
 async fn call_tool(
@@ -2172,10 +2168,10 @@ async fn call_tool(
             if !ctx.active(state) {
                 return Err(error);
             }
-            let level = diagnostic_level(&error, &message);
+            let level = diagnostic_level(&error);
             let diagnostic_state = state.clone();
             let diagnostic_name = name.to_owned();
-            let diagnostic_message = message.clone();
+            let diagnostic_message = format!("Error executing tool {name}: {error:#}");
             if let Err(error) = tokio::task::spawn_blocking(move || {
                 diagnostic_state.diagnostics.record(
                     level,

@@ -35,6 +35,8 @@ struct Receipt {
     result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error_is_warning: Option<bool>,
     #[serde(default, skip_serializing_if = "is_false")]
     result_omitted: bool,
 }
@@ -281,10 +283,13 @@ impl MutationReceipts {
                     attach(&mut value, request_id, true, "completed");
                     Ok(value)
                 }
-                "failed" => bail!(
-                    "replayed failed mutation: {}",
-                    existing.error.as_deref().unwrap_or("unknown error")
-                ),
+                "failed" => Err(crate::tool_error::replay_failure(
+                    format!(
+                        "replayed failed mutation: {}",
+                        existing.error.as_deref().unwrap_or("unknown error")
+                    ),
+                    existing.error_is_warning,
+                )),
                 _ => bail!(
                     "mutation receipt is pending after an interrupted request; inspect the target before using a new request_id"
                 ),
@@ -309,6 +314,7 @@ impl MutationReceipts {
             updated_at: timestamp,
             result: None,
             error: None,
+            error_is_warning: None,
             result_omitted: false,
         });
         // Reserve a whole maximum-size terminal row before the side effect.
@@ -356,15 +362,17 @@ impl MutationReceipts {
                     .find(|row| row.request_id == request_id)
                     .unwrap();
                 row.status = "failed".into();
+                row.error_is_warning = Some(crate::tool_error::classify(&error) == "warning");
                 row.updated_at = now();
                 row.error = Some(if bounded_json(&message, MAX_RESULT_BYTES)?.is_some() {
                     message.clone()
                 } else {
                     OMITTED_ERROR.into()
                 });
+                let warning = row.error_is_warning;
                 self.persist_locked(&mut state, MAX_STORE_BYTES)
                     .context("mutation failed and its receipt could not be persisted")?;
-                bail!(message)
+                Err(crate::tool_error::replay_failure(message, warning))
             }
         }
     }
@@ -442,6 +450,42 @@ mod tests {
     }
 
     #[test]
+    fn failed_receipt_retains_severity_across_restart() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("webjk-receipt-severity-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let path = root.join("receipts.json");
+        let receipts = MutationReceipts::load(path.clone());
+        for (id, warning) in [("typed-rejection", true), ("real-failure", false)] {
+            let err = receipts
+                .execute("", Some(id), "write", &json!({}), || {
+                    Err(crate::tool_error::replay_failure(
+                        "file not found".into(),
+                        Some(warning),
+                    ))
+                })
+                .unwrap_err();
+            assert_eq!(
+                crate::tool_error::classify(&err),
+                if warning { "warning" } else { "error" }
+            );
+        }
+        drop(receipts);
+        let receipts = MutationReceipts::load(path);
+        for (id, warning) in [("typed-rejection", true), ("real-failure", false)] {
+            let err = receipts
+                .execute("", Some(id), "write", &json!({}), || panic!("must not run"))
+                .unwrap_err();
+            assert_eq!(
+                crate::tool_error::classify(&err),
+                if warning { "warning" } else { "error" }
+            );
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn expired_pending_receipts_survive_pressure_and_reopen() {
         let root = std::env::temp_dir().join(format!("webjk-receipt-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
@@ -458,6 +502,7 @@ mod tests {
                 updated_at: 0,
                 result: None,
                 error: None,
+                error_is_warning: None,
                 result_omitted: false,
             })
             .collect::<VecDeque<_>>();
@@ -631,6 +676,7 @@ mod tests {
             updated_at: now(),
             result,
             error: None,
+            error_is_warning: None,
             result_omitted: false,
         };
         let mut rows = VecDeque::from([

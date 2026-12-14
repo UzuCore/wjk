@@ -31,6 +31,8 @@ struct ApplyRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    error_is_warning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     verify: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result_omitted: Option<bool>,
@@ -284,10 +286,13 @@ impl Workflows {
                         .insert("replayed".into(), json!(true));
                     Ok(result)
                 }
-                "failed" => bail!(
-                    "replayed failed workflow: {}",
-                    record.error.as_deref().unwrap_or("unknown error")
-                ),
+                "failed" => Err(crate::tool_error::replay_failure(
+                    format!(
+                        "replayed failed workflow: {}",
+                        record.error.as_deref().unwrap_or("unknown error")
+                    ),
+                    record.error_is_warning,
+                )),
                 _ => bail!(
                     "workflow apply is pending after an interrupted request; inspect filesystem state before continuing"
                 ),
@@ -353,6 +358,7 @@ impl Workflows {
             status: "pending".into(),
             result: None,
             error: None,
+            error_is_warning: None,
             verify: Some(verify),
             result_omitted: None,
         });
@@ -365,7 +371,7 @@ impl Workflows {
         );
         let mut result = match applied {
             Ok(value) => value,
-            Err(error) => return self.fail(&mut inspection, &mut durable, format!("{error:#}")),
+            Err(error) => return self.fail(&mut inspection, &mut durable, error),
         };
         let undo_id = result["undo_id"].as_str().map(str::to_string);
         let mut verification = Vec::new();
@@ -430,17 +436,20 @@ impl Workflows {
         &self,
         inspection: &mut Inspection,
         durable: &mut Option<Vec<u8>>,
-        message: String,
+        error: anyhow::Error,
     ) -> Result<Value> {
+        let message = format!("{error:#}");
+        let is_warning = crate::tool_error::classify(&error) == "warning";
         let record = inspection.apply.as_mut().unwrap();
         record.status = "failed".into();
         record.error = Some(message.clone());
+        record.error_is_warning = Some(is_warning);
         if bounded_json(inspection, MAX_WORKFLOW_BYTES)?.is_none() {
             inspection.apply.as_mut().unwrap().error =
                 Some("workflow failed; error details exceeded storage limit".into());
         }
         self.save(inspection, durable)?;
-        bail!(message)
+        Err(crate::tool_error::replay_failure(message, Some(is_warning)))
     }
 
     fn rollback_failure(
@@ -468,6 +477,7 @@ impl Workflows {
         let record = inspection.apply.as_mut().unwrap();
         record.status = "failed".into();
         record.error = Some(message.clone());
+        record.error_is_warning = Some(false);
         record.result = Some(
             json!({"status":"verification_failed","verification":verification,"error":message}),
         );
@@ -479,7 +489,7 @@ impl Workflows {
             }
         }
         self.save(inspection, durable)?;
-        bail!(message)
+        Err(crate::tool_error::replay_failure(message, Some(false)))
     }
 }
 
@@ -637,6 +647,7 @@ mod tests {
                     status: "pending".into(),
                     result: None,
                     error: None,
+                    error_is_warning: None,
                     verify: Some(true),
                     result_omitted: None,
                 });
@@ -736,6 +747,7 @@ mod tests {
             status: "pending".into(),
             result: None,
             error: None,
+            error_is_warning: None,
             verify: Some(true),
             result_omitted: None,
         });

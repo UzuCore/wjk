@@ -361,6 +361,9 @@ namespace WebJku.Tests
                                     Assert(endpoint.Width >= 100 && token.Width >= 100 && token.UseSystemPasswordChar &&
                                         endpoint.ReadOnly && token.ReadOnly, "input fields fit and token is masked");
                                     var copy = AllChildren(server).OfType<Button>().Where(b => b.Text == "복사").ToArray();
+                                    foreach (var button in AllChildren(server).OfType<Button>().Where(b => b.Visible))
+                                        Assert(button.Top >= 0 && button.Bottom <= button.Parent.ClientSize.Height,
+                                            "connection action is not clipped: " + button.Text);
                                     Assert(copy.Length == 2 && copy.All(b => Math.Abs(b.PointToScreen(new System.Drawing.Point(b.Width,0)).X -
                                         update.PointToScreen(new System.Drawing.Point(update.Width,0)).X) <= 2),
                                         "update right edge aligns with both Copy actions");

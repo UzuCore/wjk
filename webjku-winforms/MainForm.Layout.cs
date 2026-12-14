@@ -64,7 +64,7 @@ namespace WebJku
             _pageTitle.Dock = DockStyle.Fill;
             _pageTitle.Margin = new Padding(0);
             _pageTitle.ForeColor = TextColor;
-            _pageTitle.Font = new Font("맑은 고딕", 17F, FontStyle.Bold);
+            _pageTitle.Font = new Font("맑은 고딕", 15F, FontStyle.Bold);
             _pageTitle.TextAlign = ContentAlignment.MiddleLeft;
             _pageDescription.Dock = DockStyle.Fill;
             _pageDescription.Margin = new Padding(0);
@@ -344,7 +344,7 @@ namespace WebJku
                 return;
             }
 
-            const int radius = 9;
+            const int radius = 3;
             var diameter = radius * 2;
             using (var path = new GraphicsPath())
             {
@@ -381,7 +381,7 @@ namespace WebJku
                 ColumnCount = 1, RowCount = 4
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 88));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 84));
@@ -430,7 +430,7 @@ namespace WebJku
             for (var index = 0; index < titles.Length; index++)
             {
                 var pageIndex = index;
-                menu.RowStyles.Add(new RowStyle(SizeType.Absolute, 49));
+                menu.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
                 var button = new DashboardButton
                 {
                     Text = titles[index], AccessibleName = titles[index], NavigationIcon = index,
@@ -445,7 +445,7 @@ namespace WebJku
             layout.Controls.Add(menu, 0, 2);
 
             var statusCard = new RoundedSurface { Dock = DockStyle.Fill, Margin = new Padding(0, 5, 0, 0),
-                BackColor = DashboardTheme.Field, Padding = new Padding(8, 9, 8, 8), CornerRadius = 9 };
+                BackColor = DashboardTheme.Field, Padding = new Padding(8, 9, 8, 8), CornerRadius = 3 };
             var status = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0),
                 ColumnCount = 2, RowCount = 2, BackColor = DashboardTheme.Field };
             status.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 23));
@@ -479,9 +479,15 @@ namespace WebJku
 
         private static Label CardTitle(string title)
         {
-            return new Label { Text = title, Dock = DockStyle.Fill, Margin = new Padding(2, 0, 0, 0),
-                Font = new Font("맑은 고딕", 10.5F, FontStyle.Bold), ForeColor = TextColor,
+            var label = new Label { Text = title, Dock = DockStyle.Fill, Margin = new Padding(2, 0, 0, 0),
+                Font = new Font("맑은 고딕", 10F, FontStyle.Bold), ForeColor = TextColor,
                 TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+            label.Paint += (sender, args) =>
+            {
+                using (var pen = new Pen(DashboardTheme.Divider))
+                    args.Graphics.DrawLine(pen, 0, label.Height - 1, label.Width - 1, label.Height - 1);
+            };
+            return label;
         }
 
         private Control BuildMetrics()
@@ -494,7 +500,15 @@ namespace WebJku
             {
                 strip.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3));
                 var card = new RoundedSurface { Dock = DockStyle.Fill, Margin = new Padding(i == 0 ? 0 : 5, 0, i == 2 ? 0 : 5, 0),
-                    Padding = new Padding(12, 7, 12, 7), CornerRadius = 10 };
+                    Padding = new Padding(12, 6, 12, 6), CornerRadius = 3 };
+                int metric = i;
+                card.Paint += (sender, args) =>
+                {
+                    Color line = metric == 1 ? DashboardTheme.Red :
+                        metric == 2 ? DashboardTheme.Amber : DashboardTheme.Accent;
+                    using (var brush = new SolidBrush(line))
+                        args.Graphics.FillRectangle(brush, 1, 9, 2, Math.Max(0, card.Height - 18));
+                };
                 var content = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0), ColumnCount = 1,
                     RowCount = 2, BackColor = DashboardTheme.Surface };
                 content.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));

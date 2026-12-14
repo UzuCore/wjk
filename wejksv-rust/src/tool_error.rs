@@ -4,6 +4,7 @@ use std::{error::Error, fmt};
 pub enum ToolErrorKind {
     NotFound,
     InvalidInput,
+    Internal,
 }
 
 #[derive(Debug)]
@@ -33,18 +34,99 @@ pub fn kind(error: &anyhow::Error) -> Option<ToolErrorKind> {
 }
 
 pub fn diagnostic_level(error: &anyhow::Error) -> Option<&'static str> {
-    kind(error).map(|_| "warning")
+    kind(error).map(|kind| {
+        if kind == ToolErrorKind::Internal {
+            "error"
+        } else {
+            "warning"
+        }
+    })
+}
+
+// A refusal can contain a genuine failure as its cause. Always preserve
+// storage, integrity, rollback and worker failures before input heuristics.
+fn system_failure(value: &str) -> bool {
+    [
+        "rollback errors",
+        "rollback failed",
+        "rollback incomplete",
+        "not rolled back",
+        "no durable undo record",
+        "could not read workflow inspection",
+        "could not parse workflow inspection",
+        "could not inspect workflow patch target",
+        "could not persist",
+        "failed to persist",
+        "receipt could not be persisted",
+        "storage unavailable",
+        "history unavailable",
+        "storage capacity exhausted",
+        "could not publish",
+        "journal retained:",
+        "checksum mismatch",
+        "backup hash mismatch",
+        "recovery backup missing",
+        "journal is invalid",
+        "ledger is invalid",
+        "ledger missing",
+        "ledger schema is not supported",
+        "transaction backup paths are invalid",
+        "journal format",
+        "journal checksum",
+        "record identity mismatch",
+        "receipt store",
+        "receipt file changed externally",
+        "pending after an interrupted request",
+        "capacity is full of pending",
+        "ripgrep is not available",
+        "rg exited with code",
+        "could not isolate",
+        "could not resume",
+        "worker failed",
+        "process did not exit after termination",
+        "verification could not run",
+        "verification command failed",
+        "legacy translation journal lacks",
+        "failed to create",
+        "disk full",
+        "not enough space",
+        "i/o error",
+        "input/output error",
+        "os error 112",
+        "os error 1117",
+    ]
+    .iter()
+    .any(|item| value.contains(item))
+}
+
+// Classify the complete error chain before UI/message truncation. Typed
+// rejections keep their type across storage layers; unknown failures stay errors.
+pub fn classify(error: &anyhow::Error) -> &'static str {
+    let message = format!("{error:#}");
+    if system_failure(&message.to_lowercase()) {
+        return "error";
+    }
+    if let Some(level) = diagnostic_level(error) {
+        return level;
+    }
+    if expected_user_message(&message) {
+        "warning"
+    } else {
+        "error"
+    }
+}
+
+pub fn replay_failure(message: String, is_warning: Option<bool>) -> anyhow::Error {
+    match is_warning {
+        Some(true) => user(ToolErrorKind::InvalidInput, message),
+        Some(false) => user(ToolErrorKind::Internal, message),
+        None => anyhow::anyhow!(message),
+    }
 }
 
 pub fn expected_user_message(message: &str) -> bool {
     let value = message.to_lowercase();
-    if value.contains("rollback errors")
-        || value.contains("rollback failed")
-        || value.contains("could not read workflow inspection")
-        || value.contains("could not parse workflow inspection")
-        || value.contains("could not persist")
-        || value.contains("receipt could not be persisted")
-    {
+    if system_failure(&value) {
         return false;
     }
     let known_rejection = [
@@ -59,6 +141,39 @@ pub fn expected_user_message(message: &str) -> bool {
         "patch context was not found",
         "patch contains no file operations",
         "update hunk has no changes",
+        "update file needs a hunk or move to",
+        "empty update hunk",
+        "patch contains only context assertions",
+        "patch would make no file changes",
+        "patch contains more than",
+        "patch destination changed after inspection",
+        "nul byte found in provided data",
+        "contains a nul character",
+        "must not contain a nul character",
+        "drive-relative paths are ambiguous",
+        "workspace path escapes its root",
+        "unknown or expired workspace",
+        "webjk-workspace-escape-",
+        "webjk-unknown-workspace-",
+        "is not allowed in a regex",
+        "os error 123)",
+        "파일 이름, 디렉터리 이름 또는 볼륨 레이블 구문이 잘못되었습니다",
+        "source and destination must not overlap",
+        "would include a restricted path",
+        "request_id belongs to a different authorization grant",
+        "request_id must be 8-80",
+        "invalid recovery edit_id",
+        "unknown recovery edit_id",
+        "recovery path identity changed",
+        "recovery conflict:",
+        "recovery conflict during restore",
+        "recovery target changed during verification",
+        "interrupted-edit journal is a reserved path",
+        "interrupted-edit recovery pending; inspect the files",
+        "interrupted-edit recovery pending; original recovery data preserved",
+        "file changed after validation",
+        "file changed after replacement validation",
+        "background process capacity reached",
         "update hunk must start with '@@'",
         "invalid update line in ",
         "every added-file line must start with '+'",
@@ -78,14 +193,18 @@ pub fn expected_user_message(message: &str) -> bool {
         "unknown path operation",
         "requests must contain",
         "requests cannot contain",
-        "translation workflow",
+        "translation workflow action must be",
+        "translation workflow source, target, and ledger paths must be different",
+        "translation journal path overlaps an input file",
+        "translation review requires an existing target file",
+        "start_line is outside the translation workflow range",
         "translation line",
         "translations must",
         "translations contain",
         "review verdict",
         "review corrections",
         "corrections contain",
-        "batch_id",
+        "batch_id is stale or does not match",
         "source file changed",
         "target file changed",
         "ledger belongs",
@@ -134,15 +253,20 @@ fn tool_path_rejection(message: &str) -> bool {
     let Some(tool_error) = message.strip_prefix("error executing tool ") else {
         return false;
     };
-    let Some((_, detail)) = tool_error.split_once(": ") else {
+    let Some((tool, detail)) = tool_error.split_once(": ") else {
         return false;
     };
+    // Old patch/translation builds returned only the rejected path. Do
+    // not interpret arbitrary internal error contexts as path rejections.
+    if !matches!(
+        tool,
+        "apply_patch" | "translation_batch" | "translation_review_batch"
+    ) {
+        return false;
+    }
     let detail = detail.trim();
     let bytes = detail.as_bytes();
-    (bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/'))
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
         || detail.starts_with("\\\\")
 }
 
@@ -155,6 +279,49 @@ mod tests {
         let error = user(ToolErrorKind::NotFound, "missing");
         assert_eq!(kind(&error), Some(ToolErrorKind::NotFound));
         assert_eq!(diagnostic_level(&error), Some("warning"));
+    }
+
+    #[test]
+    fn diagnostic_classification_preserves_real_failure_context() {
+        for detail in [
+            "Update File needs a hunk or Move to: D:\\fixture.txt",
+            "nul byte found in provided data",
+            "rg: the literal \\n is not allowed in a regex",
+            "파일 이름, 디렉터리 이름 또는 볼륨 레이블 구문이 잘못되었습니다. (os error 123)",
+            "NUL:\\webjk-workspace-escape-123",
+            "D:relative.txt",
+        ] {
+            assert!(
+                expected_user_message(&format!("Error executing tool apply_patch: {detail}")),
+                "{detail}"
+            );
+        }
+        for detail in [
+            "translation workflow ledger is invalid: invalid UTF-8",
+            "translation workflow transaction journal is invalid: batch_id is required",
+            "verification command failed; applied changes were NOT rolled back",
+            "Patch failed: file not found; recovery journal retained: access is denied",
+            "could not publish interrupted-edit recovery journal; permission denied",
+            "workspace history unavailable; use an explicit path",
+            "mutation receipt file changed externally: file changed after validation",
+        ] {
+            let error = anyhow::anyhow!(detail);
+            assert_eq!(classify(&error), "error", "{detail}");
+        }
+        let typed = user(ToolErrorKind::InvalidInput, "invalid request");
+        assert_eq!(classify(&typed), "warning");
+        assert_eq!(
+            classify(&typed.context("could not persist pending mutation receipt")),
+            "error"
+        );
+        assert_eq!(
+            classify(&replay_failure("invalid path".into(), Some(true))),
+            "warning"
+        );
+        assert_eq!(
+            classify(&replay_failure("file not found".into(), Some(false))),
+            "error"
+        );
     }
 
     #[test]

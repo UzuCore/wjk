@@ -258,6 +258,11 @@ impl Recovery {
                 pending.id
             );
         }
+        if matches!(*slot, Slot::Unreadable) {
+            bail!(
+                "interrupted-edit recovery storage unavailable; original recovery data preserved; local inspection required"
+            )
+        }
         bail!(
             "interrupted-edit recovery pending; original recovery data preserved; authorized recovery or local inspection required"
         )
