@@ -1,7 +1,7 @@
 use crate::{
     patch,
     state::now,
-    storage::{atomic_write, read_bounded, sha256},
+    storage::{atomic_write_checked, bounded_json, delete_checked, file_state, sha256},
     tools::{MAX_TEXT_BYTES, MAX_TOOL_OUTPUT, Paths, Processes},
 };
 use anyhow::{Context, Result, bail};
@@ -16,6 +16,10 @@ use std::{
 const WORKFLOW_TTL_SECONDS: u64 = 24 * 60 * 60;
 const MAX_CHANGED_PATHS: usize = 50;
 const MAX_READ_PATHS: usize = 20;
+const MAX_WORKFLOW_BYTES: usize = 8 * 1024 * 1024;
+const MAX_WORKFLOW_LOAD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WORKFLOW_STORE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_WORKFLOWS: usize = 2048;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ApplyRecord {
@@ -26,6 +30,10 @@ struct ApplyRecord {
     result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verify: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result_omitted: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -70,30 +78,97 @@ impl Workflows {
         Ok(self.dir.join(format!("{id}.json")))
     }
 
-    fn save(&self, inspection: &Inspection) -> Result<()> {
-        atomic_write(
+    fn save(&self, inspection: &Inspection, previous: &mut Option<Vec<u8>>) -> Result<()> {
+        let payload = bounded_json(inspection, MAX_WORKFLOW_BYTES)?
+            .context("workflow record exceeds storage limit")?;
+        atomic_write_checked(
             &self.file(&inspection.workflow_id)?,
-            &serde_json::to_vec_pretty(inspection)?,
-        )
+            &payload,
+            previous.as_deref(),
+        )?;
+        *previous = Some(payload);
+        Ok(())
     }
 
-    fn load(&self, id: &str) -> Result<Inspection> {
-        let payload = fs::read(self.file(id)?).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
+    fn load_record(&self, id: &str) -> Result<(Inspection, Vec<u8>)> {
+        let payload = file_state(&self.file(id)?, MAX_WORKFLOW_LOAD_BYTES)
+            .context("could not read workflow inspection")?
+            .ok_or_else(|| {
                 crate::tool_error::user(
                     crate::tool_error::ToolErrorKind::NotFound,
                     "unknown workflow_id",
                 )
-            } else {
-                anyhow::Error::new(error).context("could not read workflow inspection")
-            }
-        })?;
+            })?;
         let value: Inspection =
             serde_json::from_slice(&payload).context("could not parse workflow inspection")?;
+        if value.workflow_id != id {
+            bail!("workflow record identity mismatch");
+        }
         if now().saturating_sub(value.created_at) > WORKFLOW_TTL_SECONDS {
+            if value
+                .apply
+                .as_ref()
+                .is_some_and(|record| record.status == "pending")
+            {
+                bail!(
+                    "expired workflow has a pending effect; inspect filesystem state before continuing"
+                );
+            }
             bail!("workflow inspection expired; inspect again")
         }
-        Ok(value)
+        Ok((value, payload))
+    }
+
+    #[cfg(test)]
+    fn load(&self, id: &str) -> Result<Inspection> {
+        self.load_record(id).map(|(record, _)| record)
+    }
+
+    // Expire only our recognizable records, never pending or corrupt state.
+    // Reserve enough space for a terminal record before starting any patch.
+    fn capacity(&self, reserve: u64, new_record: bool) -> Result<()> {
+        let mut bytes = 0u64;
+        let mut count = 0usize;
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json")
+                || name.len() != 32
+                || !name.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path)?;
+            let old = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|elapsed| elapsed.as_secs() > WORKFLOW_TTL_SECONDS);
+            if old
+                && let Ok(Some(payload)) = file_state(&path, MAX_WORKFLOW_LOAD_BYTES)
+                && let Ok(record) = serde_json::from_slice::<Inspection>(&payload)
+                && record.workflow_id == name
+                && now().saturating_sub(record.created_at) > WORKFLOW_TTL_SECONDS
+                && record
+                    .apply
+                    .as_ref()
+                    .is_none_or(|r| matches!(r.status.as_str(), "completed" | "failed"))
+                && delete_checked(&path, &payload).is_ok()
+            {
+                continue;
+            }
+            count = count.saturating_add(1);
+            bytes = bytes.saturating_add(metadata.len());
+        }
+        if count.saturating_add(usize::from(new_record)) > MAX_WORKFLOWS
+            || bytes.saturating_add(reserve) > MAX_WORKFLOW_STORE_BYTES
+        {
+            bail!("workflow storage capacity exhausted; pending or unrecognized records preserved")
+        }
+        Ok(())
     }
 
     pub async fn inspect(&self, owner: &str, paths: &Paths, args: &Value) -> Result<Value> {
@@ -135,8 +210,6 @@ impl Workflows {
             verification_commands: commands.clone(),
             apply: None,
         };
-        self.save(&inspection)?;
-
         let max_total = args
             .get("max_total_chars")
             .and_then(Value::as_u64)
@@ -159,6 +232,9 @@ impl Workflows {
             remaining = remaining.saturating_sub(item.to_string().chars().count());
             evidence.push(item);
         }
+        // Failed evidence collection must not leave an orphaned inspection.
+        self.capacity(MAX_WORKFLOW_BYTES as u64, true)?;
+        self.save(&inspection, &mut None)?;
         Ok(json!({
             "status":"READY", "workflow_id":workflow_id, "root":root,
             "instruction_digest":instruction_digest,
@@ -183,15 +259,23 @@ impl Workflows {
         }
         let patch_text = required(args, "patch")?;
         let patch_digest = sha256(patch_text.as_bytes());
-        let mut inspection = self.load(workflow_id)?;
+        let (mut inspection, bytes) = self.load_record(workflow_id)?;
+        let mut durable = Some(bytes);
+        let verify = args.get("verify").and_then(Value::as_bool).unwrap_or(true);
         if inspection.owner != owner {
             bail!("unknown workflow_id");
         }
         if let Some(record) = &inspection.apply {
-            if record.request_id != request_id || record.patch_digest != patch_digest {
+            if record.request_id != request_id
+                || record.patch_digest != patch_digest
+                || record.verify.is_some_and(|v| v != verify)
+            {
                 bail!("workflow was already applied with a different request")
             }
             return match record.status.as_str() {
+                "completed" if record.result_omitted == Some(true) => bail!(
+                    "workflow already completed; response was not retained; inspect target instead of reapplying"
+                ),
                 "completed" => {
                     let mut result = record.result.clone().unwrap_or_else(|| json!({}));
                     result
@@ -262,21 +346,27 @@ impl Workflows {
             bail!("AGENTS.md instructions changed after inspection")
         }
 
+        self.capacity(MAX_WORKFLOW_BYTES as u64, false)?;
         inspection.apply = Some(ApplyRecord {
             request_id: request_id.into(),
             patch_digest,
             status: "pending".into(),
             result: None,
             error: None,
+            verify: Some(verify),
+            result_omitted: None,
         });
-        self.save(&inspection)?;
-        let applied = paths.apply_patch(patch_text, Some(&inspection.instruction_digest));
+        self.save(&inspection, &mut durable)?;
+        let applied = paths.apply_patch_expected(
+            patch_text,
+            Some(&inspection.instruction_digest),
+            Some((&inspection.root, &inspection.files)),
+        );
         let mut result = match applied {
             Ok(value) => value,
-            Err(error) => return self.fail(&mut inspection, format!("{error:#}")),
+            Err(error) => return self.fail(&mut inspection, &mut durable, format!("{error:#}")),
         };
         let undo_id = result["undo_id"].as_str().map(str::to_string);
-        let verify = args.get("verify").and_then(Value::as_bool).unwrap_or(true);
         let mut verification = Vec::new();
         if verify {
             for command in &inspection.verification_commands {
@@ -293,6 +383,7 @@ impl Workflows {
                         return self.rollback_failure(
                             paths,
                             &mut inspection,
+                            &mut durable,
                             undo_id.as_deref(),
                             verification,
                             "verification command failed",
@@ -302,6 +393,7 @@ impl Workflows {
                         return self.rollback_failure(
                             paths,
                             &mut inspection,
+                            &mut durable,
                             undo_id.as_deref(),
                             verification,
                             &format!("verification could not run: {error:#}"),
@@ -324,15 +416,29 @@ impl Workflows {
         let record = inspection.apply.as_mut().unwrap();
         record.status = "completed".into();
         record.result = Some(result.clone());
-        self.save(&inspection)?;
+        if bounded_json(&inspection, MAX_WORKFLOW_BYTES)?.is_none() {
+            let record = inspection.apply.as_mut().unwrap();
+            record.result = Some(json!({"workflow_result_unavailable":true}));
+            record.result_omitted = Some(true);
+        }
+        self.save(&inspection, &mut durable)?;
         Ok(result)
     }
 
-    fn fail(&self, inspection: &mut Inspection, message: String) -> Result<Value> {
+    fn fail(
+        &self,
+        inspection: &mut Inspection,
+        durable: &mut Option<Vec<u8>>,
+        message: String,
+    ) -> Result<Value> {
         let record = inspection.apply.as_mut().unwrap();
         record.status = "failed".into();
         record.error = Some(message.clone());
-        self.save(inspection)?;
+        if bounded_json(inspection, MAX_WORKFLOW_BYTES)?.is_none() {
+            inspection.apply.as_mut().unwrap().error =
+                Some("workflow failed; error details exceeded storage limit".into());
+        }
+        self.save(inspection, durable)?;
         bail!(message)
     }
 
@@ -340,16 +446,19 @@ impl Workflows {
         &self,
         paths: &Paths,
         inspection: &mut Inspection,
+        durable: &mut Option<Vec<u8>>,
         undo_id: Option<&str>,
         verification: Vec<Value>,
         reason: &str,
     ) -> Result<Value> {
-        let rollback = undo_id
-            .map(|id| paths.undo_edit(Some(id), Some(&inspection.instruction_digest)))
-            .transpose();
-        let message = match rollback {
-            Ok(_) => format!("{reason}; applied changes were rolled back"),
-            Err(error) => format!("{reason}; CRITICAL: rollback failed: {error:#}"),
+        let message = match undo_id {
+            Some(id) => match paths.undo_edit(Some(id), Some(&inspection.instruction_digest)) {
+                Ok(_) => format!("{reason}; applied changes were rolled back"),
+                Err(error) => format!("{reason}; CRITICAL: rollback failed: {error:#}"),
+            },
+            None => format!(
+                "{reason}; CRITICAL: no durable undo record; applied changes were NOT rolled back; inspect target"
+            ),
         };
         let record = inspection.apply.as_mut().unwrap();
         record.status = "failed".into();
@@ -357,7 +466,14 @@ impl Workflows {
         record.result = Some(
             json!({"status":"verification_failed","verification":verification,"error":message}),
         );
-        self.save(inspection)?;
+        if bounded_json(inspection, MAX_WORKFLOW_BYTES)?.is_none() {
+            let record = inspection.apply.as_mut().unwrap();
+            record.result = None;
+            if record.error.as_ref().is_some_and(|e| e.len() > 4096) {
+                record.error = Some("workflow verification failed; inspect filesystem; details exceeded storage limit".into());
+            }
+        }
+        self.save(inspection, durable)?;
         bail!(message)
     }
 }
@@ -389,13 +505,7 @@ fn strings(args: &Value, name: &str, max: usize) -> Result<Vec<String>> {
 }
 
 fn file_hash(path: &Path) -> Result<Option<String>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    if !path.is_file() {
-        bail!("workflow target must be a file: {}", path.display())
-    }
-    Ok(Some(sha256(&read_bounded(path, MAX_TEXT_BYTES)?)))
+    Ok(file_state(path, MAX_TEXT_BYTES)?.map(|bytes| sha256(&bytes)))
 }
 
 fn verification_commands(root: &Path, files: &BTreeMap<PathBuf, Option<String>>) -> Vec<String> {
@@ -496,6 +606,142 @@ mod tests {
         assert!(!crate::tool_error::expected_user_message(&format!(
             "{corrupt:#}"
         )));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_workflow_cleanup_never_removes_pending_or_unrecognized_files() {
+        let (root, paths, _, workflows) = fixture();
+        let mut files = Vec::new();
+        for pending in [false, true] {
+            let inspected = workflows
+                .inspect(
+                    "",
+                    &paths,
+                    &json!({"path":root,"changed_paths":["note.txt"]}),
+                )
+                .await
+                .unwrap();
+            let id = inspected["workflow_id"].as_str().unwrap();
+            let (mut record, bytes) = workflows.load_record(id).unwrap();
+            record.created_at = now().saturating_sub(WORKFLOW_TTL_SECONDS + 60);
+            if pending {
+                record.apply = Some(ApplyRecord {
+                    request_id: "pending-test".into(),
+                    patch_digest: "fixture".into(),
+                    status: "pending".into(),
+                    result: None,
+                    error: None,
+                    verify: Some(true),
+                    result_omitted: None,
+                });
+            }
+            workflows.save(&record, &mut Some(bytes)).unwrap();
+            let path = workflows.file(id).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now()
+                        - std::time::Duration::from_secs(WORKFLOW_TTL_SECONDS + 60),
+                )
+                .unwrap();
+            files.push(path);
+        }
+        let unrelated = workflows.dir.join("notes.json");
+        fs::write(&unrelated, b"unrelated").unwrap();
+        workflows.capacity(0, false).unwrap();
+        assert!(!files[0].exists());
+        assert!(files[1].exists());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflow_rejects_changed_verification_option_and_plan_hash() {
+        let (root, paths, processes, workflows) = fixture();
+        let inspected = workflows
+            .inspect(
+                "",
+                &paths,
+                &json!({"path":root,"changed_paths":["note.txt"]}),
+            )
+            .await
+            .unwrap();
+        let id = inspected["workflow_id"].as_str().unwrap();
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {}\n@@\n-before\n+after\n*** End Patch",
+            root.join("note.txt").display()
+        );
+        let record = workflows.load(id).unwrap();
+        fs::write(root.join("note.txt"), "extra\nbefore\n").unwrap();
+        assert!(
+            paths
+                .apply_patch_expected(
+                    &patch,
+                    Some(&record.instruction_digest),
+                    Some((&record.root, &record.files))
+                )
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("note.txt")).unwrap(),
+            "extra\nbefore\n"
+        );
+        fs::write(root.join("note.txt"), "before\n").unwrap();
+        let mut args =
+            json!({"workflow_id":id,"request_id":"request-verify","patch":patch,"verify":false});
+        workflows
+            .apply("", &paths, &processes, &args)
+            .await
+            .unwrap();
+        args["verify"] = json!(true);
+        assert!(
+            workflows
+                .apply("", &paths, &processes, &args)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("note.txt")).unwrap(),
+            "after\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflow_write_checks_previous_bytes_and_no_undo_is_not_rollback() {
+        let (root, paths, _, workflows) = fixture();
+        let inspected = workflows
+            .inspect(
+                "",
+                &paths,
+                &json!({"path":root,"changed_paths":["note.txt"]}),
+            )
+            .await
+            .unwrap();
+        let id = inspected["workflow_id"].as_str().unwrap();
+        let (mut record, bytes) = workflows.load_record(id).unwrap();
+        let mut durable = Some(bytes);
+        record.apply = Some(ApplyRecord {
+            request_id: "request-test".into(),
+            patch_digest: "x".into(),
+            status: "pending".into(),
+            result: None,
+            error: None,
+            verify: Some(true),
+            result_omitted: None,
+        });
+        workflows.save(&record, &mut durable).unwrap();
+        let err = workflows
+            .rollback_failure(&paths, &mut record, &mut durable, None, vec![], "failure")
+            .unwrap_err();
+        assert!(err.to_string().contains("NOT rolled back"));
+        let path = workflows.file(id).unwrap();
+        fs::write(&path, b"external").unwrap();
+        assert!(workflows.save(&record, &mut durable).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"external");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -657,9 +903,9 @@ mod tests {
             .await
             .unwrap();
         let id = inspected["workflow_id"].as_str().unwrap();
-        let mut stored = workflows.load(id).unwrap();
+        let (mut stored, bytes) = workflows.load_record(id).unwrap();
         stored.verification_commands = vec!["exit 7".into()];
-        workflows.save(&stored).unwrap();
+        workflows.save(&stored, &mut Some(bytes)).unwrap();
         let patch = format!(
             "*** Begin Patch\n*** Update File: {}\n@@\n-before\n+bad\n*** End Patch",
             root.join("note.txt").display()

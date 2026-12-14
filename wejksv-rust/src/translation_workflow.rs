@@ -1,7 +1,7 @@
 use crate::{
     instructions,
     state::now,
-    storage::{atomic_write, read_bounded, sha256},
+    storage::{atomic_write_checked, check_file_state, delete_checked, file_state, sha256},
     tools::{MAX_READ_CHARS, MAX_TEXT_BYTES, Paths},
 };
 use anyhow::{Context, Result, bail};
@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    fs,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
 
 const SCHEMA_VERSION: u32 = 1;
+const JOURNAL_VERSION: u32 = 2;
 const DEFAULT_BATCH_LINES: usize = 250;
 const MAX_BATCH_LINES: usize = 1_000;
 const DEFAULT_BATCH_CHARS: usize = 40_000;
@@ -180,6 +180,10 @@ struct TransactionJournal {
     ledger_backup: String,
     new_target_sha256: String,
     new_ledger_sha256: String,
+    #[serde(default)]
+    old_target_sha256: Option<String>,
+    #[serde(default)]
+    old_ledger_sha256: Option<String>,
 }
 
 struct FileCommit<'a> {
@@ -195,17 +199,10 @@ fn workflow_lock() -> &'static Mutex<()> {
 }
 
 fn read_payload(path: &Path, missing_ok: bool) -> Result<(Vec<u8>, bool)> {
-    match read_bounded(path, MAX_TEXT_BYTES) {
-        Ok(payload) => Ok((payload, true)),
-        Err(error)
-            if missing_ok
-                && error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok((Vec::new(), false))
-        }
-        Err(error) => Err(error).with_context(|| path.display().to_string()),
+    match file_state(path, MAX_TEXT_BYTES).with_context(|| path.display().to_string())? {
+        Some(payload) => Ok((payload, true)),
+        None if missing_ok => Ok((Vec::new(), false)),
+        None => bail!("file not found: {}", path.display()),
     }
 }
 
@@ -230,55 +227,95 @@ fn backup_path(ledger: &Path, role: &str, id: &str) -> PathBuf {
     PathBuf::from(format!("{}.{}.{}.bak", ledger.display(), role, id))
 }
 
-fn valid_backup_path(candidate: &Path, ledger: &Path, role: &str) -> bool {
-    let candidate_parent = candidate.parent().unwrap_or(Path::new(""));
-    let ledger_parent = ledger.parent().unwrap_or(Path::new(""));
-    let ledger_name = ledger
-        .file_name()
-        .map(|value| value.to_string_lossy())
-        .unwrap_or_default();
-    let candidate_name = candidate
-        .file_name()
-        .map(|value| value.to_string_lossy())
-        .unwrap_or_default();
-    same_path(candidate_parent, ledger_parent)
-        && candidate_name.starts_with(&format!("{ledger_name}.{role}."))
-        && candidate_name.ends_with(".bak")
+// Recovery is a mutation, even if the caller only asks for status. Every
+// derived artifact must obey the same policy as the two destination files.
+fn authorize_artifact(paths: &Paths, path: &Path) -> Result<()> {
+    paths.require_read(path)?;
+    paths.require_write(path)
 }
 
-fn remove_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+fn backup_id(candidate: &Path, ledger: &Path, role: &str) -> Option<String> {
+    let candidate_parent = candidate.parent()?;
+    let ledger_parent = ledger.parent()?;
+    if !same_path(candidate_parent, ledger_parent) {
+        return None;
     }
-}
-
-fn restore(path: &Path, existed: bool, backup: &Path) -> Result<()> {
-    if existed {
-        atomic_write(path, &read_bounded(backup, MAX_TEXT_BYTES)?)
-    } else {
-        remove_if_exists(path)
+    let prefix = format!("{}.{role}.", ledger.file_name()?.to_string_lossy());
+    let name = candidate.file_name()?.to_str()?;
+    let id = name.strip_prefix(&prefix)?.strip_suffix(".bak")?;
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
+    Some(id.to_owned())
 }
 
-fn cleanup_transaction(journal: &Path, target_backup: &Path, ledger_backup: &Path) {
-    // Never discard recovery data while the durable journal still exists.
-    if remove_if_exists(journal).is_ok() {
-        let _ = remove_if_exists(target_backup);
-        let _ = remove_if_exists(ledger_backup);
+fn digest_is(value: &str, bytes: &[u8]) -> bool {
+    value.len() == 64 && value == sha256(bytes)
+}
+
+fn cleanup_transaction(
+    paths: &Paths,
+    journal: &Path,
+    journal_bytes: &[u8],
+    target_backup: &Path,
+    target_bytes: &[u8],
+    ledger_backup: &Path,
+    ledger_bytes: &[u8],
+) -> Result<()> {
+    for path in [journal, target_backup, ledger_backup] {
+        authorize_artifact(paths, path)?;
     }
+    check_file_state(journal, Some(journal_bytes))?;
+    check_file_state(target_backup, Some(target_bytes))?;
+    check_file_state(ledger_backup, Some(ledger_bytes))?;
+    // Journal first. If it cannot be removed, retain both backups.
+    delete_checked(journal, journal_bytes)?;
+    // The transaction is already resolved; failed cleanup must not turn a
+    // committed effect into a retryable failure or remove changed backups.
+    let _ = delete_checked(target_backup, target_bytes);
+    let _ = delete_checked(ledger_backup, ledger_bytes);
+    Ok(())
 }
 
-fn recover_transaction(target: &Path, ledger: &Path) -> Result<bool> {
-    let journal_path = journal_path(ledger);
-    if !journal_path.is_file() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageState {
+    Before,
+    After,
+}
+
+fn image_state(
+    path: &Path,
+    current: Option<&[u8]>,
+    old: Option<&[u8]>,
+    new_hash: &str,
+) -> Result<ImageState> {
+    if current == old {
+        return Ok(ImageState::Before);
+    }
+    if current.is_some_and(|bytes| digest_is(new_hash, bytes)) {
+        return Ok(ImageState::After);
+    }
+    Err(crate::tool_error::user(
+        crate::tool_error::ToolErrorKind::InvalidInput,
+        format!(
+            "translation recovery conflict: {} differs from both transaction images; journal and backups preserved",
+            path.display()
+        ),
+    ))
+}
+
+fn recover_transaction(paths: &Paths, target: &Path, ledger: &Path) -> Result<bool> {
+    let journal = journal_path(ledger);
+    paths.require_read(&journal)?;
+    let Some(payload) = file_state(&journal, MAX_LEDGER_BYTES)? else {
         return Ok(false);
+    };
+    for path in [target, ledger, &journal] {
+        authorize_artifact(paths, path)?;
     }
-    let payload = read_bounded(&journal_path, MAX_LEDGER_BYTES)?;
     let transaction: TransactionJournal = serde_json::from_slice(&payload)
         .context("translation workflow transaction journal is invalid")?;
-    if transaction.schema_version != SCHEMA_VERSION
+    if !matches!(transaction.schema_version, SCHEMA_VERSION | JOURNAL_VERSION)
         || !same_path(Path::new(&transaction.target_path), target)
         || !same_path(Path::new(&transaction.ledger_path), ledger)
     {
@@ -286,40 +323,124 @@ fn recover_transaction(target: &Path, ledger: &Path) -> Result<bool> {
     }
     let target_backup = PathBuf::from(&transaction.target_backup);
     let ledger_backup = PathBuf::from(&transaction.ledger_backup);
-    if !valid_backup_path(&target_backup, ledger, "target")
-        || !valid_backup_path(&ledger_backup, ledger, "ledger")
-    {
+    let id = backup_id(&target_backup, ledger, "target");
+    if id.is_none() || id != backup_id(&ledger_backup, ledger, "ledger") {
         bail!("translation workflow transaction backup paths are invalid")
     }
-    let (target_payload, target_exists) = read_payload(target, true)?;
-    let (ledger_payload, ledger_exists) = read_payload(ledger, true)?;
-    let target_committed =
-        target_exists && sha256(&target_payload) == transaction.new_target_sha256;
-    let ledger_committed =
-        ledger_exists && sha256(&ledger_payload) == transaction.new_ledger_sha256;
-    if !(target_committed && ledger_committed) {
-        restore(target, transaction.target_existed, &target_backup)?;
-        restore(ledger, transaction.ledger_existed, &ledger_backup)?;
+    for path in [&target_backup, &ledger_backup] {
+        authorize_artifact(paths, path)?;
     }
-    cleanup_transaction(&journal_path, &target_backup, &ledger_backup);
+    let old_target =
+        file_state(&target_backup, MAX_TEXT_BYTES)?.context("target recovery backup missing")?;
+    let old_ledger =
+        file_state(&ledger_backup, MAX_LEDGER_BYTES)?.context("ledger recovery backup missing")?;
+    let current_target = file_state(target, MAX_TEXT_BYTES)?;
+    let current_ledger = file_state(ledger, MAX_LEDGER_BYTES)?;
+    let committed = current_target
+        .as_ref()
+        .is_some_and(|bytes| digest_is(&transaction.new_target_sha256, bytes))
+        && current_ledger
+            .as_ref()
+            .is_some_and(|bytes| digest_is(&transaction.new_ledger_sha256, bytes));
+    // Version 1 lacked backup hashes. Only the fully committed pair can be
+    // verified from that journal; leave incomplete legacy data for inspection.
+    if transaction.schema_version == SCHEMA_VERSION {
+        if !committed {
+            bail!(
+                "legacy translation journal lacks verified backup hashes; manual recovery required; all files preserved"
+            );
+        }
+    } else {
+        if !transaction
+            .old_target_sha256
+            .as_ref()
+            .is_some_and(|hash| digest_is(hash, &old_target))
+            || !transaction
+                .old_ledger_sha256
+                .as_ref()
+                .is_some_and(|hash| digest_is(hash, &old_ledger))
+            || (!transaction.target_existed && !old_target.is_empty())
+            || (!transaction.ledger_existed && !old_ledger.is_empty())
+        {
+            bail!("translation recovery backup hash mismatch; all files preserved")
+        }
+        if !committed {
+            let target_before = transaction.target_existed.then_some(old_target.as_slice());
+            let ledger_before = transaction.ledger_existed.then_some(old_ledger.as_slice());
+            let t = image_state(
+                target,
+                current_target.as_deref(),
+                target_before,
+                &transaction.new_target_sha256,
+            )?;
+            let l = image_state(
+                ledger,
+                current_ledger.as_deref(),
+                ledger_before,
+                &transaction.new_ledger_sha256,
+            )?;
+            // Preflight BOTH images before changing either. Each restore is
+            // conditional again; a partial restore can be safely retried.
+            check_file_state(&journal, Some(&payload))?;
+            check_file_state(target, current_target.as_deref())?;
+            check_file_state(ledger, current_ledger.as_deref())?;
+            if t == ImageState::After {
+                authorize_artifact(paths, target)?;
+                crate::patch::restore_if_unchanged(
+                    target,
+                    target_before,
+                    current_target.as_deref(),
+                )?;
+            }
+            if l == ImageState::After {
+                authorize_artifact(paths, ledger)?;
+                crate::patch::restore_if_unchanged(
+                    ledger,
+                    ledger_before,
+                    current_ledger.as_deref(),
+                )?;
+            }
+            check_file_state(target, target_before)?;
+            check_file_state(ledger, ledger_before)?;
+        }
+    }
+    cleanup_transaction(
+        paths,
+        &journal,
+        &payload,
+        &target_backup,
+        &old_target,
+        &ledger_backup,
+        &old_ledger,
+    )?;
     Ok(true)
 }
 
-fn transactional_write(target: FileCommit<'_>, ledger: FileCommit<'_>) -> Result<()> {
+fn transactional_write(
+    paths: &Paths,
+    target: FileCommit<'_>,
+    ledger: FileCommit<'_>,
+) -> Result<()> {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let journal = journal_path(ledger.path);
-    if journal.exists() {
-        bail!("translation workflow has an unfinished transaction")
-    }
     let target_backup = backup_path(ledger.path, "target", &id);
     let ledger_backup = backup_path(ledger.path, "ledger", &id);
-    atomic_write(&target_backup, target.old)?;
-    if let Err(error) = atomic_write(&ledger_backup, ledger.old) {
-        let _ = remove_if_exists(&target_backup);
-        return Err(error);
+    for path in [
+        target.path,
+        ledger.path,
+        &journal,
+        &target_backup,
+        &ledger_backup,
+    ] {
+        authorize_artifact(paths, path)?;
     }
+    let target_before = target.existed.then_some(target.old);
+    let ledger_before = ledger.existed.then_some(ledger.old);
+    check_file_state(target.path, target_before)?;
+    check_file_state(ledger.path, ledger_before)?;
+    check_file_state(&journal, None)?;
     let transaction = TransactionJournal {
-        schema_version: SCHEMA_VERSION,
+        schema_version: JOURNAL_VERSION,
         target_path: target.path.display().to_string(),
         ledger_path: ledger.path.display().to_string(),
         target_existed: target.existed,
@@ -328,28 +449,48 @@ fn transactional_write(target: FileCommit<'_>, ledger: FileCommit<'_>) -> Result
         ledger_backup: ledger_backup.display().to_string(),
         new_target_sha256: sha256(target.new),
         new_ledger_sha256: sha256(ledger.new),
+        old_target_sha256: Some(sha256(target.old)),
+        old_ledger_sha256: Some(sha256(ledger.old)),
     };
     let journal_payload = serde_json::to_vec_pretty(&transaction)?;
-    if let Err(error) = atomic_write(&journal, &journal_payload) {
-        cleanup_transaction(&journal, &target_backup, &ledger_backup);
+    atomic_write_checked(&target_backup, target.old, None)?;
+    if let Err(error) = atomic_write_checked(&ledger_backup, ledger.old, None) {
+        let _ = delete_checked(&target_backup, target.old);
         return Err(error);
     }
-    let result =
-        atomic_write(target.path, target.new).and_then(|_| atomic_write(ledger.path, ledger.new));
+    if let Err(error) = atomic_write_checked(&journal, &journal_payload, None) {
+        // Never remove a journal that another process created. Our own unique
+        // backups remain available if the filesystem outcome is uncertain.
+        return Err(error)
+            .context("could not publish translation journal; recovery backups preserved");
+    }
+    let result = (|| {
+        authorize_artifact(paths, target.path)?;
+        atomic_write_checked(target.path, target.new, target_before)?;
+        authorize_artifact(paths, ledger.path)?;
+        atomic_write_checked(ledger.path, ledger.new, ledger_before)
+    })();
     if let Err(error) = result {
-        let rollback = restore(target.path, target.existed, &target_backup)
-            .and_then(|_| restore(ledger.path, ledger.existed, &ledger_backup));
-        return match rollback {
-            Ok(()) => {
-                cleanup_transaction(&journal, &target_backup, &ledger_backup);
-                Err(error)
-            }
+        return match recover_transaction(paths, target.path, ledger.path) {
+            Ok(_) => Err(error),
             Err(rollback_error) => bail!(
                 "translation workflow commit failed ({error}); rollback failed ({rollback_error})"
             ),
         };
     }
-    cleanup_transaction(&journal, &target_backup, &ledger_backup);
+    // Successful pair commit remains successful even if journal cleanup fails.
+    // A later authorized operation can recognize and clean the committed pair.
+    if let Err(error) = cleanup_transaction(
+        paths,
+        &journal,
+        &journal_payload,
+        &target_backup,
+        target.old,
+        &ledger_backup,
+        ledger.old,
+    ) {
+        eprintln!("warning: translation commit completed; journal cleanup deferred: {error}");
+    }
     Ok(())
 }
 
@@ -365,7 +506,7 @@ fn same_path(left: &Path, right: &Path) -> bool {
 
 fn load_ledger(path: &Path) -> Result<(WorkflowLedger, Vec<u8>)> {
     let payload =
-        read_bounded(path, MAX_LEDGER_BYTES).with_context(|| path.display().to_string())?;
+        file_state(path, MAX_LEDGER_BYTES)?.context("translation workflow ledger missing")?;
     let ledger: WorkflowLedger =
         serde_json::from_slice(&payload).context("translation workflow ledger is invalid")?;
     if ledger.schema_version != SCHEMA_VERSION {
@@ -672,14 +813,12 @@ pub fn execute(paths: &Paths, kind: WorkflowKind, args: &Value) -> Result<Value>
         kind,
     );
     paths.require_read(&source_path)?;
-    if target_path.exists() {
-        paths.require_read(&target_path)?;
-    }
+    paths.require_read(&target_path)?;
     if action == "status" {
         paths.require_read(&ledger_path)?;
     } else {
-        paths.require_write(&target_path)?;
-        paths.require_write(&ledger_path)?;
+        authorize_artifact(paths, &target_path)?;
+        authorize_artifact(paths, &ledger_path)?;
     }
     if same_path(&source_path, &target_path)
         || same_path(&source_path, &ledger_path)
@@ -687,7 +826,36 @@ pub fn execute(paths: &Paths, kind: WorkflowKind, args: &Value) -> Result<Value>
     {
         bail!("translation workflow source, target, and ledger paths must be different")
     }
-    let recovered = recover_transaction(&target_path, &ledger_path)?;
+    let journal = journal_path(&ledger_path);
+    if [&source_path, &target_path, &ledger_path]
+        .iter()
+        .any(|p| same_path(p, &journal))
+    {
+        bail!("translation journal path overlaps an input file");
+    }
+    paths.require_read(&journal)?;
+    let has_journal = file_state(&journal, MAX_LEDGER_BYTES)?.is_some();
+    if action == "status" && has_journal {
+        return Err(crate::tool_error::user(
+            crate::tool_error::ToolErrorKind::InvalidInput,
+            "translation transaction recovery required; use an authorized start or commit_next; status is read-only",
+        ));
+    }
+    if action != "status" {
+        instructions::require_digest(
+            &[
+                source_path.clone(),
+                target_path.clone(),
+                ledger_path.clone(),
+            ],
+            args.get("instructions_digest").and_then(Value::as_str),
+        )?;
+    }
+    let recovered = if has_journal {
+        recover_transaction(paths, &target_path, &ledger_path)?
+    } else {
+        false
+    };
     let (source, source_payload, _) = read_document(&source_path, false)?;
     let (mut target, target_payload, target_existed) =
         read_document(&target_path, kind == WorkflowKind::Translation)?;
@@ -719,18 +887,15 @@ pub fn execute(paths: &Paths, kind: WorkflowKind, args: &Value) -> Result<Value>
         return Ok(result);
     }
 
-    instructions::require_digest(
-        &[
-            source_path.clone(),
-            target_path.clone(),
-            ledger_path.clone(),
-        ],
-        args.get("instructions_digest").and_then(Value::as_str),
-    )?;
     let (batch_lines, max_chars) = batch_limits(args);
     if action == "start" {
-        let mut ledger = if ledger_path.is_file() {
-            let (ledger, _) = load_ledger(&ledger_path)?;
+        let before_ledger = file_state(&ledger_path, MAX_LEDGER_BYTES)?;
+        let mut ledger = if let Some(bytes) = &before_ledger {
+            let ledger: WorkflowLedger =
+                serde_json::from_slice(bytes).context("translation workflow ledger is invalid")?;
+            if ledger.schema_version != SCHEMA_VERSION {
+                bail!("translation workflow ledger schema is not supported");
+            }
             validate_ledger(
                 &ledger,
                 kind,
@@ -767,7 +932,9 @@ pub fn execute(paths: &Paths, kind: WorkflowKind, args: &Value) -> Result<Value>
         {
             bail!("target file changed after the pending translation batch was returned")
         }
-        if ledger.pending.is_none() {
+        if ledger.pending.is_none()
+            && (before_ledger.is_none() || ledger.next_line <= ledger.total_lines)
+        {
             ledger.pending = make_pending(
                 &ledger,
                 &source,
@@ -778,7 +945,17 @@ pub fn execute(paths: &Paths, kind: WorkflowKind, args: &Value) -> Result<Value>
                 max_chars,
             );
             ledger.updated_at = now();
-            atomic_write(&ledger_path, &serialize_ledger(&ledger)?)?;
+            check_file_state(&source_path, Some(&source_payload))?;
+            check_file_state(
+                &target_path,
+                target_existed.then_some(target_payload.as_slice()),
+            )?;
+            authorize_artifact(paths, &ledger_path)?;
+            atomic_write_checked(
+                &ledger_path,
+                &serialize_ledger(&ledger)?,
+                before_ledger.as_deref(),
+            )?;
         }
         let mut result = pending_result(&ledger, &source, &target, &ledger_path);
         result
@@ -863,17 +1040,18 @@ pub fn execute(paths: &Paths, kind: WorkflowKind, args: &Value) -> Result<Value>
         max_chars,
     );
     let new_ledger = serialize_ledger(&ledger)?;
-    let (current_target, current_exists) = read_payload(&target_path, true)?;
-    if current_exists != target_existed
-        || current_target != target_payload
-        || read_bounded(&ledger_path, MAX_LEDGER_BYTES)? != old_ledger
-    {
-        bail!("translation workflow files changed during commit validation")
-    }
+    check_file_state(&source_path, Some(&source_payload))?;
+    check_file_state(
+        &target_path,
+        target_existed.then_some(target_payload.as_slice()),
+    )?;
+    check_file_state(&ledger_path, Some(&old_ledger))?;
     if target_existed && new_target == target_payload {
-        atomic_write(&ledger_path, &new_ledger)?;
+        authorize_artifact(paths, &ledger_path)?;
+        atomic_write_checked(&ledger_path, &new_ledger, Some(&old_ledger))?;
     } else {
         transactional_write(
+            paths,
             FileCommit {
                 path: &target_path,
                 old: &target_payload,
@@ -909,6 +1087,8 @@ pub fn execute(paths: &Paths, kind: WorkflowKind, args: &Value) -> Result<Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{config::PathRule, storage::atomic_write};
+    use std::fs;
 
     fn temp_paths() -> (PathBuf, Paths) {
         let root = std::env::temp_dir().join(format!(
@@ -963,35 +1143,193 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    fn journal_fixture(
+        root: &Path,
+        version: u32,
+        target_existed: bool,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let target = root.join("target.txt");
+        let ledger = root.join("ledger.json");
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let t = backup_path(&ledger, "target", &id);
+        let l = backup_path(&ledger, "ledger", &id);
+        let before = if target_existed {
+            b"old".as_slice()
+        } else {
+            b"".as_slice()
+        };
+        atomic_write(&t, before).unwrap();
+        atomic_write(&l, b"old-ledger").unwrap();
+        let transaction = TransactionJournal {
+            schema_version: version,
+            target_path: target.display().to_string(),
+            ledger_path: ledger.display().to_string(),
+            target_existed,
+            ledger_existed: true,
+            target_backup: t.display().to_string(),
+            ledger_backup: l.display().to_string(),
+            new_target_sha256: sha256(b"new"),
+            new_ledger_sha256: sha256(b"new-ledger"),
+            old_target_sha256: (version == JOURNAL_VERSION).then(|| sha256(before)),
+            old_ledger_sha256: (version == JOURNAL_VERSION).then(|| sha256(b"old-ledger")),
+        };
+        atomic_write(
+            &journal_path(&ledger),
+            &serde_json::to_vec(&transaction).unwrap(),
+        )
+        .unwrap();
+        (target, ledger, t, l)
+    }
+
     #[test]
-    fn failed_rollback_keeps_journal_and_backup_files() {
-        let (root, _paths) = temp_paths();
+    fn completed_start_does_not_rewrite_ledger() {
+        let (root, paths) = temp_paths();
+        let source = root.join("source.txt");
+        let target = root.join("target.txt");
+        fs::write(&source, b"one\n").unwrap();
+        let started = execute(
+            &paths,
+            WorkflowKind::Translation,
+            &json!({"action":"start","source_path":source,"target_path":target}),
+        )
+        .unwrap();
+        let result = execute(
+            &paths,
+            WorkflowKind::Translation,
+            &json!({"action":"commit_next","source_path":source,"target_path":target,
+            "batch_id":started["pending"]["batch_id"],"translations":[{"line":1,"text":"one"}]}),
+        )
+        .unwrap();
+        assert_eq!(result["done"], true);
+        let ledger_path = PathBuf::from(result["ledger_path"].as_str().unwrap());
+        let (mut ledger, _) = load_ledger(&ledger_path).unwrap();
+        ledger.updated_at = 1;
+        let bytes = serialize_ledger(&ledger).unwrap();
+        atomic_write(&ledger_path, &bytes).unwrap();
+        assert_eq!(
+            execute(
+                &paths,
+                WorkflowKind::Translation,
+                &json!({"action":"start","source_path":source,"target_path":target})
+            )
+            .unwrap()["done"],
+            true
+        );
+        assert_eq!(fs::read(ledger_path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_ledger_preflight_never_creates_journal_or_mutates_target() {
+        let (root, paths) = temp_paths();
         let target = root.join("target.txt");
         let ledger = root.join("ledger.json");
         fs::write(&target, b"old").unwrap();
         fs::create_dir(&ledger).unwrap();
-        let error = transactional_write(
-            FileCommit {
-                path: &target,
-                old: b"old",
-                existed: true,
-                new: b"new",
-            },
-            FileCommit {
-                path: &ledger,
-                old: b"old-ledger",
-                existed: true,
-                new: b"new-ledger",
-            },
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("rollback failed"));
-        let journal = journal_path(&ledger);
-        let record: TransactionJournal =
-            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
-        assert_eq!(fs::read(&record.target_backup).unwrap(), b"old");
-        assert_eq!(fs::read(&record.ledger_backup).unwrap(), b"old-ledger");
+        assert!(
+            transactional_write(
+                &paths,
+                FileCommit {
+                    path: &target,
+                    old: b"old",
+                    existed: true,
+                    new: b"new"
+                },
+                FileCommit {
+                    path: &ledger,
+                    old: b"old-ledger",
+                    existed: true,
+                    new: b"new-ledger"
+                },
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(!journal_path(&ledger).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_conflict_and_corrupt_backup_leave_both_files_and_journal_untouched() {
+        let (root, paths) = temp_paths();
+        let (target, ledger, t, l) = journal_fixture(&root, JOURNAL_VERSION, true);
+        fs::write(&target, b"new").unwrap();
+        fs::write(&ledger, b"external").unwrap();
+        assert!(recover_transaction(&paths, &target, &ledger).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read(&ledger).unwrap(), b"external");
+        assert!(t.exists() && l.exists() && journal_path(&ledger).exists());
+        fs::write(&ledger, b"old-ledger").unwrap();
+        fs::write(&t, b"corrupt").unwrap();
+        assert!(recover_transaction(&paths, &target, &ledger).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(journal_path(&ledger).exists());
+        fs::write(&t, b"old").unwrap();
+        assert!(recover_transaction(&paths, &target, &ledger).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(!journal_path(&ledger).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_checks_artifact_permissions_and_status_is_read_only() {
+        let (root, paths) = temp_paths();
+        let (target, ledger, t, l) = journal_fixture(&root, JOURNAL_VERSION, true);
+        let source = root.join("source.txt");
+        fs::write(&source, b"source").unwrap();
+        fs::write(&target, b"new").unwrap();
+        fs::write(&ledger, b"old-ledger").unwrap();
+        let args = json!({"action":"status","source_path":source,"target_path":target,"ledger_path":ledger});
+        assert!(
+            execute(&paths, WorkflowKind::Translation, &args)
+                .unwrap_err()
+                .to_string()
+                .contains("status is read-only")
+        );
+        let restricted = Paths::new_with_rules(
+            root.clone(),
+            &root,
+            root.join("restricted-state"),
+            vec![PathRule {
+                path: t.clone(),
+                read: true,
+                write: false,
+            }],
+        );
+        assert!(recover_transaction(&restricted, &target, &ledger).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(t.exists() && l.exists() && journal_path(&ledger).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_handles_missing_before_and_committed_pair_without_rewriting() {
+        let (root, paths) = temp_paths();
+        let (target, ledger, _, _) = journal_fixture(&root, JOURNAL_VERSION, false);
+        fs::write(&target, b"new").unwrap();
+        fs::write(&ledger, b"old-ledger").unwrap();
+        assert!(recover_transaction(&paths, &target, &ledger).unwrap());
+        assert!(!target.exists());
+        let (target, ledger, _, _) = journal_fixture(&root, JOURNAL_VERSION, false);
+        fs::write(&target, b"new").unwrap();
+        fs::write(&ledger, b"new-ledger").unwrap();
+        assert!(recover_transaction(&paths, &target, &ledger).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read(&ledger).unwrap(), b"new-ledger");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn legacy_incomplete_journal_is_preserved_but_committed_pair_can_be_cleaned() {
+        let (root, paths) = temp_paths();
+        let (target, ledger, t, l) = journal_fixture(&root, SCHEMA_VERSION, true);
+        fs::write(&target, b"new").unwrap();
+        fs::write(&ledger, b"old-ledger").unwrap();
+        assert!(recover_transaction(&paths, &target, &ledger).is_err());
+        assert!(t.exists() && l.exists() && journal_path(&ledger).exists());
+        fs::write(&ledger, b"new-ledger").unwrap();
+        assert!(recover_transaction(&paths, &target, &ledger).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1078,13 +1416,13 @@ mod tests {
         let ledger = root.join("ledger.json");
         atomic_write(&target, b"old target\n").unwrap();
         atomic_write(&ledger, b"old ledger\n").unwrap();
-        let id = "recovery";
+        let id = "0123456789abcdef0123456789abcdef";
         let target_backup = backup_path(&ledger, "target", id);
         let ledger_backup = backup_path(&ledger, "ledger", id);
         atomic_write(&target_backup, b"old target\n").unwrap();
         atomic_write(&ledger_backup, b"old ledger\n").unwrap();
         let transaction = TransactionJournal {
-            schema_version: SCHEMA_VERSION,
+            schema_version: JOURNAL_VERSION,
             target_path: target.display().to_string(),
             ledger_path: ledger.display().to_string(),
             target_existed: true,
@@ -1093,6 +1431,8 @@ mod tests {
             ledger_backup: ledger_backup.display().to_string(),
             new_target_sha256: sha256(b"new target\n"),
             new_ledger_sha256: sha256(b"new ledger\n"),
+            old_target_sha256: Some(sha256(b"old target\n")),
+            old_ledger_sha256: Some(sha256(b"old ledger\n")),
         };
         atomic_write(
             &journal_path(&ledger),
@@ -1100,7 +1440,7 @@ mod tests {
         )
         .unwrap();
         atomic_write(&target, b"new target\n").unwrap();
-        assert!(recover_transaction(&target, &ledger).unwrap());
+        assert!(recover_transaction(&paths, &target, &ledger).unwrap());
         assert_eq!(fs::read(&target).unwrap(), b"old target\n");
         assert_eq!(fs::read(&ledger).unwrap(), b"old ledger\n");
         assert!(!journal_path(&ledger).exists());

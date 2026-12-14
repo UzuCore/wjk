@@ -607,6 +607,48 @@ async def exercise_compact(server: Server, expected_version: str) -> None:
                 assert translation.structured_content["done"] is True
                 assert translation_target.read_text(encoding="utf-8") == "하나\n둘\n셋\n"
 
+                # Simulate a process interruption after the target changed but
+                # before its ledger was committed. Status must never restore
+                # files, and an unrelated external edit must block recovery.
+                ledger_path = Path(translation.structured_content["ledger_path"])
+                old_target = translation_target.read_bytes()
+                old_ledger = ledger_path.read_bytes()
+                new_target = b"partial transaction\n"
+                new_ledger = b"new ledger fixture\n"
+                txn_id = "0123456789abcdef0123456789abcdef"
+                target_backup = Path(f"{ledger_path}.target.{txn_id}.bak")
+                ledger_backup = Path(f"{ledger_path}.ledger.{txn_id}.bak")
+                journal = Path(f"{ledger_path}.txn")
+                target_backup.write_bytes(old_target)
+                ledger_backup.write_bytes(old_ledger)
+                journal.write_text(json.dumps({
+                    "schema_version": 2, "target_path": str(translation_target),
+                    "ledger_path": str(ledger_path), "target_existed": True, "ledger_existed": True,
+                    "target_backup": str(target_backup), "ledger_backup": str(ledger_backup),
+                    "old_target_sha256": hashlib.sha256(old_target).hexdigest(),
+                    "old_ledger_sha256": hashlib.sha256(old_ledger).hexdigest(),
+                    "new_target_sha256": hashlib.sha256(new_target).hexdigest(),
+                    "new_ledger_sha256": hashlib.sha256(new_ledger).hexdigest(),
+                }), encoding="utf-8")
+                translation_target.write_bytes(new_target)
+                ledger_path.write_bytes(b"external ledger change")
+                recovery_args = {"source_path": str(translation_source), "target_path": str(translation_target),
+                                 "ledger_path": str(ledger_path), "instructions_digest": digest}
+                status = await session.call_tool("translation_batch", {**recovery_args, "action": "status"})
+                assert status.is_error and translation_target.read_bytes() == new_target
+                conflict = await session.call_tool("translation_batch", {**recovery_args, "action": "start"})
+                assert conflict.is_error and journal.exists() and target_backup.exists() and ledger_backup.exists()
+                assert translation_target.read_bytes() == new_target
+                assert ledger_path.read_bytes() == b"external ledger change"
+                ledger_path.write_bytes(old_ledger)
+                recovered = await session.call_tool("translation_batch", {**recovery_args, "action": "start"})
+                assert not recovered.is_error, recovered
+                assert recovered.structured_content["recovered_transaction"] is True
+                assert translation_target.read_bytes() == old_target
+                assert ledger_path.read_bytes() == old_ledger
+                assert not journal.exists() and not target_backup.exists() and not ledger_backup.exists()
+                print("Translation journal PASS: read-only status, external conflict preservation, checked recovery")
+
                 review = await session.call_tool(
                     "translation_review_batch",
                     {

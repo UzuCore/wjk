@@ -22,7 +22,25 @@ const TTL: Duration = Duration::from_secs(120);
 
 type Sender = mpsc::Sender<Result<Bytes, Infallible>>;
 type Receiver = mpsc::Receiver<Result<Bytes, Infallible>>;
-pub type Lease = Arc<AtomicBool>;
+pub type Lease = Arc<StreamLease>;
+pub struct StreamLease {
+    active: AtomicBool,
+    invalidated: AtomicBool,
+}
+impl StreamLease {
+    fn new() -> Lease {
+        Arc::new(Self {
+            active: AtomicBool::new(true),
+            invalidated: AtomicBool::new(false),
+        })
+    }
+    fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+}
 
 pub struct ReplayBody {
     receiver: ReceiverStream<Result<Bytes, Infallible>>,
@@ -39,11 +57,19 @@ impl ReplayBody {
 impl Stream for ReplayBody {
     type Item = Result<Bytes, Infallible>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.invalidated.load(Ordering::Acquire))
+        {
+            self.receiver.close();
+            return Poll::Ready(None);
+        }
         let result = Pin::new(&mut self.receiver).poll_next(cx);
         if matches!(result, Poll::Ready(None))
             && let Some(lease) = &self.lease
         {
-            lease.store(false, Ordering::Release);
+            lease.active.store(false, Ordering::Release);
         }
         result
     }
@@ -51,7 +77,7 @@ impl Stream for ReplayBody {
 impl Drop for ReplayBody {
     fn drop(&mut self) {
         if let Some(lease) = &self.lease {
-            lease.store(false, Ordering::Release);
+            lease.active.store(false, Ordering::Release);
         }
     }
 }
@@ -71,8 +97,11 @@ struct Inner {
     bytes: usize,
 }
 impl Inner {
-    fn remove(&mut self, id: &str) {
+    fn remove(&mut self, id: &str, invalidate: bool) {
         if let Some(row) = self.rows.remove(id) {
+            if invalidate {
+                row.active.invalidate();
+            }
             self.bytes -= row.terminal.as_ref().map_or(0, Bytes::len);
         }
     }
@@ -80,22 +109,26 @@ impl Inner {
         let expired: Vec<_> = self
             .rows
             .iter()
-            .filter(|(_, row)| row.completed.is_some_and(|at| at.elapsed() >= TTL))
+            .filter(|(_, row)| {
+                !row.active.is_active() && row.completed.is_some_and(|at| at.elapsed() >= TTL)
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
-            self.remove(&id);
+            self.remove(&id, false);
         }
     }
     fn evict_terminal(&mut self, except: Option<&str>) -> bool {
         let id = self
             .rows
             .iter()
-            .filter(|(id, row)| Some(id.as_str()) != except && row.completed.is_some())
+            .filter(|(id, row)| {
+                Some(id.as_str()) != except && row.completed.is_some() && !row.active.is_active()
+            })
             .min_by_key(|(_, row)| row.completed)
             .map(|(id, _)| id.clone());
         if let Some(id) = id {
-            self.remove(&id);
+            self.remove(&id, false);
             true
         } else {
             false
@@ -137,7 +170,7 @@ impl ReplayStore {
         sender
             .try_send(Ok(Bytes::from(format!("id: {id}:0\ndata:\n\n"))))
             .ok()?;
-        let lease = Arc::new(AtomicBool::new(true));
+        let lease = StreamLease::new();
         inner.rows.insert(
             id.clone(),
             Entry {
@@ -156,7 +189,7 @@ impl ReplayStore {
     pub fn finish(&self, id: &str, response: Option<Bytes>) {
         let mut inner = self.inner.lock();
         let Some(response) = response else {
-            inner.remove(id);
+            inner.remove(id, true);
             return;
         };
         let Some(row) = inner.rows.get_mut(id) else {
@@ -168,13 +201,14 @@ impl ReplayStore {
         if let Some(sender) = row.sender.take() {
             let _ = sender.try_send(Ok(event.clone()));
         }
+        // Keep the lease even when the terminal body cannot be cached. A
+        // subsequent close/revoke must still invalidate a queued response.
+        row.completed = Some(Instant::now());
         if event.len() > MAX_BYTES {
-            inner.remove(id);
             return;
         }
         while inner.bytes.saturating_add(event.len()) > MAX_BYTES {
             if !inner.evict_terminal(Some(id)) {
-                inner.remove(id);
                 return;
             }
         }
@@ -205,11 +239,10 @@ impl ReplayStore {
         if row.session != session || row.owner != owner {
             return Err(ResumeError::Missing);
         }
-        if row.active.load(Ordering::Acquire) && row.sender.as_ref().is_none_or(|s| !s.is_closed())
-        {
+        if row.active.is_active() && row.sender.as_ref().is_none_or(|s| !s.is_closed()) {
             return Err(ResumeError::Conflict);
         }
-        let lease = Arc::new(AtomicBool::new(true));
+        let lease = StreamLease::new();
         if offset == "1" {
             if row.completed.is_none() {
                 return Err(ResumeError::Missing);
@@ -218,6 +251,8 @@ impl ReplayStore {
             sender
                 .try_send(Ok(event.clone()))
                 .map_err(|_| ResumeError::Conflict)?;
+        } else if row.completed.is_some() {
+            return Err(ResumeError::Missing);
         } else {
             row.sender = Some(sender);
         }
@@ -234,7 +269,7 @@ impl ReplayStore {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            inner.remove(&id);
+            inner.remove(&id, true);
         }
     }
     pub fn remove_session(&self, session: &str) {
@@ -272,7 +307,7 @@ mod tests {
             Err(ResumeError::Conflict)
         ));
         drop(receiver);
-        lease.store(false, Ordering::Release);
+        lease.active.store(false, Ordering::Release);
         let (sender, mut receiver) = mpsc::channel(2);
         let next = store.resume("a", "owner", &cursor, sender).unwrap();
         store.finish(
@@ -282,11 +317,11 @@ mod tests {
         let event = receiver.try_recv().unwrap().unwrap();
         assert!(event.starts_with(format!("id: {id}:1\n").as_bytes()));
         drop(receiver);
-        next.store(false, Ordering::Release);
+        next.active.store(false, Ordering::Release);
         let (sender, mut receiver) = mpsc::channel(2);
         let next = store.resume("a", "owner", &cursor, sender).unwrap();
         assert_eq!(receiver.try_recv().unwrap().unwrap(), event);
-        next.store(false, Ordering::Release);
+        next.active.store(false, Ordering::Release);
         let (sender, mut receiver) = mpsc::channel(2);
         store
             .resume("a", "owner", &format!("{id}:1"), sender)
@@ -294,6 +329,22 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         store.remove_owner("owner");
         assert!(store.inner.lock().rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn revoked_stream_cannot_deliver_already_buffered_response() {
+        use tokio_stream::StreamExt;
+        let store = ReplayStore::default();
+        let (sender, receiver) = mpsc::channel(2);
+        let (id, lease) = store.reserve("a", "owner", "1", sender).unwrap();
+        let mut body = ReplayBody::new(receiver, Some(lease));
+        assert!(body.next().await.is_some());
+        store.finish(
+            &id,
+            Some(Bytes::from_static(b"event: message\ndata: private\n\n")),
+        );
+        store.remove_owner("owner");
+        assert!(body.next().await.is_none());
     }
 
     #[test]

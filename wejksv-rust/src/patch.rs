@@ -2,7 +2,7 @@ use crate::{
     storage::{atomic_write_checked, check_file_state, delete_checked, file_state},
     tools::{MAX_TEXT_BYTES, Paths},
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -346,7 +346,16 @@ pub(crate) fn affected_paths(paths: &Paths, patch: &str) -> Result<Vec<PathBuf>>
 
 pub type PatchHistory = Vec<(PathBuf, Option<Vec<u8>>, Option<Vec<u8>>)>;
 type AppliedChange<'a> = (&'a Path, Option<&'a [u8]>, Option<&'a [u8]>);
-pub fn apply(paths: &Paths, patch: &str, digest: Option<&str>) -> Result<(Value, PatchHistory)> {
+pub type ExpectedFiles<'a> = (
+    &'a Path,
+    &'a std::collections::BTreeMap<PathBuf, Option<String>>,
+);
+pub fn apply(
+    paths: &Paths,
+    patch: &str,
+    digest: Option<&str>,
+    expected: Option<ExpectedFiles<'_>>,
+) -> Result<(Value, PatchHistory)> {
     let ops = parse(patch)?;
     let affected: Vec<PathBuf> = ops
         .iter()
@@ -363,6 +372,27 @@ pub fn apply(paths: &Paths, patch: &str, digest: Option<&str>) -> Result<(Value,
         .collect::<Vec<_>>();
     paths.require_context(&references, &affected, digest)?;
     let changes = plan(paths, &ops)?;
+    if let Some((root, expected)) = expected {
+        // Bind the actual patch plan, not a previous read, to inspected hashes.
+        for c in &changes {
+            let source =
+                paths.scoped_path(root, c.source.to_str().context("invalid workflow path")?)?;
+            let hash = c
+                .original
+                .as_ref()
+                .map(|bytes| crate::storage::sha256(bytes));
+            if expected.get(&source) != Some(&hash) {
+                bail!("target changed after inspection: {}", c.source.display());
+            }
+            if let Some(destination) = &c.destination {
+                let target = paths
+                    .scoped_path(root, destination.to_str().context("invalid workflow path")?)?;
+                if expected.get(&target) != Some(&None) {
+                    bail!("patch destination changed after inspection");
+                }
+            }
+        }
+    }
     for c in &changes {
         check_file_state(&c.source, c.original.as_deref())?;
         if let Some(d) = &c.destination {
@@ -497,6 +527,7 @@ mod tests {
         let error = apply(
             &paths,
             "*** Begin Patch\n*** Update File: readonly.txt\n@@\n-before\n+after\n*** End Patch",
+            None,
             None,
         )
         .unwrap_err()

@@ -708,6 +708,15 @@ impl Paths {
                 format!("Path is not a file: {}", target.display()),
             ));
         }
+        #[cfg(windows)]
+        let payload = if self.path_rules.is_empty() {
+            read_bounded(&target, MAX_TEXT_BYTES)?
+        } else {
+            crate::storage::read_bounded_validated(&target, MAX_TEXT_BYTES, |opened| {
+                self.require_read(opened)
+            })?
+        };
+        #[cfg(not(windows))]
         let payload = read_bounded(&target, MAX_TEXT_BYTES)?;
         if payload.iter().take(8192).any(|b| *b == 0) {
             bail!("Binary files are not returned as text")
@@ -1191,11 +1200,19 @@ impl Paths {
         )
     }
     pub fn apply_patch(&self, patch: &str, digest: Option<&str>) -> Result<Value> {
+        self.apply_patch_expected(patch, digest, None)
+    }
+    pub(crate) fn apply_patch_expected(
+        &self,
+        patch: &str,
+        digest: Option<&str>,
+        expected: Option<crate::patch::ExpectedFiles<'_>>,
+    ) -> Result<Value> {
         let affected = crate::patch::affected_paths(self, patch)?;
         for path in &affected {
             self.require_write(path)?;
         }
-        let (mut result, history) = crate::patch::apply(self, patch, digest)?;
+        let (mut result, history) = crate::patch::apply(self, patch, digest, expected)?;
         let undo_id = self.edits.record(history);
         let undo_available = undo_id.is_some();
         let object = result.as_object_mut().unwrap();
@@ -1717,16 +1734,118 @@ fn move_path_data(source: &Path, destination: &Path) -> Result<Option<String>> {
         #[cfg(windows)]
         Err(error) if error.raw_os_error() == Some(17) => {
             let stage = CopyStage::new(source, destination)?;
-            publish_new_path(&stage.payload, destination)?;
-            if let Err(error) = remove_path(source) {
-                return Ok(Some(format!(
-                    "copy completed; source cleanup failed: {error}; destination kept"
-                )));
+            let manifest = tree_manifest(&stage.payload)?;
+            // Verify the copied tree before publishing. A changed source stays
+            // untouched and the caller can restore its previous destination.
+            if tree_manifest(source)? != manifest {
+                bail!("source changed while copying across volumes");
             }
-            Ok(None)
+            publish_new_path(&stage.payload, destination)?;
+            // Never recursively delete the original public path after a long
+            // copy. Move it to a unique sibling and verify both complete trees.
+            match finish_cross_volume_move(source, destination, &manifest) {
+                Ok(()) => Ok(None),
+                Err(error) => Ok(Some(format!(
+                    "copy completed; source cleanup deferred: {error}; destination kept"
+                ))),
+            }
         }
         Err(error) => Err(error.into()),
     }
+}
+
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+enum TreeImage {
+    Directory,
+    File { size: u64, hash: String },
+}
+
+#[cfg(windows)]
+type TreeManifest = std::collections::BTreeMap<PathBuf, TreeImage>;
+
+#[cfg(windows)]
+fn tree_manifest(root: &Path) -> Result<TreeManifest> {
+    let mut entries = TreeManifest::new();
+    let mut pending = vec![root.to_path_buf()];
+    let mut path_bytes = 0usize;
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path)?;
+        if is_reparse(&meta) {
+            bail!("tree contains a reparse point: {}", path.display());
+        }
+        let relative = path.strip_prefix(root)?.to_path_buf();
+        path_bytes = path_bytes.saturating_add(relative.as_os_str().len());
+        if entries.len() >= 200_000 || path_bytes > 32 * 1024 * 1024 {
+            bail!("cross-volume verification manifest exceeds safety limit");
+        }
+        let image = if meta.is_dir() {
+            for child in fs::read_dir(&path)? {
+                if pending.len() + entries.len() >= 200_000 {
+                    bail!("cross-volume verification manifest exceeds entry limit");
+                }
+                pending.push(child?.path());
+            }
+            TreeImage::Directory
+        } else if meta.is_file() {
+            let hash = crate::storage::sha256_file(&path)?;
+            let after = fs::symlink_metadata(&path)?;
+            if !after.is_file()
+                || is_reparse(&after)
+                || after.len() != meta.len()
+                || after.modified()? != meta.modified()?
+            {
+                bail!(
+                    "source changed during cross-volume verification: {}",
+                    path.display()
+                );
+            }
+            TreeImage::File {
+                size: meta.len(),
+                hash,
+            }
+        } else {
+            bail!("unsupported cross-volume source");
+        };
+        entries.insert(relative, image);
+    }
+    Ok(entries)
+}
+
+#[cfg(windows)]
+fn finish_cross_volume_move(
+    source: &Path,
+    destination: &Path,
+    expected: &TreeManifest,
+) -> Result<()> {
+    if &tree_manifest(source)? != expected || &tree_manifest(destination)? != expected {
+        bail!("source or destination changed; original source retained");
+    }
+    let quarantine = source.with_file_name(format!(".webjk-move-{}", Uuid::new_v4().simple()));
+    publish_new_path(source, &quarantine)?;
+    let verified = (|| -> Result<()> {
+        if &tree_manifest(&quarantine)? != expected || &tree_manifest(destination)? != expected {
+            bail!("source or destination changed during cleanup");
+        }
+        Ok(())
+    })();
+    if let Err(error) = verified {
+        // Do not overwrite a newly recreated source. The quarantine is a
+        // complete retained source in that case.
+        match publish_new_path(&quarantine, source) {
+            Ok(()) => return Err(error).context("original source restored"),
+            Err(restore) => bail!(
+                "{error}; source preserved at {} (restore conflict: {restore})",
+                quarantine.display()
+            ),
+        }
+    }
+    remove_path(&quarantine).with_context(|| {
+        format!(
+            "source cleanup incomplete; remaining data preserved at {}",
+            quarantine.display()
+        )
+    })
 }
 fn is_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -2078,6 +2197,31 @@ mod tests {
         let artifact = PathBuf::from(result["stdout_artifact_path"].as_str().unwrap());
         assert!(artifact.is_file());
         assert_eq!(fs::read_to_string(&artifact)?.chars().count(), 1500);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cross_volume_cleanup_preserves_source_if_either_tree_changed() -> Result<()> {
+        let root = env::temp_dir().join(format!("webjk-move-drift-{}", Uuid::new_v4()));
+        let source = root.join("source");
+        let dest = root.join("dest");
+        fs::create_dir_all(&source)?;
+        fs::write(source.join("file"), b"before")?;
+        copy_path_data(&source, &dest)?;
+        let expected = tree_manifest(&dest)?;
+        fs::write(source.join("file"), b"external")?;
+        assert!(finish_cross_volume_move(&source, &dest, &expected).is_err());
+        assert_eq!(fs::read(source.join("file"))?, b"external");
+        fs::write(source.join("file"), b"before")?;
+        fs::write(dest.join("file"), b"external")?;
+        assert!(finish_cross_volume_move(&source, &dest, &expected).is_err());
+        assert!(source.exists());
+        fs::write(dest.join("file"), b"before")?;
+        finish_cross_volume_move(&source, &dest, &expected)?;
+        assert!(!source.exists());
+        assert_eq!(fs::read(dest.join("file"))?, b"before");
         fs::remove_dir_all(root)?;
         Ok(())
     }
