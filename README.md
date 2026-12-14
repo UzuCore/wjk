@@ -1,6 +1,13 @@
 # 웹쫀쿠 (webjku / wejksv)
 
-### 현재 버전: 0.9.37
+### 현재 버전: 0.9.38
+
+- 선택형 검증 계획: 기존 workflow_inspect의 기본 legacy 모드는 유지합니다. verification_mode=reviewed는 변경 대상의 가장 가까운 프로젝트 manifest를 기준으로 test/check/lint/build 후보와 실행 cwd, 대상 매핑, 알려진 설정 파일 해시 및 미매핑 대상을 반환합니다. verification_kinds 및 verification_timeout_seconds(1~300초/단계)를 선택할 수 있습니다. 최대 8단계, 대상의 상위 디렉터리만 탐색하며 임의의 스크립트 본문을 명령으로 받지 않습니다.
+- workflow_apply는 reviewed 모드에서 verify=true일 때 반환된 verification_plan.plan_sha256을 approved_plan_sha256으로 정확하게 전달해야 합니다. 검증 계획, 대상 및 AGENTS.md 변경을 검사하고, 알려진 명령/설정/지침 파일을 같은 패치로 수정하는 자동 검증을 거절합니다. 해당 변경은 verify=false로 분리 후 명령을 다시 검토하십시오. 검증 전후 알려진 입력 및 대상 파일 해시를 확인하고 실패하면 가드된 undo를 시도합니다. 검사 대상 밖의 테스트/빌드 부작용은 롤백하지 않으며 외부 변경은 덮어쓰지 않습니다. 모든 스크립트·의존성을 해시하는 샌드박스가 아닙니다.
+- workflow_inspect(action=status, workflow_id=...)는 패치 적용/검증/롤백 및 단계별 종료코드·시간·출력 크기 등의 영속 기록을 실행 중에도 확인합니다. include_plan/include_output은 선택 사항이며 출력은 제한된 발췌입니다. action=list는 소유자별 최근 기록을 프로젝트별로 조회하고 cursor/expected_listing_sha256으로 이어갑니다. 변경된 목록은 다시 조회하십시오. 서버 재시작 후 pending은 interrupted로 보고하며 자동 명령 재실행이나 자동 복구를 하지 않습니다. 기록과 undo_id를 검토한 뒤 명시적 복구를 선택하십시오.
+- AGENTS.md 검증: 길이/수정시각만으로 캐시 적중을 판단하던 방식 대신 실제 열린 파일의 내용을 매번 확인합니다. 같은 깊이의 여러 지침은 결정적인 순서로 처리하고, 반환 텍스트는 기존 128KiB 한도를 유지하면서 해시는 전체 내용(파일당 2MiB, 총 8MiB, 최대 128개)을 포함합니다. 한도 초과는 명시적으로 거절합니다. 이전 버전에서 여러 지침의 순서가 달랐거나 잘린 내용을 해시한 작업은 재검사가 필요할 수 있습니다. workflow 대상 해시는 스트리밍 처리합니다.
+- Compact 16개와 Full 35개, WinForms 화면과 기존 설정 및 도구 이름을 유지합니다. 신규 외부 의존성은 없습니다.
+- 작업공간/지침 조회와 변경 승인에서 실제 AGENTS.md 파일의 경로 접근 정책을 확인합니다. 기본 경로의 지침 접근이 정책으로 거절되면 초기 MCP 연결은 유지하되 해당 지침은 전송하지 않습니다.
 
 - Compact 16개 도구와 기존 Full 27개 호환 도구를 유지하고, Full에 전문 조회 도구 8개를 추가하여 총 35개를 제공합니다: `repo_map`, `repo_symbols`, `project_profile`, `detect_test_commands`, `git_status`, `git_diff`, `file_info`, `workspace_doctor`. 두 모드에서 모두 `read_text_files`의 동일한 kind로 혼합 일괄 조회할 수 있습니다. 기존 클라이언트의 스키마 갱신은 재접속 후 수행합니다.
 - 프로젝트 분석은 언어·manifest·파일 표본을 읽기 전용으로 조회하며, 선언 이름/언어 필터 및 중첩 프로젝트의 test/build/check/lint 후보를 지원합니다. `analysis_include_commands=true`는 개요와 명령 후보를 한 번에 수집합니다. package.json의 알려진 스크립트 이름만 확인하고 스크립트 본문을 반환하거나 실행하지 않습니다. 탐지 결과는 검토용 후보이며 AST/LSP 분석 또는 설치된 검증 환경의 보증이 아닙니다.

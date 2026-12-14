@@ -610,7 +610,20 @@ async fn dispatch(
     ctx.check(state)?;
     match method {
         "initialize" => {
-            let base = instructions::context(std::slice::from_ref(&state.paths.base))?;
+            let base = match state.paths.require_read(&state.paths.base).and_then(|_| {
+                state
+                    .paths
+                    .instruction_context(std::slice::from_ref(&state.paths.base))
+            }) {
+                Ok(value) => value,
+                Err(error)
+                    if crate::tool_error::kind(&error)
+                        == Some(crate::tool_error::ToolErrorKind::InvalidInput) =>
+                {
+                    json!({"found":false})
+                }
+                Err(error) => return Err(error),
+            };
             let mut text = instructions::authority(&state.tool_mode)?;
             if base["found"].as_bool() == Some(true) {
                 let rendered = base["files"]
@@ -1025,7 +1038,7 @@ fn tool_output_schema(name: &str) -> Value {
             ],
         ),
         "read_text_file" => read_result,
-        "workflow_inspect" => output_obj(
+        "workflow_inspect" => json!({"type":"object","anyOf":[output_obj(
             json!({
                 "status":{"type":"string","const":"READY"},
                 "workflow_id":{"type":"string"},"root":{"type":"string"},
@@ -1044,7 +1057,16 @@ fn tool_output_schema(name: &str) -> Value {
                 "evidence",
                 "expires_in_seconds",
             ],
-        ),
+        ),output_obj(json!({
+            "workflow_id":{"type":"string"},"root":{"type":"string"},"status":{"type":"string"},
+            "durable_status":{"type":"string"},"phase":{"type":"string"},"active":{"type":"boolean"},
+            "expired":{"type":"boolean"},"finished":{"type":"boolean"},"total_steps":{"type":"integer"},
+            "completed_steps":{"type":"integer"},"verification_steps":{"type":"array","items":{"type":"object"}},
+            "requires_review":{"type":"boolean"}
+        }),&["workflow_id","root","status","phase","active","total_steps","completed_steps","verification_steps","requires_review","finished"]),
+        output_obj(json!({"workflows":{"type":"array","items":{"type":"object"}},"listing_sha256":{"type":"string"},
+            "next_cursor":output_nullable("integer"),"truncated":{"type":"boolean"},"read_only":{"type":"boolean"}}),
+            &["workflows","listing_sha256","next_cursor","truncated","read_only"])]}),
         "workflow_apply" => output_obj(
             json!({
                 "status":{"type":"string"},"workflow_id":{"type":"string"},
@@ -1449,23 +1471,34 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     all.push(descriptor("read_text_files",&format!("Batch up to {} independent read-only operations. Default kind=read; supports search/list/changes/instructions/project, repo_map/repo_symbols/project_profile/detect_test_commands, git_status/git_diff/file_info/workspace_doctor. Shared output budget; results remain in request order. Prefer one mixed batch for independent work.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(mixed_properties,&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
     all.push(descriptor(
         "workflow_inspect",
-        "First pulse: snapshot declared target hashes and applicable instructions, gather bounded evidence, and choose language-aware verification commands. No project files are changed.",
+        "First pulse: snapshot declared target hashes and instructions. Default legacy detection is unchanged; verification_mode=reviewed maps changed files to nearest projects and returns a plan requiring its approval hash. action=status with workflow_id reads durable progress without waiting for verification; optionally include_plan or include_output. action=list finds owned recent records, optionally by project path; pass expected_listing_sha256 with cursor. No project files are changed.",
         obj(json!({
+            "action":{"type":"string","enum":["inspect","status","list"],"default":"inspect"},
+            "workflow_id":{"type":"string","minLength":8,"maxLength":80},
+            "include_plan":{"type":"boolean","default":false},
+            "include_output":{"type":"boolean","default":false},
+            "cursor":{"type":"integer","minimum":0,"maximum":2048,"default":0},
+            "max_entries":{"type":"integer","minimum":1,"maximum":100,"default":20},
+            "expected_listing_sha256":{"type":"string","minLength":64,"maxLength":64},
             "path":nullable("string",Value::Null),
             "changed_paths":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"string","minLength":1}},
             "read_paths":{"type":"array","maxItems":20,"items":{"type":"string","minLength":1}},
-            "max_total_chars":{"type":"integer","default":40000,"minimum":1000,"maximum":100000}
-        }),&["changed_paths"]),
+            "max_total_chars":{"type":"integer","default":40000,"minimum":1000,"maximum":100000},
+            "verification_mode":{"type":"string","enum":["legacy","reviewed"],"default":"legacy"},
+            "verification_kinds":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","enum":["test","check","lint","build"]}},
+            "verification_timeout_seconds":{"type":"integer","minimum":1,"maximum":300}
+        }),&[]),
         ro.clone(),
     ));
     all.push(descriptor(
         "workflow_apply",
-        "Second pulse: reject instruction or file drift, apply only the inspected targets once, run detected verification, and roll back automatically on verification failure.",
+        "Second pulse: reject instruction or file drift, apply only inspected targets once, run verification and attempt guarded rollback on failure. Reviewed mode requires approved_plan_sha256 from the reviewed plan when verify=true. Do not retry an interrupted pending effect; inspect status.",
         obj(json!({
             "workflow_id":{"type":"string","minLength":8,"maxLength":80},
             "request_id":{"type":"string","minLength":8,"maxLength":80},
             "patch":{"type":"string"},
-            "verify":{"type":"boolean","default":true}
+            "verify":{"type":"boolean","default":true},
+            "approved_plan_sha256":{"type":"string","minLength":64,"maxLength":64}
         }),&["workflow_id","request_id","patch"]),
         destructive.clone(),
     ));
@@ -2524,6 +2557,52 @@ fn transfer_action(
 
 async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext) -> Result<Value> {
     ctx.check(state)?;
+    if name == "workflow_inspect" {
+        match checked_str(a, "action")?.unwrap_or("inspect") {
+            "status" => {
+                let id = s(a, "workflow_id")?.to_owned();
+                let include_plan = checked_bool(a, "include_plan")?;
+                let include_output = checked_bool(a, "include_output")?;
+                let permit = SYNC_TOOL_SLOTS
+                    .acquire()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("tool worker unavailable"))?;
+                let state = state.clone();
+                let ctx = ctx.clone();
+                return tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    ctx.check(&state)?;
+                    state.workflows.status(
+                        &ctx.auth.owner,
+                        &state.paths,
+                        &id,
+                        include_plan,
+                        include_output,
+                    )
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("workflow status worker failed: {error}"))?;
+            }
+            "list" => {
+                let args = a.clone();
+                let permit = SYNC_TOOL_SLOTS
+                    .acquire()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("tool worker unavailable"))?;
+                let state = state.clone();
+                let ctx = ctx.clone();
+                return tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    ctx.check(&state)?;
+                    state.workflows.list(&ctx.auth.owner, &state.paths, &args)
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("workflow list worker failed: {error}"))?;
+            }
+            "inspect" => {}
+            _ => return Err(option_type_error("action", "inspect, status or list")),
+        }
+    }
     // Polling and cancellation must not wait behind the mutation lane held
     // by a running transfer.
     if matches!(name, "path_operation" | "copy_path" | "move_path")

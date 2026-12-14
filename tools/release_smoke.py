@@ -86,8 +86,22 @@ def smoke(args, mode, count):
                 assert r["structuredContent"]["view"] == "map",r
                 _, r = rpc(6, "tools/call", {"name":"workspace_doctor","arguments":{"path":str(root)}})
                 assert r["structuredContent"]["checks_are_read_only"],r
+            _, r = rpc(7,"tools/call",{"name":"workflow_inspect","arguments":{"path":str(root),
+                "changed_paths":["lib.rs"],"verification_mode":"reviewed","verification_kinds":["test","check"]}})
+            assert not r.get("isError"),r
+            inspection=r["structuredContent"]
+            plan=inspection["verification_plan"]
+            assert [s["command"] for s in plan["steps"]]==["cargo check","cargo test"],plan
+            wid=inspection["workflow_id"]
+            _,r=rpc(8,"tools/call",{"name":"workflow_inspect","arguments":{"action":"status","workflow_id":wid,"include_plan":True}})
+            assert r["structuredContent"]["status"]=="ready" and r["structuredContent"]["verification_plan"]["plan_sha256"]==plan["plan_sha256"],r
+            _,r=rpc(9,"tools/call",{"name":"workflow_inspect","arguments":{"action":"list","path":str(root)}})
+            assert any(row["workflow_id"]==wid for row in r["structuredContent"]["workflows"]),r
+            _,r=rpc(10,"tools/call",{"name":"workflow_apply","arguments":{"workflow_id":wid,"request_id":"smoke-no-approval",
+                "patch":f"*** Begin Patch\n*** Update File: {root/'lib.rs'}\n@@\n-pub fn release_probe() {{}}\n+pub fn changed_probe() {{}}\n*** End Patch"}})
+            assert r.get("isError") and (root/"lib.rs").read_text(encoding="utf-8")=="pub fn release_probe() {}\n",r
             assert request("DELETE", "/wjk")[0] in (200,204)
-            print(f"Release smoke PASS: version, actual HTTP/SSE, {mode} {count}, Unicode read, specialist batch")
+            print(f"Release smoke PASS: version, actual HTTP/SSE, {mode} {count}, Unicode read, specialist batch, reviewed workflow/status/list/approval gate")
         finally:
             if child.poll() is None:
                 child.terminate()

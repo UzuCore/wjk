@@ -734,7 +734,7 @@ impl Paths {
         } else {
             None
         };
-        let context = instructions::context(std::slice::from_ref(&root))?;
+        let context = self.instruction_context(std::slice::from_ref(&root))?;
         let digest = context["digest"].as_str().unwrap_or("").to_string();
         let normalized = root.display().to_string().to_lowercase();
         let id = sha256(normalized.as_bytes())[..10].to_string();
@@ -797,10 +797,13 @@ impl Paths {
         value: Option<&str>,
         target: &Path,
     ) -> Result<Value> {
+        let context = self.instruction_context(std::slice::from_ref(&target.to_path_buf()))?;
         let Some(workspace) = self.workspace_for(value) else {
-            return instructions::attach(result, std::slice::from_ref(&target.to_path_buf()));
+            if context["found"] == true {
+                result["agents_md"] = instructions::summary(&context);
+            }
+            return Ok(result);
         };
-        let context = instructions::context(std::slice::from_ref(&target.to_path_buf()))?;
         if context["digest"].as_str().unwrap_or("") != workspace.instructions_digest {
             let object = result.as_object_mut().unwrap();
             object.insert("agents_changed".into(), json!(true));
@@ -814,7 +817,7 @@ impl Paths {
         paths: &[PathBuf],
         provided: Option<&str>,
     ) -> Result<Value> {
-        let context = instructions::context(paths)?;
+        let context = self.instruction_context(paths)?;
         if context["found"].as_bool() != Some(true) || context["digest"].as_str() == provided {
             return Ok(context);
         }
@@ -869,7 +872,7 @@ impl Paths {
         for path in &paths {
             self.require_read(path)?;
         }
-        let mut ctx = instructions::context(&paths)?;
+        let mut ctx = self.instruction_context(&paths)?;
         if known == ctx["digest"].as_str() {
             let mut s = instructions::summary(&ctx);
             s.as_object_mut()
@@ -882,6 +885,9 @@ impl Paths {
                 .insert("unchanged".into(), json!(false));
             Ok(ctx)
         }
+    }
+    pub(crate) fn instruction_context(&self, paths: &[PathBuf]) -> Result<Value> {
+        instructions::context_checked(paths, |path| self.require_read(path))
     }
     #[cfg(test)]
     pub fn list_directory(
@@ -2226,7 +2232,7 @@ impl EditHistory {
             .iter()
             .map(|change| change.path.clone())
             .collect::<Vec<_>>();
-        let context = instructions::context(&references)?;
+        let context = paths.instruction_context(&references)?;
         if context["found"].as_bool() == Some(true)
             && context["digest"].as_str() != digest
             && context["digest"].as_str().unwrap_or("") != record.instructions_digest

@@ -1271,6 +1271,84 @@ async def exercise_transfer_and_argv(session: ClientSession, root: Path, mode: s
     print(f"Phase04 {mode}: 128MiB transfer, SHA256/ADS/directory time, replay, direct argv, runtime deadline PASS", flush=True)
 
 
+async def exercise_reviewed_workflow(session: ClientSession, root: Path, mode: str) -> None:
+    fixture = root / "reviewed-workflow"
+    project = fixture / "nested" / "rust"
+    (project / "src").mkdir(parents=True, exist_ok=True)
+    manifest = project / "Cargo.toml"
+    manifest_text = '[package]\nname="review_fixture"\nversion="0.1.0"\nedition="2024"\n'
+    manifest.write_text(manifest_text, encoding="utf-8")
+    source = project / "src" / "lib.rs"
+    source.write_text("pub fn value() -> u32 { 1 }\n#[test]\nfn contract() { std::thread::sleep(std::time::Duration::from_millis(800)); if value()==4 { std::fs::write(\"src/lib.rs\", \"// verifier changed target\\n\").unwrap(); return; } assert_eq!(value(), 2); }\n",encoding="utf-8")
+    subprocess.run(["cargo","generate-lockfile","--offline","--manifest-path",str(manifest)],check=True,capture_output=True)
+    async def call(name,args,*,error=False):
+        result=await session.call_tool(name,args)
+        assert bool(result.is_error)==error,(name,result)
+        return result if error else result.structured_content
+    async def inspect():
+        return await call("workflow_inspect",{"path":str(fixture),
+            "changed_paths":["nested/rust/src/lib.rs"],"verification_mode":"reviewed",
+            "verification_kinds":["check","test"],"verification_timeout_seconds":60})
+    def patch(before,after):
+        return f"*** Begin Patch\n*** Update File: {source}\n@@\n-pub fn value() -> u32 {{ {before} }}\n+pub fn value() -> u32 {{ {after} }}\n*** End Patch"
+    inspected=await inspect()
+    plan=inspected["verification_plan"]
+    assert [step["command"] for step in plan["steps"]]==["cargo check","cargo test"],plan
+    assert all(os.path.samefile(step["cwd"],project) for step in plan["steps"]),plan
+    id=inspected["workflow_id"]
+    args={"workflow_id":id,"request_id":"reviewed-apply-"+mode,"patch":patch(1,2)}
+    await call("workflow_apply",args,error=True)
+    args["approved_plan_sha256"]="0"*64
+    await call("workflow_apply",args,error=True)
+    args["approved_plan_sha256"]=plan["plan_sha256"]
+    manifest.write_text(manifest_text+"\n",encoding="utf-8")
+    await call("workflow_apply",args,error=True)
+    manifest.write_text(manifest_text,encoding="utf-8")
+    assert "{ 1 }" in source.read_text(encoding="utf-8")
+    listed=await call("workflow_inspect",{"action":"list","path":str(fixture)})
+    assert any(row["workflow_id"]==id and row["status"]=="ready" for row in listed["workflows"]),listed
+    outcome={}
+    observed=False
+    async def apply():
+        outcome["row"]=await call("workflow_apply",args)
+    async with anyio.create_task_group() as group:
+        group.start_soon(apply)
+        deadline=anyio.current_time()+60
+        while "row" not in outcome:
+            status=await call("workflow_inspect",{"action":"status","workflow_id":id})
+            if status["active"] and status["phase"]=="verifying" and status["current_step"]:
+                assert status["patch_applied"] and status["undo_id"],status
+                observed=True
+                break
+            assert anyio.current_time()<deadline,status
+            await anyio.sleep(.05)
+    assert observed,"status must be readable during verification, not queued behind mutation lane"
+    applied=outcome["row"]
+    assert applied["status"]=="completed" and len(applied["verification_summary"])==2 and applied["verification_targets_unchanged"],applied
+    assert all(step["passed"] for step in applied["verification_summary"]),applied
+    status=await call("workflow_inspect",{"action":"status","workflow_id":id,"include_plan":True,"include_output":True})
+    assert status["status"]=="completed" and status["completed_steps"]==2 and status["verification_plan"]["plan_sha256"]==plan["plan_sha256"],status
+    assert len(status["verification_output_excerpts"])==2,status
+    assert (await call("workflow_apply",args))["replayed"]
+    failed=await inspect()
+    failed_id=failed["workflow_id"]
+    bad={"workflow_id":failed_id,"request_id":"reviewed-failure-"+mode,"patch":patch(2,3),
+        "approved_plan_sha256":failed["verification_plan"]["plan_sha256"]}
+    await call("workflow_apply",bad,error=True)
+    failure=await call("workflow_inspect",{"action":"status","workflow_id":failed_id,"include_output":True})
+    assert failure["status"]=="failed" and failure["rollback"]=="completed" and failure["completed_steps"]==2,failure
+    assert not failure["verification_steps"][-1]["passed"] and failure["verification_steps"][-1]["return_code"]!=0,failure
+    assert "{ 2 }" in source.read_text(encoding="utf-8"),source.read_text(encoding="utf-8")
+    changed=await inspect()
+    changed_id=changed["workflow_id"]
+    await call("workflow_apply",{"workflow_id":changed_id,"request_id":"reviewed-target-drift-"+mode,
+        "patch":patch(2,4),"approved_plan_sha256":changed["verification_plan"]["plan_sha256"]},error=True)
+    changed_status=await call("workflow_inspect",{"action":"status","workflow_id":changed_id})
+    assert changed_status["status"]=="failed" and changed_status["rollback"]=="failed",changed_status
+    assert source.read_text(encoding="utf-8")=="// verifier changed target\n","guarded rollback must preserve verifier/external changes"
+    print(f"Reviewed workflow {mode} PASS: nested check/test, approval+manifest drift rejection, live status, replay, failed-test rollback and retained report",flush=True)
+
+
 async def exercise_project_analysis(session: ClientSession, root: Path, mode: str) -> None:
     fixture = root / "analysis-fixture"
     (fixture / "src").mkdir(parents=True, exist_ok=True)
@@ -1908,6 +1986,72 @@ async def exercise_transfer_recovery(server: Server) -> None:
     print("Transfer recovery PASS: real server killed during staging, restart, mutation gate, explicit acknowledgment and original preservation")
 
 
+async def exercise_workflow_recovery(server: Server) -> None:
+    fixture=server.root / "crash-project"
+    (fixture/"src").mkdir(parents=True)
+    manifest=fixture/"Cargo.toml"
+    manifest.write_text('[package]\nname="workflow_crash_fixture"\nversion="0.1.0"\nedition="2024"\n',encoding="utf-8")
+    source=fixture/"src"/"lib.rs"
+    before='pub fn value() -> u32 { 1 }\n#[test]\nfn slow() { std::fs::write("test-started", "yes").unwrap(); std::thread::sleep(std::time::Duration::from_secs(30)); std::fs::write("test-finished", "yes").unwrap(); }\n'
+    source.write_text(before,encoding="utf-8")
+    subprocess.run(["cargo","generate-lockfile","--offline","--manifest-path",str(manifest)],check=True,capture_output=True)
+    headers={"Accept":"application/json, text/event-stream"}
+    async with httpx2.AsyncClient(timeout=60) as http:
+        response=await http.post(server.base+"/wjk",headers=headers,json={"jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"workflow-crash","version":"1"}}})
+        assert response.status_code==200,response.text
+        headers.update({"Mcp-Session-Id":response.headers["mcp-session-id"],"Mcp-Protocol-Version":"2025-06-18"})
+        assert (await http.post(server.base+"/wjk",headers=headers,json={"jsonrpc":"2.0","method":"notifications/initialized"})).status_code==202
+        async def call(rid,name,args):
+            response=await http.post(server.base+"/wjk",headers=headers,json={"jsonrpc":"2.0","id":rid,"method":"tools/call","params":{"name":name,"arguments":args}})
+            assert response.status_code==200,response.text
+            return parse_sse_json(response)["result"]
+        inspected=(await call(2,"workflow_inspect",{"path":str(fixture),"changed_paths":["src/lib.rs"],"verification_mode":"reviewed","verification_timeout_seconds":60}))["structuredContent"]
+        id=inspected["workflow_id"]
+        args={"workflow_id":id,"request_id":"real-workflow-crash","approved_plan_sha256":inspected["verification_plan"]["plan_sha256"],
+            "patch":f"*** Begin Patch\n*** Update File: {source}\n@@\n-pub fn value() -> u32 {{ 1 }}\n+pub fn value() -> u32 {{ 2 }}\n*** End Patch"}
+        outcome={}
+        async def applying():
+            try:
+                outcome["result"]=await call(3,"workflow_apply",args)
+            except Exception as error:
+                outcome["disconnect"]=type(error).__name__
+        async with anyio.create_task_group() as group:
+            group.start_soon(applying)
+            deadline=anyio.current_time()+20
+            rid=4
+            while True:
+                status=(await call(rid,"workflow_inspect",{"action":"status","workflow_id":id}))["structuredContent"]
+                rid+=1
+                if status["active"] and status["current_step"]==1 and (fixture/"test-started").is_file():
+                    assert status["patch_applied"] and status["undo_id"],status
+                    break
+                assert "result" not in outcome and anyio.current_time()<deadline,(status,outcome)
+                await anyio.sleep(.05)
+            assert server.process is not None
+            server.process.kill()
+            await anyio.to_thread.run_sync(server.process.wait,8)
+        assert "disconnect" in outcome,outcome
+    assert "{ 2 }" in source.read_text(encoding="utf-8")
+    server.start()
+    async with streamable_http_client(server.base+"/wjk") as (r,w):
+        async with ClientSession(r,w) as session:
+            await session.initialize()
+            result=await session.call_tool("workflow_inspect",{"action":"status","workflow_id":id,"include_plan":True})
+            assert not result.is_error,result
+            status=result.structured_content
+            assert status["status"]=="interrupted" and not status["active"] and status["requires_review"] and status["patch_applied"],status
+            assert status["current_step"]==1 and status["undo_id"],status
+            repeated=await session.call_tool("workflow_apply",args)
+            assert repeated.is_error,repeated
+            listed=await session.call_tool("workflow_inspect",{"action":"list","path":str(fixture)})
+            assert not listed.is_error and any(row["workflow_id"]==id and row["status"]=="interrupted" for row in listed.structured_content["workflows"]),listed
+            undone=await session.call_tool("undo_edit",{"edit_id":status["undo_id"],"instructions_digest":inspected["instruction_digest"]})
+            assert not undone.is_error,undone
+            assert source.read_text(encoding="utf-8")==before and not (fixture/"test-finished").exists()
+    print("Workflow recovery PASS: real server killed during cargo test, restart, interrupted checkpoint, replay refusal, explicit guarded undo",flush=True)
+
+
 async def run(executable: Path, expected_version: str) -> None:
     with tempfile.TemporaryDirectory(prefix="webjk-rust-compat-") as temporary:
         base = Path(temporary)
@@ -1917,10 +2061,24 @@ async def run(executable: Path, expected_version: str) -> None:
             await exercise_compact(server, expected_version)
         with Server(executable, base / "full", mode="full") as server:
             await exercise_full(server)
+        # These tests intentionally trigger genuine verification/rollback
+        # errors. Keep them isolated from the legacy zero-error diagnostics test.
+        for mode in ("compact","full"):
+            with Server(executable,base/("reviewed-"+mode),mode=mode) as server:
+                async with streamable_http_client(server.base+"/wjk") as (r,w):
+                    async with ClientSession(r,w) as session:
+                        await session.initialize()
+                        await exercise_reviewed_workflow(session,server.root,mode)
+                async with httpx2.AsyncClient(timeout=10) as http:
+                    health=(await http.get(server.base+"/healthz")).json()
+                    assert health["diagnostic_errors"]==2 and health["diagnostic_warnings"]>=3,health
+                    print(f"Reviewed workflow diagnostics {mode} PASS: two genuine failures preserved, approval/drift rejections are warnings",flush=True)
         with Server(executable, base / "oauth", oauth=True) as server:
             await exercise_oauth(server)
         with Server(executable, base / "transfer-recovery") as server:
             await exercise_transfer_recovery(server)
+        with Server(executable, base / "workflow-recovery") as server:
+            await exercise_workflow_recovery(server)
         with Server(executable, base / "shutdown") as server:
             await exercise_sse_resume(server)
             await exercise_cancel_and_idle_shutdown(server)

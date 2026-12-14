@@ -1,5 +1,4 @@
 use anyhow::{Result, bail};
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -7,59 +6,57 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::OnceLock,
-    time::SystemTime,
 };
 
 const MAX_AGENTS_BYTES: usize = 128 * 1024;
-const MAX_AGENTS_CACHE_FILES: usize = 128;
+const MAX_AGENTS_FILES: usize = 128;
+const MAX_AGENTS_HASH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_AGENTS_FILE_BYTES: usize = 2 * 1024 * 1024;
 
-#[derive(Clone)]
-struct CachedInstruction {
-    modified: Option<SystemTime>,
-    size: u64,
-    payload: Vec<u8>,
-}
-
-fn instruction_cache() -> &'static Mutex<HashMap<String, CachedInstruction>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, CachedInstruction>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn read_instruction(path: &Path) -> Result<(Vec<u8>, usize)> {
-    let key = path.to_string_lossy().to_lowercase();
+fn read_instruction(
+    path: &Path,
+    limit: usize,
+    validate: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<(Vec<u8>, usize, PathBuf)> {
+    // A length/mtime cache is insufficient for authorization: an editor can
+    // preserve both while changing bytes. Read actual bounded bytes each time.
     for _ in 0..3 {
-        let before = fs::metadata(path)?;
+        let canonical = path.canonicalize()?;
+        validate(path)?;
+        validate(&canonical)?;
+        #[cfg(windows)]
+        let mut file = crate::storage::open_validated_file(path, |opened| {
+            validate(opened)?;
+            if opened != canonical {
+                bail!("AGENTS.md path changed while opening");
+            }
+            Ok(())
+        })?;
+        #[cfg(not(windows))]
+        let mut file = fs::File::open(&canonical)?;
+        let before = file.metadata()?;
         let fingerprint = (before.modified().ok(), before.len());
-        if let Some(cached) = instruction_cache().lock().get(&key)
-            && (cached.modified, cached.size) == fingerprint
-        {
-            return Ok((cached.payload.clone(), cached.size as usize));
+        if !before.is_file() || before.len() > limit as u64 {
+            bail!(
+                "AGENTS.md exceeds complete instruction hash limit: {}",
+                path.display()
+            );
         }
-
-        let mut payload = Vec::with_capacity((before.len() as usize).min(MAX_AGENTS_BYTES));
-        fs::File::open(path)?
-            .take(MAX_AGENTS_BYTES as u64)
+        let mut payload = Vec::with_capacity(before.len() as usize);
+        (&mut file)
+            .take(limit as u64 + 1)
             .read_to_end(&mut payload)?;
-        let after = fs::metadata(path)?;
-        if fingerprint != (after.modified().ok(), after.len()) {
+        let after = file.metadata()?;
+        let current = fs::metadata(path)?;
+        if payload.len() > limit
+            || payload.len() as u64 != before.len()
+            || fingerprint != (after.modified().ok(), after.len())
+            || fingerprint != (current.modified().ok(), current.len())
+            || path.canonicalize()? != canonical
+        {
             continue;
         }
-
-        let entry = CachedInstruction {
-            modified: fingerprint.0,
-            size: fingerprint.1,
-            payload: payload.clone(),
-        };
-        let mut cache = instruction_cache().lock();
-        if !cache.contains_key(&key)
-            && cache.len() >= MAX_AGENTS_CACHE_FILES
-            && let Some(oldest) = cache.keys().next().cloned()
-        {
-            cache.remove(&oldest);
-        }
-        cache.insert(key, entry);
-        return Ok((payload, before.len() as usize));
+        return Ok((payload, before.len() as usize, canonical));
     }
     bail!(
         "AGENTS.md changed repeatedly while being read: {}",
@@ -88,6 +85,13 @@ fn instruction_start(target: &Path) -> PathBuf {
 }
 
 pub fn context(paths: &[PathBuf]) -> Result<Value> {
+    context_checked(paths, |_| Ok(()))
+}
+
+pub(crate) fn context_checked(
+    paths: &[PathBuf],
+    mut validate: impl FnMut(&Path) -> Result<()>,
+) -> Result<Value> {
     let requested = if paths.is_empty() {
         vec![std::env::current_dir()?]
     } else {
@@ -110,29 +114,44 @@ pub fn context(paths: &[PathBuf]) -> Result<Value> {
         }
     }
     let mut ordered: Vec<PathBuf> = candidates.into_values().collect();
-    ordered.sort_by_key(|p| p.components().count());
+    if ordered.len() > MAX_AGENTS_FILES {
+        bail!("too many applicable AGENTS.md files; narrow the request");
+    }
+    // Equal-depth sibling instruction files must have a stable order too:
+    // the HashMap's iteration order otherwise changes the approval digest.
+    ordered.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| {
+                a.to_string_lossy()
+                    .to_lowercase()
+                    .cmp(&b.to_string_lossy().to_lowercase())
+            })
+            .then_with(|| a.cmp(b))
+    });
     let mut remaining = MAX_AGENTS_BYTES;
     let mut hasher = Sha256::new();
     let mut files = Vec::new();
     let mut truncated = false;
+    let mut hash_remaining = MAX_AGENTS_HASH_BYTES;
     for path in ordered {
-        if remaining == 0 {
-            truncated = true;
-            break;
-        }
-        let (payload, size) = read_instruction(&path)?;
+        let (payload, size, canonical) = read_instruction(
+            &path,
+            MAX_AGENTS_FILE_BYTES.min(hash_remaining),
+            &mut validate,
+        )?;
+        hash_remaining = hash_remaining.saturating_sub(size);
         let selected = &payload[..payload.len().min(remaining)];
         if selected.len() < size {
             truncated = true
         }
-        let normalized = path
-            .canonicalize()
-            .unwrap_or(path.clone())
-            .display()
-            .to_string();
+        let normalized = canonical.display().to_string();
         hasher.update(normalized.as_bytes());
         hasher.update([0]);
-        hasher.update(selected);
+        // The authorization digest covers all bounded bytes, even when the
+        // returned instruction text is truncated for the output budget.
+        hasher.update(&payload);
         hasher.update([0]);
         let content = String::from_utf8_lossy(
             selected
@@ -177,17 +196,6 @@ pub fn require_digest(paths: &[PathBuf], provided: Option<&str>) -> Result<Value
     Ok(ctx)
 }
 
-pub fn attach(mut result: Value, paths: &[PathBuf]) -> Result<Value> {
-    let ctx = context(paths)?;
-    if ctx["found"].as_bool() == Some(true) {
-        result
-            .as_object_mut()
-            .unwrap()
-            .insert("agents_md".into(), summary(&ctx));
-    }
-    Ok(result)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn instruction_cache_invalidates_when_file_changes() {
+    fn instruction_digest_changes_when_file_changes() {
         let root = temp_dir();
         let file = root.join("AGENTS.md");
         fs::write(&file, "first").unwrap();
@@ -225,6 +233,49 @@ mod tests {
         );
         assert_eq!(value["files"][0]["truncated"], true);
         assert_eq!(value["truncated"], true);
+        let mut changed = vec![b'x'; MAX_AGENTS_BYTES + 4096];
+        *changed.last_mut().unwrap() = b'y';
+        fs::write(root.join("AGENTS.md"), changed).unwrap();
+        let after = context(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(value["files"][0]["content"], after["files"][0]["content"]);
+        assert_ne!(value["digest"], after["digest"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn instruction_digest_detects_same_size_and_restored_mtime() {
+        let root = temp_dir();
+        let file = root.join("AGENTS.md");
+        fs::write(&file, "first").unwrap();
+        let stamp = fs::metadata(&file).unwrap().modified().unwrap();
+        let first = context(std::slice::from_ref(&root)).unwrap();
+        fs::write(&file, "other").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let after = context(std::slice::from_ref(&root)).unwrap();
+        assert_ne!(first["digest"], after["digest"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sibling_instruction_order_is_stable() {
+        let root = temp_dir();
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("AGENTS.md"), "alpha").unwrap();
+        fs::write(b.join("AGENTS.md"), "beta").unwrap();
+        let first = context(&[b.clone(), a.clone()]).unwrap();
+        for _ in 0..20 {
+            let next = context(&[a.clone(), b.clone()]).unwrap();
+            assert_eq!(first["digest"], next["digest"]);
+            assert_eq!(first["files"], next["files"]);
+        }
         let _ = fs::remove_dir_all(root);
     }
 }

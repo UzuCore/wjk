@@ -169,7 +169,12 @@ fn relative(root: &Path, path: &Path) -> String {
         .to_string_lossy()
         .replace('\\', "/")
 }
-fn read_source(paths: &Paths, root: &Path, path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_source(
+    paths: &Paths,
+    root: &Path,
+    path: &Path,
+    limit: usize,
+) -> Result<Vec<u8>> {
     paths.require_read(path)?;
     if is_reparse(&fs::symlink_metadata(path)?) || !path_within(&path.canonicalize()?, root) {
         bail!("project source escaped root or is a reparse point");
@@ -194,7 +199,20 @@ fn read_source(paths: &Paths, root: &Path, path: &Path, limit: usize) -> Result<
 
 // Report fixed, reviewable command candidates. Never execute repository scripts
 // or interpolate script bodies, package names, or paths into a shell command.
-fn detect_commands(paths: &Paths, root: &Path, manifests: &[String]) -> (Vec<Value>, usize) {
+pub(crate) fn detect_commands(
+    paths: &Paths,
+    root: &Path,
+    manifests: &[String],
+) -> (Vec<Value>, usize) {
+    detect_commands_with(manifests, |path, limit| {
+        read_source(paths, root, &root.join(path), limit)
+    })
+}
+
+pub(crate) fn detect_commands_with(
+    manifests: &[String],
+    mut read_package: impl FnMut(&Path, usize) -> Result<Vec<u8>>,
+) -> (Vec<Value>, usize) {
     let mut commands = BTreeMap::<(String, String, String), Value>::new();
     let mut errors = 0;
     let mut manifest_bytes = 0usize;
@@ -231,7 +249,7 @@ fn detect_commands(paths: &Paths, root: &Path, manifests: &[String]) -> (Vec<Val
                     errors += 1;
                     continue;
                 }
-                let raw = match read_source(paths, root, &root.join(path), limit) {
+                let raw = match read_package(path, limit) {
                     Ok(raw) => raw,
                     Err(_) => {
                         errors += 1;
