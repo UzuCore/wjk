@@ -10,19 +10,23 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <UseWinUI>true</UseWinUI>
     <WindowsPackageType>None</WindowsPackageType>
+    <!-- Keep the verified WinUI native binaries app-local. The installed
+         Windows App Runtime can be older than the exact required SDK build.
+         Share .NET 8, and reference only the necessary SDK components. -->
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
-    <SelfContained>true</SelfContained>
+    <SelfContained>false</SelfContained>
     <EnableMsixTooling>false</EnableMsixTooling>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\assets\webjk.ico</ApplicationIcon>
-    <Version>0.9.28-preview.1</Version>
+    <Version>0.9.28-preview.2</Version>
     <AssemblyVersion>0.9.28.0</AssemblyVersion>
-    <FileVersion>0.9.28.1</FileVersion>
+    <FileVersion>0.9.28.2</FileVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.260803003" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.DWrite" Version="1.8.25122902" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4948" />
     <Compile Include="..\webjku-winforms\AtomicFile.cs" Link="Shared\AtomicFile.cs" />
     <Compile Include="..\webjku-winforms\ConfigurationStore.cs" Link="Shared\ConfigurationStore.cs" />

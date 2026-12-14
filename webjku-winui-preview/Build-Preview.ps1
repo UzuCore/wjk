@@ -22,18 +22,28 @@ $serverVersion = (Get-Item -LiteralPath (Join-Path $server 'wejksv.exe')).Versio
 if (($serverVersion.FileMajorPart.ToString()+'.'+$serverVersion.FileMinorPart+'.'+$serverVersion.FileBuildPart+'.0') -ne $expected) {
     throw 'Server version must match the preview AssemblyVersion.'
 }
+# Build into a fresh directory: a previous self-contained build may have
+# left unused native DLLs or .NET runtime binaries in its bin folder.
+$installed = @(& dotnet --list-runtimes)
+if ($LASTEXITCODE -or -not ($installed -match '^Microsoft\.NETCore\.App 8\.0\.')) {
+    throw 'The x64 .NET 8 runtime is required. Install it once from https://dotnet.microsoft.com/download/dotnet/8.0.'
+}
 & dotnet restore $project -p:Platform=x64 --locked-mode
 if ($LASTEXITCODE) { throw 'Locked NuGet restore failed.' }
-& dotnet build $project -c Release -p:Platform=x64 --no-restore --nologo
-if ($LASTEXITCODE) { throw 'WinUI build failed.' }
-$build = Join-Path $PSScriptRoot 'bin\x64\Release\net8.0-windows10.0.19041.0\win-x64'
-foreach ($file in @('webjku-winui-preview.exe','webjku-winui-preview.dll','App.xbf','MainWindow.xbf','webjku-winui-preview.pri','Microsoft.UI.Xaml.dll')) {
-    if (-not (Test-Path -LiteralPath (Join-Path $build $file) -PathType Leaf)) { throw "Missing native build resource: $file" }
-}
-# Copy the actual tested native output. A generic dotnet publish --no-build
-# can omit the application's .xbf and .pri files.
 New-Item -ItemType Directory -Path (Split-Path -Parent $output) -Force | Out-Null
-Copy-Item -LiteralPath $build -Destination $output -Recurse
+& dotnet build $project -c Release -p:Platform=x64 --no-restore --nologo -o $output
+if ($LASTEXITCODE) { throw 'WinUI build failed.' }
+foreach ($file in @('webjku-winui-preview.exe','webjku-winui-preview.dll','App.xbf','MainWindow.xbf','webjku-winui-preview.pri','Microsoft.UI.Xaml.dll')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $output $file) -PathType Leaf)) { throw "Missing native build resource: $file" }
+}
+$unwanted = @(Get-ChildItem -LiteralPath $output -Recurse -File | Where-Object {
+    $_.Name -match '^(onnxruntime|directml|Microsoft\.ML\.OnnxRuntime|Microsoft\.Windows\.AI\.|Microsoft\.Windows\.Widgets|coreclr|clrjit|hostfxr|hostpolicy|System\.Private\.CoreLib)'
+})
+if ($unwanted.Count) { throw ('Unexpected redundant payload: '+(($unwanted | Select-Object -ExpandProperty Name) -join ', ')) }
+$runtime = Get-Content -LiteralPath (Join-Path $output 'webjku-winui-preview.runtimeconfig.json') -Raw | ConvertFrom-Json
+if ($runtime.runtimeOptions.includedFrameworks -or $runtime.runtimeOptions.framework.name -ne 'Microsoft.NETCore.App') {
+    throw 'Expected shared .NET runtime configuration.'
+}
 foreach ($name in @('wejksv.exe','tools','third_party')) {
     Copy-Item -LiteralPath (Join-Path $server $name) -Destination $output -Recurse
 }

@@ -10,7 +10,7 @@
 
 ## 빌드
 
-Windows에서 .NET 8 SDK를 사용합니다. Windows App SDK 1.8.260921001, Windows SDK BuildTools 10.0.26100.4948 및 lock 파일을 사용합니다. 이미 빌드한 같은 버전의 Rust 서버 배포 폴더를 입력하고 새 출력 디렉터리를 지정합니다. XAML .xbf 및 .pri 파일도 포함합니다.
+Windows에서 .NET 8 SDK를 사용합니다. Windows App SDK WinUI 1.8.260803003 및 DWrite 1.8.25122902와 필요한 전이 의존성만 사용합니다. Windows SDK BuildTools 10.0.26100.4948 및 lock 파일을 사용합니다. 전체 SDK 메타패키지, AI/ML/위젯 패키지는 포함하지 않습니다. .NET 8 x64 런타임은 PC에 한 번 설치된 것을 공유하며, 호환되는 WinUI 네이티브 런타임은 앱 폴더에 포함합니다. 이미 빌드한 같은 버전의 Rust 서버 배포 폴더를 입력하고 새 출력 디렉터리를 지정합니다. XAML .xbf 및 .pri 파일도 포함합니다.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File webjku-winui-preview/Build-Preview.ps1 -ServerDirectory .codex/batch-v0928/candidate/dist/wejksv -OutputDirectory .codex/winui-preview/new-run -Verify -VerifyObserver
@@ -20,4 +20,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File webjku-winui-preview/Build-P
 
 ## 현재 범위
 
-독립 시험판은 self-contained .NET 및 Windows App SDK를 포함하므로 기존 WinForms보다 용량이 큽니다. 기존 안정판의 10파일 ZIP 업데이트 규약과 다르기 때문에 시험판 자동 설치 업데이트, 트레이 상주, 운영 자동 시작 설정 전환은 아직 적용하지 않았습니다. 업데이트 버튼은 안정판 릴리스를 조회만 하며 시험판 파일을 교체하지 않습니다. 읽기 전용 모드는 의도적으로 운영 변경 버튼을 비활성화합니다. 실제 운영 UI 전환은 이러한 배포·수명주기 기능과 기존 안정판에서의 마이그레이션을 별도로 검증한 뒤 진행해야 합니다.
+경량 시험판은 공유 .NET 8 런타임이 필요합니다. 불필요한 AI/ML/위젯과 .NET 런타임 중복 파일을 빼고 같은 WinUI 버전을 유지합니다. Windows App Runtime 전체를 공유하려면 해당 SDK에 맞는 버전 설치가 추가로 필요하므로 현재는 WinUI만 앱에 포함합니다. 기존 WinForms보다는 용량이 큽니다. 기존 완전 독립 실행 시험판은 검증용으로 보존합니다. 기존 안정판의 10파일 ZIP 업데이트 규약과 다르기 때문에 시험판 자동 설치 업데이트, 트레이 상주, 운영 자동 시작 설정 전환은 아직 적용하지 않았습니다. 업데이트 버튼은 안정판 릴리스를 조회만 하며 시험판 파일을 교체하지 않습니다. 읽기 전용 모드는 의도적으로 운영 변경 버튼을 비활성화합니다. 실제 운영 UI 전환은 이러한 배포·수명주기 기능과 기존 안정판에서의 마이그레이션을 별도로 검증한 뒤 진행해야 합니다.
