@@ -52,13 +52,16 @@ namespace WebJku
         private int _selectedPageIndex;
         private string _lastError = "";
 
-        private static readonly Color SidebarColor = Color.FromArgb(16, 110, 190);
-        private static readonly Color SidebarSelectedColor = Color.FromArgb(0, 90, 158);
-        private static readonly Color SidebarHoverColor = Color.FromArgb(8, 100, 174);
-        private static readonly Color WorkAreaColor = Color.FromArgb(248, 248, 248);
-        private static readonly Color BorderColor = Color.FromArgb(195, 203, 211);
-        private static readonly Color HeaderColor = WorkAreaColor;
-        private static readonly Color TextColor = Color.FromArgb(43, 49, 55);
+        private static readonly Color SidebarColor = DashboardTheme.Surface;
+        private static readonly Color SidebarSelectedColor = DashboardTheme.Accent;
+        private static readonly Color WorkAreaColor = DashboardTheme.Canvas;
+        private static readonly Color BorderColor = DashboardTheme.Border;
+        private static readonly Color HeaderColor = DashboardTheme.Field;
+        private static readonly Color TextColor = DashboardTheme.Ink;
+        private readonly Label _pageDescription = new Label();
+        private readonly Label[] _metricValues = { new Label(), new Label(), new Label() };
+        private Control _serverCard;
+        private Control _metricStrip;
 
         private const int SessionPageIndex = 0;
         private const int ConnectionPageIndex = 1;
@@ -97,7 +100,9 @@ namespace WebJku
                 WorkProfileLabel(Json.Text(state, "work_profile", "balanced")));
         }
 
-        public MainForm()
+        public MainForm() : this(true) { }
+
+        internal MainForm(bool initializeRuntime)
         {
             var dataDirectory = Environment.GetEnvironmentVariable("WEBJK_DATA_DIR");
             if (string.IsNullOrWhiteSpace(dataDirectory))
@@ -118,28 +123,31 @@ namespace WebJku
             _pathRules = CreatePathRuleGrid();
 
             Text = RunningVersionTitle();
-            ClientSize = new Size(1000, DefaultWindowHeight);
+            ClientSize = new Size(1120, DefaultWindowHeight);
             MinimumSize = new Size(900, MinimumWindowHeight);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.None;
             Font = new Font("맑은 고딕", 9F, FontStyle.Regular, GraphicsUnit.Point);
             BackColor = WorkAreaColor;
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            try { Icon = Icon.ExtractAssociatedIcon(typeof(MainForm).Assembly.Location); } catch { }
 
             BuildLayout();
             LoadSettings();
 
-            _trayIcon = CreateTrayIcon();
+            _trayIcon = CreateTrayIcon(initializeRuntime);
 
             _timer = new Timer { Interval = 5000 };
             _timer.Tick += async (sender, args) => await RefreshStateAsync();
-            _timer.Start();
-            Shown += async (sender, args) =>
+            if (initializeRuntime)
             {
-                UpdateWindowShape();
-                await RefreshStateAsync(true);
-                await CheckForUpdateAsync(false);
-            };
+                _timer.Start();
+                Shown += async (sender, args) =>
+                {
+                    UpdateWindowShape();
+                    await RefreshStateAsync(true);
+                    await CheckForUpdateAsync(false);
+                };
+            }
             FormClosing += HandleFormClosing;
             Resize += (sender, args) =>
             {
@@ -158,7 +166,7 @@ namespace WebJku
             _loading = false;
         }
 
-        private NotifyIcon CreateTrayIcon()
+        private NotifyIcon CreateTrayIcon(bool visible)
         {
             var menu = new ContextMenuStrip();
             var open = new ToolStripMenuItem("웹쫀쿠 열기") { Font = new Font(Font, FontStyle.Bold) };
@@ -177,7 +185,7 @@ namespace WebJku
                 Icon = Icon ?? SystemIcons.Application,
                 Text = RunningVersionTitle(),
                 ContextMenuStrip = menu,
-                Visible = true
+                Visible = visible
             };
             tray.DoubleClick += (sender, args) => RestoreFromTray();
             return tray;
@@ -334,13 +342,13 @@ namespace WebJku
                 if (state == null)
                 {
                     SetStatus(string.IsNullOrEmpty(_lastError) ? "stopped" : "error");
-                    _summary.Text = "서버 연결 없음";
+                    UpdateDashboard(null);
                 }
                 else
                 {
                     _lastError = "";
                     SetStatus("running");
-                    _summary.Text = StateSummary(state);
+                    UpdateDashboard(state);
                     SetAuthority(Json.Text(state, "tool_mode", "compact"));
                 }
                 RenderSelectedTab();
@@ -676,9 +684,9 @@ namespace WebJku
 
         private void SetStatus(string state)
         {
-            if (state == "running") { _statusText.Text = "실행 중"; _statusDot.ForeColor = Color.FromArgb(22, 163, 74); }
-            else if (state == "starting") { _statusText.Text = "시작 중"; _statusDot.ForeColor = Color.FromArgb(217, 119, 6); }
-            else if (state == "error") { _statusText.Text = "오류"; _statusDot.ForeColor = Color.FromArgb(220, 38, 38); }
+            if (state == "running") { _statusText.Text = "실행 중"; _statusDot.ForeColor = DashboardTheme.Green; }
+            else if (state == "starting") { _statusText.Text = "시작 중"; _statusDot.ForeColor = DashboardTheme.Amber; }
+            else if (state == "error") { _statusText.Text = "오류"; _statusDot.ForeColor = DashboardTheme.Red; }
             else { _statusText.Text = "중지됨"; _statusDot.ForeColor = Color.FromArgb(156, 163, 175); }
             if (_trayIcon != null) _trayIcon.Text = RunningVersionTitle() + " · " + _statusText.Text;
         }

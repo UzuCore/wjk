@@ -5,33 +5,26 @@ using System.Windows.Forms;
 
 namespace WebJku
 {
-    internal sealed class FlatInputPanel : Panel
+    internal sealed class FlatInputPanel : RoundedSurface
     {
-        private readonly Color _borderColor;
+        private Color _normalColor;
 
         internal FlatInputPanel(Color borderColor)
-            : this(borderColor, new Padding(7, 6, 7, 5))
-        {
-        }
+            : this(borderColor, new Padding(9, 6, 9, 5)) { }
 
         internal FlatInputPanel(Color borderColor, Padding padding)
         {
-            _borderColor = borderColor;
-            BackColor = Color.White;
+            StrokeColor = borderColor;
+            CornerRadius = 7;
+            BackColor = DashboardTheme.Field;
+            _normalColor = BackColor;
             Padding = padding;
-            SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-        }
-
-        protected override void OnPaint(PaintEventArgs args)
-        {
-            base.OnPaint(args);
-            using (var pen = new Pen(_borderColor))
-                args.Graphics.DrawRectangle(pen, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
         }
 
         protected override void OnEnabledChanged(EventArgs args)
         {
-            BackColor = Enabled ? Color.White : SystemColors.Control;
+            if (!Enabled) { _normalColor = BackColor; BackColor = SystemColors.Control; }
+            else BackColor = _normalColor;
             base.OnEnabledChanged(args);
             Invalidate();
         }

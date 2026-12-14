@@ -29,8 +29,7 @@ namespace WebJku
         {
             input.Dock = DockStyle.Fill;
             input.Margin = new Padding(0);
-            var frame = new FlatInputPanel(BorderColor)
-            {
+            var frame = new FlatInputPanel(BorderColor) { BackColor = DashboardTheme.Field,
                 Height = 32,
                 Anchor = AnchorStyles.Left | AnchorStyles.Right
             };
@@ -42,8 +41,8 @@ namespace WebJku
         {
             content.Dock = DockStyle.Fill;
             content.Margin = new Padding(0);
-            var frame = new FlatInputPanel(BorderColor, new Padding(1))
-            {
+            var frame = new FlatInputPanel(BorderColor, new Padding(4)) {
+                BackColor = DashboardTheme.Surface, CornerRadius = 7,
                 Dock = DockStyle.Fill,
                 Margin = new Padding(0)
             };
@@ -51,11 +50,12 @@ namespace WebJku
             return frame;
         }
 
-        private static Button ButtonFor(string text, EventHandler action)
+        private static Button ButtonFor(string text, EventHandler action, bool primary = false)
         {
             var width = ButtonWidthFor(text);
-            var button = new Button
+            var button = new DashboardButton
             {
+                Primary = primary,
                 Text = text,
                 AutoSize = false,
                 Size = new Size(width, 32),
@@ -64,16 +64,13 @@ namespace WebJku
                 Margin = new Padding(3, 2, 3, 2),
                 Anchor = AnchorStyles.None,
                 FlatStyle = FlatStyle.Flat,
-                BackColor = WorkAreaColor,
+                BackColor = DashboardTheme.Surface,
                 ForeColor = TextColor,
                 Font = new Font("맑은 고딕", 9.5F, FontStyle.Regular),
                 Cursor = Cursors.Hand,
                 UseVisualStyleBackColor = false
             };
-            button.FlatAppearance.BorderColor = BorderColor;
-            button.FlatAppearance.BorderSize = 1;
-            button.FlatAppearance.MouseOverBackColor = Color.FromArgb(239, 247, 252);
-            button.FlatAppearance.MouseDownBackColor = Color.FromArgb(224, 240, 250);
+            button.FlatAppearance.BorderSize = 0;
             button.Click += action;
             return button;
         }
@@ -100,27 +97,29 @@ namespace WebJku
                 AutoGenerateColumns = false,
                 BackgroundColor = SystemColors.Window,
                 BorderStyle = BorderStyle.None,
-                GridColor = Color.FromArgb(225, 230, 235),
+                GridColor = DashboardTheme.Divider,
                 EnableHeadersVisualStyles = false,
                 ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None,
                 CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal,
-                ColumnHeadersHeight = 32,
+                ColumnHeadersHeight = 34,
                 ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
-                RowTemplate = { Height = 29 }
+                RowTemplate = { Height = 33 }
             };
             grid.ColumnHeadersDefaultCellStyle.BackColor = HeaderColor;
             grid.ColumnHeadersDefaultCellStyle.ForeColor = TextColor;
-            grid.ColumnHeadersDefaultCellStyle.Font = new Font("맑은 고딕", 9.5F, FontStyle.Regular);
+            grid.ColumnHeadersDefaultCellStyle.Font = new Font("맑은 고딕", 9F, FontStyle.Bold);
             grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = HeaderColor;
             grid.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
             grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(5, 0, 5, 0);
             grid.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
             grid.DefaultCellStyle.BackColor = Color.White;
             grid.DefaultCellStyle.ForeColor = TextColor;
-            grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(218, 237, 249);
+            grid.DefaultCellStyle.SelectionBackColor = DashboardTheme.Tint;
+            grid.AlternatingRowsDefaultCellStyle.BackColor = DashboardTheme.Field;
             grid.DefaultCellStyle.SelectionForeColor = TextColor;
             grid.DefaultCellStyle.Padding = new Padding(3, 0, 3, 0);
             grid.CellPainting += PaintGridHeader;
+            grid.CellFormatting += FormatGridStatus;
             for (var index = 0; index < headings.Length; index++)
                 grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = headings[index], Width = widths[index], SortMode = DataGridViewColumnSortMode.NotSortable });
             return grid;
@@ -165,11 +164,24 @@ namespace WebJku
                 var right = args.CellBounds.Right - 1;
                 var bottom = args.CellBounds.Bottom - 1;
                 args.Graphics.DrawLine(pen, args.CellBounds.Left, bottom, right, bottom);
-                var grid = sender as DataGridView;
-                if (grid != null && args.ColumnIndex < grid.ColumnCount - 1)
-                    args.Graphics.DrawLine(pen, right, args.CellBounds.Top, right, bottom);
+
             }
             args.Handled = true;
+        }
+
+        private static void FormatGridStatus(object sender, DataGridViewCellFormattingEventArgs args)
+        {
+            var grid = (DataGridView)sender;
+            if (args.ColumnIndex < 0 || args.RowIndex < 0) return;
+            var heading = grid.Columns[args.ColumnIndex].HeaderText;
+            if (heading != "상태" && heading != "수준" && heading != "활성") return;
+            var value = Convert.ToString(args.Value);
+            var color = value == "오류" ? DashboardTheme.Red :
+                value == "경고" ? DashboardTheme.Amber :
+                value == "최근 활동" || value == "예" ? DashboardTheme.Green :
+                value == "대기" || value == "아니오" ? DashboardTheme.Muted : TextColor;
+            args.CellStyle.ForeColor = color;
+            args.CellStyle.SelectionForeColor = color;
         }
 
         // Preserve actual stable identities without changing columns or ordering.

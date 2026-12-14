@@ -71,7 +71,7 @@ namespace WebJku
             {
                 var content = new Rectangle(bounds.Left + 14, bounds.Top + 12, bounds.Width - 28, bounds.Height - 24);
                 TextRenderer.DrawText(graphics, "OAuth 암호 갱신", titleFont,
-                    new Rectangle(content.Left + 2, content.Top, content.Width, 24), SidebarColor,
+                    new Rectangle(content.Left + 2, content.Top, content.Width, 24), DashboardTheme.Accent,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 graphics.DrawLine(separator, content.Left, content.Top + 29, content.Right, content.Top + 29);
 
@@ -94,8 +94,8 @@ namespace WebJku
                 var noteTextHeight = MeasureWrappedTextHeight(noteText, bodyFont, content.Width - 20);
                 var noteHeight = 31 + noteTextHeight + 9;
                 var note = new Rectangle(content.Left, y + 4, content.Width, noteHeight);
-                using (var background = new SolidBrush(Color.FromArgb(239, 247, 252)))
-                using (var border = new Pen(Color.FromArgb(160, 202, 229)))
+                using (var background = new SolidBrush(DashboardTheme.Tint))
+                using (var border = new Pen(DashboardTheme.Border))
                 {
                     graphics.FillRectangle(background, note);
                     graphics.DrawRectangle(border, note.Left, note.Top, note.Width - 1, note.Height - 1);
@@ -155,9 +155,9 @@ namespace WebJku
             var descriptionHeight = MeasureWrappedTextHeight(description, bodyFont, width - 49);
             var height = 31 + descriptionHeight + 8;
             var box = new Rectangle(left, y, width, height);
-            using (var background = new SolidBrush(Color.FromArgb(250, 251, 252)))
+            using (var background = new SolidBrush(DashboardTheme.Field))
             using (var border = new Pen(BorderColor))
-            using (var badge = new SolidBrush(SidebarColor))
+            using (var badge = new SolidBrush(DashboardTheme.Accent))
             {
                 graphics.FillRectangle(background, box);
                 graphics.DrawRectangle(border, box.Left, box.Top, box.Width - 1, box.Height - 1);
@@ -172,7 +172,7 @@ namespace WebJku
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(graphics, description, bodyFont,
                 new Rectangle(box.Left + 39, box.Top + 29, box.Width - 49, descriptionHeight),
-                Color.FromArgb(89, 97, 105), flags);
+                DashboardTheme.Muted, flags);
             y += height + 7;
         }
 
@@ -212,7 +212,7 @@ namespace WebJku
             {
                 var content = new Rectangle(bounds.Left + 14, bounds.Top + 12, bounds.Width - 28, bounds.Height - 24);
                 TextRenderer.DrawText(graphics, "작업 모드 안내", titleFont,
-                    new Rectangle(content.Left + 2, content.Top, content.Width, 24), SidebarColor,
+                    new Rectangle(content.Left + 2, content.Top, content.Width, 24), DashboardTheme.Accent,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 graphics.DrawLine(separator, content.Left, content.Top + 29, content.Right, content.Top + 29);
 
@@ -240,7 +240,7 @@ namespace WebJku
                 TextRenderer.DrawText(graphics,
                     "원자적 저장 · 안전한 되돌리기 · AGENTS.md 지침 확인 · 패치 사전 검증은 모든 모드에서 동일하게 유지됩니다.",
                     bodyFont, new Rectangle(content.Left + 2, safeTop + 24, content.Width - 4, 42),
-                    Color.FromArgb(89, 97, 105), flags);
+                    DashboardTheme.Muted, flags);
             }
         }
 
@@ -251,9 +251,9 @@ namespace WebJku
             const int height = 86;
             var box = new Rectangle(left, y, width, height);
             using (var background = new SolidBrush(recommended
-                ? Color.FromArgb(239, 247, 252)
-                : Color.FromArgb(250, 251, 252)))
-            using (var pen = new Pen(recommended ? Color.FromArgb(160, 202, 229) : BorderColor))
+                ? DashboardTheme.Tint
+                : DashboardTheme.Field))
+            using (var pen = new Pen(recommended ? DashboardTheme.Border : BorderColor))
             {
                 graphics.FillRectangle(background, box);
                 graphics.DrawRectangle(pen, box.Left, box.Top, box.Width - 1, box.Height - 1);
@@ -266,7 +266,7 @@ namespace WebJku
             if (recommended)
             {
                 var badge = new Rectangle(box.Left + 71, box.Top + 7, 42, 20);
-                using (var badgeBrush = new SolidBrush(SidebarColor)) graphics.FillRectangle(badgeBrush, badge);
+                using (var badgeBrush = new SolidBrush(DashboardTheme.Accent)) graphics.FillRectangle(badgeBrush, badge);
                 using (var badgeFont = new Font("맑은 고딕", 8F, FontStyle.Bold))
                     TextRenderer.DrawText(graphics, "권장", badgeFont, badge, Color.White,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
@@ -275,7 +275,7 @@ namespace WebJku
                 new Rectangle(box.Left + 10, box.Top + 31, box.Width - 20, 35), TextColor, flags);
             TextRenderer.DrawText(graphics, limits, bodyFont,
                 new Rectangle(box.Left + 10, box.Bottom - 22, box.Width - 20, 18),
-                Color.FromArgb(89, 97, 105),
+                DashboardTheme.Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             y += height + 7;
         }

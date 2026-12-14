@@ -18,6 +18,8 @@ namespace WebJku.Tests
         {
             // Older dotnet run invocations forward this unrecognized CLI option.
             args = args.Where(arg => arg != "--nologo").ToArray();
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
             var root = Path.Combine(Path.GetTempPath(), "webjku-tests-" + Guid.NewGuid().ToString("N"));
             try
             {
@@ -159,6 +161,7 @@ namespace WebJku.Tests
 
                 VerifyStableRows();
                 VerifyUpdateButton();
+                VerifyDashboardLayout(root);
                 VerifyDiagnosticRevision();
                 Assert(MainForm.RunningVersionTitle() == "🍪  v" + typeof(MainForm).Assembly.GetName().Version.ToString(3),
                     "title shows actual loaded UI version");
@@ -262,6 +265,174 @@ namespace WebJku.Tests
                 Assert(clicks == 2, "update button is usable again");
             }
             Console.WriteLine("Update button tests passed");
+        }
+
+        private static T DashboardField<T>(MainForm form, string name)
+        {
+            return (T)typeof(MainForm).GetField(name, System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic).GetValue(form);
+        }
+
+        private static void DashboardCall(MainForm form, string method, params object[] args)
+        {
+            typeof(MainForm).GetMethod(method, System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic).Invoke(form, args);
+        }
+
+        private static IEnumerable<Control> AllChildren(Control parent)
+        {
+            foreach (Control child in parent.Controls)
+            {
+                yield return child;
+                foreach (var nested in AllChildren(child)) yield return nested;
+            }
+        }
+
+        private static void VerifyDashboardLayout(string root)
+        {
+            var oldData = Environment.GetEnvironmentVariable("WEBJK_DATA_DIR");
+            var data = Path.Combine(root, "dashboard-fixture");
+            Environment.SetEnvironmentVariable("WEBJK_DATA_DIR", data);
+            try
+            {
+                using (var form = new MainForm(false))
+                {
+                    form.StartPosition = FormStartPosition.Manual;
+                    form.Location = new System.Drawing.Point(-30000, -30000);
+                    form.ShowInTaskbar = false;
+                    form.Show();
+                    try
+                    {
+                        var pages = DashboardField<Panel[]>(form, "_pages");
+                        var nav = DashboardField<List<Button>>(form, "_navigationButtons");
+                        var update = DashboardField<Button>(form, "_updateButton");
+                        var server = DashboardField<Control>(form, "_serverCard");
+                        var metrics = DashboardField<Control>(form, "_metricStrip");
+                        var values = DashboardField<Label[]>(form, "_metricValues");
+                        var auto = DashboardField<CheckBox>(form, "_autostart");
+                        var endpoint = DashboardField<TextBox>(form, "_endpoint");
+                        var token = DashboardField<TextBox>(form, "_ownerToken");
+                        var state = new Dictionary<string, object> {
+                            ["active_chat_sessions"] = 3, ["diagnostic_errors"] = 2, ["diagnostic_warnings"] = 18,
+                            ["work_profile"] = "balanced", ["tool_mode"] = "compact"
+                        };
+                        DashboardCall(form, "UpdateDashboard", state);
+                        DashboardCall(form, "SetStatus", "running");
+                        Assert(values[0].Text == "3" && values[1].Text == "2" && values[2].Text == "18",
+                            "dashboard metrics use server state");
+                        DashboardCall(form, "UpdateDashboard", new object[] { null });
+                        Assert(values.All(x => x.Text == "—"), "disconnected metrics must not report invented zero counts");
+                        DashboardCall(form, "UpdateDashboard", state);
+                        string previewDir = Environment.GetEnvironmentVariable("WEBJK_UI_PREVIEW_DIR");
+                        if (!string.IsNullOrWhiteSpace(previewDir)) Directory.CreateDirectory(previewDir);
+
+                        // All data in this fixture is synthetic, never a live token or user session.
+                        var sessions = DashboardField<DataGridView>(form, "_sessions");
+                        var connections = DashboardField<DataGridView>(form, "_connections");
+                        var diagnostics = DashboardField<DataGridView>(form, "_diagnostics");
+                        var rules = DashboardField<DataGridView>(form, "_pathRules");
+                        Assert(sessions.Columns.Count == 10 && connections.Columns.Count == 6 &&
+                            diagnostics.Columns.Count == 5 && rules.Columns.Count == 3 && !rules.ReadOnly,
+                            "all original table columns and permissions are preserved");
+                        foreach (int width in new[] { 900, 1120, 1440 })
+                        {
+                            form.ClientSize = new System.Drawing.Size(width, 800);
+                            foreach (int page in Enumerable.Range(0, 5))
+                            {
+                                nav[page].PerformClick();
+                                form.PerformLayout();
+                                Application.DoEvents();
+                                bool shared = MainForm.PageShowsServerMenu(page);
+                                Assert(server.Visible == shared && metrics.Visible == shared && update.Visible == shared,
+                                    "server card and metrics share page visibility: " + page);
+                                Assert(pages[page].Visible && pages.Where((p,i) => i != page).All(p => !p.Visible),
+                                    "exactly one page visible");
+                                Assert(nav.OfType<DashboardButton>().Count(b => b.Selected) == 1 &&
+                                    ((DashboardButton)nav[page]).Selected, "single selected navigation");
+                                if (shared)
+                                {
+                                    Assert(update.Right <= update.Parent.ClientSize.Width &&
+                                        update.Bottom <= update.Parent.ClientSize.Height &&
+                                        auto.Right <= auto.Parent.ClientSize.Width &&
+                                        auto.Bottom <= auto.Parent.ClientSize.Height,
+                                        "server commands and startup checkbox fit " + width + " / " + page +
+                                        " update=" + update.Bounds + " row=" + update.Parent.ClientSize +
+                                        " startup=" + auto.Bounds + " flow=" + auto.Parent.ClientSize);
+                                    Assert(endpoint.Width >= 100 && token.Width >= 100 && token.UseSystemPasswordChar &&
+                                        endpoint.ReadOnly && token.ReadOnly, "input fields fit and token is masked");
+                                    var copy = AllChildren(server).OfType<Button>().Where(b => b.Text == "복사").ToArray();
+                                    Assert(copy.Length == 2 && copy.All(b => Math.Abs(b.PointToScreen(new System.Drawing.Point(b.Width,0)).X -
+                                        update.PointToScreen(new System.Drawing.Point(update.Width,0)).X) <= 2),
+                                        "update right edge aligns with both Copy actions");
+                                }
+                                foreach (var button in AllChildren(pages[page]).OfType<Button>().Where(b => b.Visible))
+                                    Assert(button.Right <= button.Parent.ClientSize.Width && button.Bottom <= button.Parent.ClientSize.Height,
+                                        "page action fits " + width + " / " + page + ": " + button.Text);
+                                Assert(pages[page].Width > 500 && pages[page].Height > 250,
+                                    "page remains usable " + width + " / " + page);
+                                var description = DashboardField<Label>(form, "_pageDescription");
+                                Assert(description.Height >= description.Font.Height &&
+                                    description.Bottom <= description.Parent.ClientSize.Height &&
+                                    description.Parent.Bottom <= description.Parent.Parent.ClientSize.Height,
+                                    "page description fits its header");
+                                if (shared)
+                                    foreach (var value in values)
+                                    {
+                                        Assert(value.Height >= value.Font.Height && value.Bottom <= value.Parent.ClientSize.Height,
+                                            "metric value fits its card: " + value.AccessibleName + " " + value.Bounds);
+                                        var card = value.Parent.Parent;
+                                        Assert(card.Bottom <= metrics.ClientSize.Height && value.Parent.Bottom <= card.ClientSize.Height,
+                                            "whole metric card fits shared strip");
+                                    }
+
+                                if (width == 1120 && !string.IsNullOrWhiteSpace(previewDir))
+                                {
+                                    if (page == 0)
+                                    {
+                                        sessions.Rows.Add("웹쫀쿠 개발", "작업 중", "…a12b34c56d78", "로컬", "2026-12-14 09:15:00", "2026-12-14 11:26:32", 128, "read_text_files", "성공 · 4,829자", "ChatGPT");
+                                        sessions.Rows.Add("프로젝트 검토", "최근 활동", "…b12c34d56e78", "로컬", "2026-12-14 10:20:00", "2026-12-14 11:24:20", 42, "search_files", "성공 · 716자", "ChatGPT");
+                                        sessions.Rows.Add("파일 정리", "대기", "…c12d34e56f78", "로컬", "2026-12-14 08:03:00", "2026-12-14 10:58:12", 16, "workflow_inspect", "성공 · 1,240자", "ChatGPT");
+                                        sessions.ClearSelection();
+                                    }
+                                    if (page == 1)
+                                    {
+                                        connections.Rows.Add("127.0.0.1", "예", "2026-12-14 09:15:00", "2026-12-14 11:26:32", 128, "ChatGPT");
+                                        connections.Rows.Add("127.0.0.1", "아니오", "2026-12-14 08:03:00", "2026-12-14 10:58:12", 16, "Local MCP client");
+                                        connections.ClearSelection();
+                                    }
+                                    if (page == 2)
+                                    {
+                                        diagnostics.Rows.Add("2026-12-14 11:24:20", "경고", "MCP 도구", "apply_patch", "패치 문맥을 다시 확인해 주세요.");
+                                        diagnostics.Rows.Add("2026-12-14 11:15:11", "오류", "MCP 도구", "search_files", "격리된 예시 오류");
+                                        diagnostics.Rows.Add("2026-12-14 10:58:12", "정보", "서버", "startup", "서버를 시작했습니다.");
+                                        diagnostics.ClearSelection();
+                                    }
+                                    if (page == 3)
+                                    {
+                                        rules.Rows.Add(@"D:\Example\Projects", true, true);
+                                        rules.Rows.Add(@"D:\Example\Protected", true, false);
+                                        rules.ClearSelection();
+                                    }
+                                    using (var bitmap = new System.Drawing.Bitmap(form.ClientSize.Width, form.ClientSize.Height))
+                                    {
+                                        form.DrawToBitmap(bitmap, new System.Drawing.Rectangle(System.Drawing.Point.Empty, bitmap.Size));
+                                        bitmap.Save(Path.Combine(previewDir, "page-" + page + ".png"), System.Drawing.Imaging.ImageFormat.Png);
+                                    }
+                                }
+                            }
+                        }
+                        // Do not touch the live service, settings, or startup registry.
+                    }
+                    finally
+                    {
+                        typeof(MainForm).GetField("_exitRequested", System.Reflection.BindingFlags.Instance |
+                            System.Reflection.BindingFlags.NonPublic).SetValue(form, true);
+                        form.Close();
+                    }
+                }
+            }
+            finally { Environment.SetEnvironmentVariable("WEBJK_DATA_DIR", oldData); }
+            Console.WriteLine("Dashboard layout tests passed (5 pages, 3 window sizes, synthetic fixture)");
         }
 
         private static void VerifyAutomaticRestart(string root)
