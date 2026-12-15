@@ -99,8 +99,8 @@ MCP POST 응답은 완성된 문자열에 SSE 헤더만 붙이는 방식이 아�
 - `translation_batch`: 줄 대응 번역 전용. `start` 후 `commit_next`마다 현재 묶음 저장·완료선 기록·다음 묶음 반환을 한 호출로 처리
 - `translation_review_batch`: 기존 줄 대응 번역 검수 전용. 묶음 `pass` 기록 또는 수정 행 적용·완료선 기록·다음 묶음 반환을 한 호출로 처리
 - `task_plan`: 영속 계획·단계·체크포인트. 변경 시 최신 expected_revision을 전달하고 재시작 뒤 get으로 수동 재개한다. 자동 실행은 하지 않는다.
-- `desktop_control`: 부가 기능 설정에서 명시적 활성화(저장 설정이 없는 기존 설치는 WEBJK_ENABLE_DESKTOP_CONTROL=1). 현재 window_token을 확인하고 사용자 요청에 한해 confirm=true로 창을 제어한다. 실제 입력 전 동일 전경 창을 확인한다.
-- `browser_control`: 부가 기능 설정에서 명시적 활성화(저장 설정이 없는 기존 설치는 WEBJK_ENABLE_BROWSER_CONTROL=1). 새 격리 Chrome/Edge 세션만 제어하고 완료 후 close한다. 기존 프로필·임의 JavaScript·암호 입력은 지원하지 않는다.
+- `desktop_control`: 부가 기능 설정에서 명시적 활성화(저장 설정이 없는 기존 설치는 WEBJK_ENABLE_DESKTOP_CONTROL=1). 현재 window_token을 확인하고 사용자 요청에 한해 confirm=true로 창을 제어한다. 실제 입력 전 동일 전경 창을 확인한다. active/monitors/inspect는 창·DPI·모니터 정보를 반환한다. uia_tree는 스냅샷 인덱스만 반환하며 입력 값은 읽지 않는다. wait는 제한 시간 창 상태 대기, capture는 새 BMP 경로에 대상 클라이언트만 저장한다. 캡처 및 입력은 명시적 confirm=true가 필요하다.
+- `browser_control`: 부가 기능 설정에서 명시적 활성화(저장 설정이 없는 기존 설치는 WEBJK_ENABLE_BROWSER_CONTROL=1). 새 격리 Chrome/Edge 세션만 제어하고 완료 후 close한다. 기존 프로필·임의 JavaScript·암호 입력은 지원하지 않는다. ax_tree는 값 제외 접근성 스냅샷, wait는 제한 시간 조건 대기, fill_fields는 exact expected_url 및 confirm=true로 최대 8개 일반 텍스트 입력(자동 제출 요청 없음), capture는 새 PNG 경로에 뷰포트를 저장한다. 부분 실행은 다시 조회해 검증하며 무작정 재시도하지 않는다.
 - `inspect_document`: DOCX/XLSX/PPTX 및 지원 텍스트의 읽기 전용 추출. next_cursor와 expected_sha256을 함께 전달한다. PDF·구형 Office·문서 편집은 미지원이다.
 - `resumable_copy`: 목적지가 없는 일반 파일 복사를 명시적으로 시작하고 중단 후 status에서 recovery_id를 확인해 resume한다. 소스 및 접두부를 검증하며 기존 파일을 덮어쓰지 않는다. 다른 파일 전송은 기존 path_operation을 사용한다.
 

@@ -106,9 +106,9 @@ namespace WebJku
 
             ConfigureExtensionCheckBox(_extensionDesktop, "extensionDesktop", "Windows GUI 제어 사용");
             ConfigureExtensionCheckBox(_extensionBrowser, "extensionBrowser", "브라우저 제어 사용");
-            ExtensionRow(table, 58, ExtensionDescription("", "창 탐색·이동·크기·전경 입력 (화면 캡처 미지원)", _extensionDesktop),
+            ExtensionRow(table, 58, ExtensionDescription("", "창·모니터·접근성 트리·창 캡처·전경 입력", _extensionDesktop),
                 NewExtensionStatus("desktop_control"));
-            ExtensionRow(table, 58, ExtensionDescription("", "별도 Chrome / Edge 프로필, 탐색·탭·클릭·입력", _extensionBrowser),
+            ExtensionRow(table, 58, ExtensionDescription("", "격리 Chrome / Edge · 접근성 트리·대기·다중 입력·캡처", _extensionBrowser),
                 NewExtensionStatus("browser_control"));
             ExtensionRow(table, 40, ExtensionLabel("제어 기능은 기본적으로 꺼져 있습니다. 신뢰하는 MCP 클라이언트에서만 사용하세요. 기존 로그인 프로필에는 연결하지 않습니다.", true));
 

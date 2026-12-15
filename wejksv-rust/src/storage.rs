@@ -263,6 +263,7 @@ pub fn atomic_write_checked(path: &Path, payload: &[u8], expected: Option<&[u8]>
         || check_file_state(path, expected),
         expected.is_none(),
         expected.is_some(),
+        true,
         |file| Ok(file.write_all(payload)?),
     )
 }
@@ -274,6 +275,7 @@ pub fn atomic_write(path: &Path, payload: &[u8]) -> Result<()> {
         || Ok(()),
         false,
         false,
+        true,
         |file| Ok(file.write_all(payload)?),
     )
 }
@@ -284,7 +286,35 @@ pub fn atomic_write_new_with(
     path: &Path,
     writer: impl FnOnce(&mut fs::File) -> Result<()>,
 ) -> Result<()> {
-    atomic_write_impl(path, || check_file_state(path, None), true, false, writer)
+    atomic_write_impl(
+        path,
+        || check_file_state(path, None),
+        true,
+        false,
+        true,
+        writer,
+    )
+}
+
+/// New-file publication with a caller's path/authorization validation at both
+/// staging and the final no-replace rename.
+pub fn atomic_write_new_checked(
+    path: &Path,
+    payload: &[u8],
+    validate: impl Fn() -> Result<()>,
+) -> Result<()> {
+    use std::io::Write;
+    atomic_write_impl(
+        path,
+        || {
+            validate()?;
+            check_file_state(path, None)
+        },
+        true,
+        false,
+        false,
+        |file| Ok(file.write_all(payload)?),
+    )
 }
 
 fn atomic_write_impl(
@@ -292,9 +322,10 @@ fn atomic_write_impl(
     validate: impl Fn() -> Result<()>,
     no_replace: bool,
     preserve_metadata: bool,
+    create_parent: bool,
     writer: impl FnOnce(&mut fs::File) -> Result<()>,
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if create_parent && let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let name = path
@@ -476,6 +507,7 @@ impl JsonStore {
             },
             expected.is_none(),
             false,
+            true,
             |file| {
                 let mut output = Output {
                     file,

@@ -1,4 +1,4 @@
-"""Isolated end-to-end tests for the extended 0.9.40 tool surface."""
+"""Isolated end-to-end tests for the extended tool surface."""
 from __future__ import annotations
 
 import argparse
@@ -159,13 +159,25 @@ async def exercise_resume_after_crash(server):
 
 class Page(BaseHTTPRequestHandler):
     def do_GET(self):
-        body=b'<!doctype html><meta charset="utf-8"><title>Isolated fixture</title><h1>Browser fixture</h1><input id="entry"><button id="apply" onclick="document.getElementById(\'out\').textContent=document.getElementById(\'entry\').value">Apply</button><div id="out"></div>'
-        self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+        body=b'''<!doctype html><meta charset="utf-8"><title>Isolated fixture</title>
+<h1>Browser fixture</h1>
+<label for="entry">First field</label><input id="entry" class="ordinary">
+<label for="second">Second field</label><input id="second" class="ordinary" value="initial">
+<label for="password">Password</label><input id="password" type="password" value="FIXTURE_PASSWORD_SENTINEL">
+<input id="otp" autocomplete="one-time-code" value="FIXTURE_OTP_SENTINEL">
+<button id="apply" onclick="document.getElementById('out').textContent=document.getElementById('entry').value+' / '+document.getElementById('second').value">Apply</button>
+<div id="out"></div><div id="later" style="display:none">Delayed fixture marker</div>
+<button id="delay" onclick="setTimeout(()=>document.getElementById('later').style.display='block',300)">Delay</button>
+'''
+        try:
+            self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
     def log_message(self,*args):
         pass
 
 
-async def exercise_browser(server):
+async def exercise_browser(server, requested_engine=None):
     http=ThreadingHTTPServer(("127.0.0.1",0),Page)
     thread=threading.Thread(target=http.serve_forever,daemon=True);thread.start()
     try:
@@ -174,9 +186,11 @@ async def exercise_browser(server):
                 await session.initialize()
                 status=await call(session,"browser_control",{"action":"status"})
                 assert status["enabled"] and not status["sessions"]
-                engine="chrome" if status["chrome_available"] else "edge"
+                engine=requested_engine or ("chrome" if status["chrome_available"] else "edge")
                 if not (status["chrome_available"] or status["edge_available"]):
                     print("Browser SKIP: Chrome/Edge not installed",flush=True);return
+                if not status[engine+"_available"]:
+                    print(f"Browser SKIP: {engine} not installed",flush=True);return
                 await call(session,"browser_control",{"action":"launch","engine":engine},error=True)
                 launched=await call(session,"browser_control",{"action":"launch","engine":engine,"headless":True,"confirm":True})
                 bid=launched["browser_id"]
@@ -194,17 +208,56 @@ async def exercise_browser(server):
                         if "Browser fixture" in page["text"] and page["ready"]=="complete":break
                         assert anyio.current_time()<deadline,page
                         await anyio.sleep(.1)
-                    await call(session,"browser_control",dict(target,action="type",selector="#entry",text="한글 fixture",confirm=True))
+                    ready=await call(session,"browser_control",dict(target,action="wait",condition="ready",timeout_ms=2000))
+                    assert ready["matched"] and not ready["timed_out"],ready
+                    tree=await call(session,"browser_control",dict(target,action="ax_tree",max_nodes=128,max_depth=8))
+                    assert tree["values_omitted"] and tree["ids_snapshot_only"]
+                    assert any(n["name"]=="Browser fixture" for n in tree["nodes"]),tree
+                    assert "FIXTURE_PASSWORD_SENTINEL" not in json.dumps(tree) and "FIXTURE_OTP_SENTINEL" not in json.dumps(tree)
+                    assert all("value" not in n for n in tree["nodes"])
+                    batch=dict(target,action="fill_fields",expected_url=url,confirm=True)
+                    await call(session,"browser_control",dict(batch,fields=[{"selector":"#entry","text":"must-not-type"},{"selector":"#password","text":"reject"}]),error=True)
+                    await call(session,"browser_control",dict(batch,fields=[{"selector":"#entry","text":"must-not-type"},{"selector":"#otp","text":"reject"}]),error=True)
+                    await call(session,"browser_control",dict(batch,fields=[{"selector":".ordinary","text":"ambiguous"}]),error=True)
+                    await call(session,"browser_control",dict(batch,fields=[{"selector":"#entry","text":"duplicate"},{"selector":"input#entry","text":"duplicate alias"}]),error=True)
+                    await call(session,"browser_control",dict(batch,expected_url=url+"wrong",fields=[{"selector":"#entry","text":"wrong URL"}]),error=True)
                     await call(session,"browser_control",dict(target,action="click",selector="#apply",confirm=True))
                     page=await call(session,"browser_control",dict(target,action="snapshot"))
-                    assert "한글 fixture" in page["text"],page
+                    assert "must-not-type" not in page["text"] and "/ initial" in page["text"],page
+                    fields=[{"selector":"#entry","text":"한글 fixture"},{"selector":"#second","text":"replaced","replace":True}]
+                    await call(session,"browser_control",dict(batch,confirm=False,fields=fields),error=True)
+                    filled=await call(session,"browser_control",dict(batch,fields=fields))
+                    assert filled["all_completed"] and filled["completed"]==2 and not filled["submit_requested"],filled
+                    await call(session,"browser_control",dict(target,action="click",selector="#apply",confirm=True))
+                    page=await call(session,"browser_control",dict(target,action="snapshot"))
+                    assert "한글 fixture / replaced" in page["text"],page
+                    hidden=await call(session,"browser_control",dict(target,action="wait",condition="selector_hidden",selector="#later",timeout_ms=1000))
+                    assert hidden["matched"],hidden
+                    timed=await call(session,"browser_control",dict(target,action="wait",condition="selector_visible",selector="#missing",timeout_ms=300))
+                    assert timed["timed_out"] and not timed["matched"],timed
+                    await call(session,"browser_control",dict(target,action="click",selector="#delay",confirm=True))
+                    delayed=await call(session,"browser_control",dict(target,action="wait",condition="selector_visible",selector="#later",timeout_ms=2000))
+                    assert delayed["matched"],delayed
+                    marker=await call(session,"browser_control",dict(target,action="wait",condition="text_contains",text="Delayed fixture marker",timeout_ms=2000))
+                    assert marker["matched"],marker
+                    image=server.root/f"{engine}-capture.png"
+                    capture=dict(target,action="capture",output_path=str(image))
+                    await call(session,"browser_control",capture,error=True)
+                    assert not image.exists()
+                    saved=await call(session,"browser_control",dict(capture,confirm=True))
+                    raw=image.read_bytes()
+                    assert raw[:8]==b"\x89PNG\r\n\x1a\n" and saved["sha256"]==hashlib.sha256(raw).hexdigest()
+                    assert int.from_bytes(raw[16:20],"big")==saved["width"] and int.from_bytes(raw[20:24],"big")==saved["height"]
+                    await call(session,"browser_control",dict(capture,confirm=True),error=True)
+                    assert image.read_bytes()==raw
+                    await call(session,"browser_control",dict(capture,confirm=True,output_path=str(server.root/"missing"/"new.png")),error=True)
                     new=await call(session,"browser_control",dict(base,action="new_tab",url="about:blank",confirm=True))
                     assert (await call(session,"browser_control",dict(base,action="close_tab",tab_id=new["tab_id"],confirm=True)))["closed"]
                 finally:
                     closed=await call(session,"browser_control",{"action":"close","browser_id":bid,"confirm":True})
                     assert closed["closed"],closed
                 assert not (await call(session,"browser_control",{"action":"status"}))["sessions"]
-                print(f"Real {engine} isolated CDP PASS: navigation, rendered text, Unicode input, click, tab creation/close, profile cleanup={closed['profile_removed']}",flush=True)
+                print(f"Real {engine} isolated CDP PASS: AX value redaction, wait/timeout/dynamic element, validated multi-input and rejection, Unicode replace, PNG {saved['width']}x{saved['height']} {saved['bytes']} bytes/SHA256/no-overwrite, tabs, profile cleanup={closed['profile_removed']}",flush=True)
     finally:
         http.shutdown();http.server_close();thread.join(3)
 
@@ -222,6 +275,14 @@ $f=New-Object FixtureForm
 $f.Text='WebJK isolated window fixture'; $f.ShowInTaskbar=$false
 $f.StartPosition='Manual'; $f.Location=New-Object Drawing.Point(-2000,-2000)
 $f.Size=New-Object Drawing.Size(320,200)
+$f.BackColor=[Drawing.Color]::White
+$label=New-Object System.Windows.Forms.Label
+$label.Text='Fixture label'; $label.Location=New-Object Drawing.Point(12,12); $label.AutoSize=$true
+$button=New-Object System.Windows.Forms.Button
+$button.Text='Fixture button'; $button.AccessibleName='Fixture button'; $button.Location=New-Object Drawing.Point(12,44)
+$password=New-Object System.Windows.Forms.TextBox
+$password.UseSystemPasswordChar=$true; $password.Text='FIXTURE_SECRET_PASSWORD'; $password.Location=New-Object Drawing.Point(12,82)
+$f.Controls.Add($label); $f.Controls.Add($button); $f.Controls.Add($password)
 [System.Windows.Forms.Application]::Run($f)
 ''',encoding="utf-8")
     proc=subprocess.Popen(["powershell.exe","-NoProfile","-STA","-File",str(script)],creationflags=subprocess.CREATE_NO_WINDOW,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -242,14 +303,48 @@ $f.Size=New-Object Drawing.Size(320,200)
                 target={"window_token":token}
                 row=await call(session,"desktop_control",dict(target,action="inspect"))
                 assert row["pid"]==proc.pid,row
+                assert row["dpi"]>0 and row["client_origin"] is not None,row
+                displays=await call(session,"desktop_control",{"action":"monitors"})
+                assert displays["monitors"] and any(m["primary"] for m in displays["monitors"]),displays
+                wait=await call(session,"desktop_control",dict(target,action="wait",condition="title_contains",title_contains="isolated window",timeout_ms=1000))
+                assert wait["matched"],wait
+                timed=await call(session,"desktop_control",dict(target,action="wait",condition="title_contains",title_contains="not present",timeout_ms=300))
+                assert timed["timed_out"] and not timed["matched"],timed
+                tree=await call(session,"desktop_control",dict(target,action="uia_tree",max_nodes=64,max_depth=8,timeout_ms=10000))
+                assert tree["values_omitted"] and tree["indices_snapshot_only"] and any(n["name"]=="Fixture button" for n in tree["nodes"]),tree
+                assert "FIXTURE_SECRET_PASSWORD" not in json.dumps(tree)
+                image=server.root/"window-capture.bmp"
+                capture=dict(target,action="capture",output_path=str(image),timeout_ms=10000)
+                await call(session,"desktop_control",capture,error=True)
+                assert not image.exists()
+                saved=await call(session,"desktop_control",dict(capture,confirm=True))
+                raw=image.read_bytes()
+                assert raw[:2]==b"BM" and saved["sha256"]==hashlib.sha256(raw).hexdigest(),saved
+                assert saved["width"]==int.from_bytes(raw[18:22],"little",signed=True)
+                assert saved["height"]==abs(int.from_bytes(raw[22:26],"little",signed=True))
+                assert len(raw)==54+saved["width"]*saved["height"]*4 and any(raw[54:]),saved
+                await call(session,"desktop_control",dict(capture,confirm=True),error=True)
+                assert image.read_bytes()==raw
+                # The fixture is never activated; all actual input must be
+                # rejected. No cursor movement or keystrokes are sent to the user.
+                if not row["foreground"]:
+                    for action,opts in [("click",{"x":5,"y":5,"button":"right"}),("scroll",{"x":5,"y":5,"notches":1}),("drag",{"x":5,"y":5,"end_x":15,"end_y":15}),("mouse_move",{"x":5,"y":5})]:
+                        await call(session,"desktop_control",dict(target,action=action,confirm=True,**opts),error=True)
                 await call(session,"desktop_control",dict(target,action="move_resize",x=-2100,y=-2100,width=360,height=240),error=True)
                 await call(session,"desktop_control",dict(target,action="move_resize",x=-2100,y=-2100,width=360,height=240,confirm=True))
                 await anyio.sleep(.2)
                 row=await call(session,"desktop_control",dict(target,action="inspect"))
                 assert row["rect"]["width"]==360 and row["rect"]["height"]==240,row
-                proc.terminate();proc.wait(5)
+                async def close_fixture():
+                    await anyio.sleep(.3)
+                    proc.terminate()
+                    await anyio.to_thread.run_sync(proc.wait,5)
+                async with anyio.create_task_group() as group:
+                    group.start_soon(close_fixture)
+                    closed=await call(session,"desktop_control",dict(target,action="wait",condition="closed",timeout_ms=3000))
+                    assert closed["matched"],closed
                 await call(session,"desktop_control",dict(target,action="inspect"),error=True)
-                print("Real Win32 fixture PASS: PID-filtered inventory, token validation, no-activation resize, confirmation gate, stale handle refusal; no desktop input sent",flush=True)
+                print(f"Real Win32 fixture PASS: UIA {len(tree['nodes'])} nodes/password omission, monitor/DPI, wait/timeout/closed, BMP {saved['width']}x{saved['height']} SHA256/no-overwrite, no-activation resize, confirmation and foreground gates, stale refusal; no desktop input sent",flush=True)
     finally:
         if proc.poll() is None:proc.terminate();proc.wait(5)
 
@@ -264,7 +359,9 @@ async def run(executable, suite):
         if suite in ("all","resume"):
             with Server(executable,root/"resume") as server:await exercise_resume_after_crash(server)
         if suite in ("all","browser"):
-            with Server(executable,root/"browser",browser_control=True) as server:await exercise_browser(server)
+            with Server(executable,root/"browser",browser_control=True) as server:
+                for engine in ("chrome","edge"):
+                    await exercise_browser(server,engine)
         if suite in ("all","desktop"):
             with Server(executable,root/"desktop",desktop_control=True) as server:await exercise_desktop(server)
 

@@ -66,6 +66,9 @@ def smoke(args, mode, count):
             _, r = rpc(2, "tools/list", {})
             names = {x["name"] for x in r["tools"]}
             assert len(r["tools"]) == count and len(names) == count
+            catalog = {x["name"]:x["inputSchema"]["properties"] for x in r["tools"]}
+            assert {"active","monitors","uia_tree","capture","wait","scroll","drag","maximize"} <= set(catalog["desktop_control"]["action"]["enum"])
+            assert {"ax_tree","wait","fill_fields","capture"} <= set(catalog["browser_control"]["action"]["enum"])
             specialists = {"repo_map","repo_symbols","project_profile","detect_test_commands","git_status","git_diff","file_info","workspace_doctor"}
             assert specialists <= names if mode == "full" else not (specialists & names)
             _, r = rpc(3, "tools/call", {"name":"read_text_file","arguments":{"path":str(root / "한글.txt")}})
@@ -119,13 +122,19 @@ def smoke(args, mode, count):
             task=call(12,"task_plan",{"action":"create","path":str(root),"title":"Smoke","steps":["Verify"],"request_id":"smoke-plan"})
             task=call(13,"task_plan",{"action":"update","plan_id":task["plan_id"],"expected_revision":1,"step_index":0,"step_state":"done","note":"Verified"})
             assert task["complete"] and task["revision"]==2 and not task["execution_automatic"]
-            assert not call(14,"desktop_control",{"action":"status"})["enabled"]
+            desktop=call(14,"desktop_control",{"action":"status"})
+            assert not desktop["enabled"] and desktop["capabilities"]["uia_tree"] and desktop["capabilities"]["window_capture_bmp"]
             assert not call(15,"browser_control",{"action":"status"})["enabled"]
             assert not call(16,"resumable_copy",{"action":"status"})["pending"]
             doc=call(17,"inspect_document",{"path":str(root/"한글.txt")})
             assert doc["units"][0]["text"]=="한글🙂" and doc["read_only"]
             repeat=call(18,"read_text_files",{"requests":[{"kind":"repo_symbols","path":str(root),"analysis_symbol_mode":"syntax","analysis_symbol_query":"release_probe"}],"max_total_chars":20000})
             assert repeat["results"][0]["result"]["syntax"]["cache_hits"]>=1
+            _, denied=rpc(19,"tools/call",{"name":"desktop_control","arguments":{"action":"monitors"}})
+            assert denied.get("isError"),denied
+            image=root/"disabled.png"
+            _, denied=rpc(20,"tools/call",{"name":"browser_control","arguments":{"action":"capture","browser_id":"disabled","tab_id":"disabled","output_path":str(image),"confirm":True}})
+            assert denied.get("isError") and not image.exists(),denied
             assert request("DELETE", "/wjk")[0] in (200,204)
             print(f"Release smoke PASS: version, HTTP/SSE, {mode} {count}, Unicode, workflow, syntax/cache/tree/dependencies, durable plan, document, disabled GUI/browser, transfer status")
         finally:
@@ -194,6 +203,7 @@ def extension_settings_smoke(args):
                 assert health["tool_count"]==(40 if mode=="full" else 21),health
                 capabilities=health["extension_capabilities"]
                 assert all(capabilities[k] for k in ("task_plan","syntax_cache","inspect_document","resumable_copy")),capabilities
+                assert capabilities["desktop_uia_capture"] and capabilities["browser_ax_capture"],capabilities
                 assert (capabilities["desktop_control"],capabilities["browser_control"])==(desktop,browser),capabilities
                 response_headers,_=rpc(1,"initialize",{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"settings-smoke","version":"1"}})
                 headers["Mcp-Session-Id"]=response_headers["mcp-session-id"]

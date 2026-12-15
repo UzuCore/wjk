@@ -67,6 +67,9 @@ pub(crate) struct AppState {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
+    if tools::desktop::maybe_run_helper() {
+        return;
+    }
     let args = Args::parse();
     let error_data_dir = args
         .data_dir
@@ -275,7 +278,9 @@ impl AppState {
                 "inspect_document": true,
                 "resumable_copy": self.paths.transfer_recovery.status(None)["storage_available"],
                 "desktop_control": self.desktop_control_enabled,
-                "browser_control": self.browser_control.enabled()
+                "browser_control": self.browser_control.enabled(),
+                "desktop_uia_capture": cfg!(windows),
+                "browser_ax_capture": cfg!(windows)
             },
             "child_environment": "sanitized",
             "running_processes": self.processes.count() + self.paths.active_searches() + self.paths.transfers.count(),

@@ -11,6 +11,7 @@ pub(crate) mod task_plan;
 mod text_window;
 pub(crate) mod transfer_recovery;
 pub(crate) mod transfers;
+pub(crate) mod visual_output;
 use crate::{
     config::PathRule,
     instructions,

@@ -1305,13 +1305,17 @@ fn tool_output_schema(name: &str) -> Value {
         ),
         "desktop_control" => output_obj(
             json!({"enabled":{"type":"boolean"},"windows":{"type":"array","items":{"type":"object"}},
-            "window_token":{"type":"string"},"accepted":{"type":"boolean"},"window":{"anyOf":[{"type":"object"},{"type":"null"}]}}),
+            "window_token":{"type":"string"},"accepted":{"type":"boolean"},"window":{"anyOf":[{"type":"object"},{"type":"null"}]},
+            "nodes":{"type":"array","items":{"type":"object"}},"monitors":{"type":"array","items":{"type":"object"}},
+            "matched":{"type":"boolean"},"timed_out":{"type":"boolean"},"output_path":{"type":"string"},"sha256":{"type":"string"},"saved":{"type":"boolean"}}),
             &[],
         ),
         "browser_control" => output_obj(
             json!({"browser_id":{"type":"string"},"tab_id":{"type":"string"},
             "enabled":{"type":"boolean"},"sessions":{"type":"array","items":{"type":"object"}},
-            "tabs":{"type":"array","items":{"type":"object"}},"text":{"type":"string"},"closed":{"type":"boolean"}}),
+            "tabs":{"type":"array","items":{"type":"object"}},"text":{"type":"string"},"closed":{"type":"boolean"},
+            "nodes":{"type":"array","items":{"type":"object"}},"matched":{"type":"boolean"},"timed_out":{"type":"boolean"},
+            "completed":{"type":"integer"},"all_completed":{"type":"boolean"},"output_path":{"type":"string"},"sha256":{"type":"string"},"saved":{"type":"boolean"}}),
             &[],
         ),
         "inspect_document" => output_obj(
@@ -1554,17 +1558,30 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
             "request_id":{"type":"string","maxLength":128},"plan_id":{"type":"string","maxLength":32},"expected_revision":{"type":"integer","minimum":1},
             "step_index":{"type":"integer","minimum":0,"maximum":31},"step_state":{"type":"string","enum":["pending","running","done","blocked","skipped"]},
             "note":{"type":"string","maxLength":1000},"confirm":{"type":"boolean","default":false}}),&["action"]),write.clone()));
-    all.push(descriptor("desktop_control","Opt-in Windows desktop inventory and targeted control. Requires explicit activation in WebJK extension settings (legacy environment-only installs: WEBJK_ENABLE_DESKTOP_CONTROL=1). list/inspect return a live window_token; mutations require confirm=true. Click coordinates are relative to target client area. Input requires the same visible foreground window. No automatic activation for input; do not blindly replay.",
-        obj(json!({"action":{"type":"string","enum":["status","list","inspect","focus","minimize","restore","move_resize","click","type","key"]},
+    all.push(descriptor("desktop_control","Opt-in Windows inventory, UI Automation ControlView snapshot, client-only BMP capture, monitor/DPI inventory, condition wait and targeted foreground input. Enable in WebJK extension settings. Use current window_token. UIA node indices are snapshot-only and values are omitted. Capture requires confirm=true and a new .bmp output_path; no whole-screen fallback. All mutations require confirm=true. Pointer coordinates are relative to client area; scroll uses signed notches; drag uses end_x/end_y. No automatic activation for input; verify state and never blindly replay.",
+        obj(json!({"action":{"type":"string","enum":["status","list","active","inspect","monitors","uia_tree","capture","wait","focus","minimize","restore","maximize","move_resize","click","mouse_move","scroll","drag","type","key"]},
             "window_token":{"type":"string","maxLength":80},"pid":{"type":"integer","minimum":1},"max_windows":{"type":"integer","minimum":1,"maximum":128},
             "x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":64,"maximum":16384},"height":{"type":"integer","minimum":64,"maximum":16384},
+            "end_x":{"type":"integer"},"end_y":{"type":"integer"},"button":{"type":"string","enum":["left","right","middle"],"default":"left"},
+            "click_count":{"type":"integer","minimum":1,"maximum":2},"notches":{"type":"integer","minimum":-10,"maximum":10},
+            "axis":{"type":"string","enum":["vertical","horizontal"]},"condition":{"type":"string","enum":["visible","foreground","minimized","restored","maximized","title_contains","closed"]},
+            "title_contains":{"type":"string","maxLength":256},"timeout_ms":{"type":"integer","minimum":100,"maximum":10000},
+            "max_nodes":{"type":"integer","minimum":1,"maximum":128},"max_depth":{"type":"integer","minimum":1,"maximum":10},
+            "output_path":{"type":"string","description":"New BMP file in an existing writable directory; never overwrite"},
+            "instructions_digest":nullable("string",Value::Null),
             "text":{"type":"string","maxLength":2048},"key":{"type":"string","enum":["Enter","Escape","Tab","Backspace","Left","Right","Up","Down"]},
             "confirm":{"type":"boolean","default":false}}),&["action"]),execute.clone()));
-    all.push(descriptor("browser_control","Opt-in owned Chrome/Edge automation in a new isolated incognito profile. Requires explicit activation in WebJK extension settings (legacy environment-only installs: WEBJK_ENABLE_BROWSER_CONTROL=1). No attach to existing browser, arbitrary JavaScript or file URLs. Launch/new tab/navigation/click/type/close require confirm=true; input uses a visible CSS selector. Snapshot returns rendered text and links, not cookies or input values.",
-        obj(json!({"action":{"type":"string","enum":["status","launch","list_tabs","new_tab","navigate","snapshot","click","type","close_tab","close"]},
+    all.push(descriptor("browser_control","Opt-in owned isolated Chrome/Edge automation. Enable in WebJK extension settings. No attach to existing browser, arbitrary JavaScript or file URLs. Snapshot/ax_tree/wait are bounded read-only actions; editable values are omitted from AX summaries. fill_fields requires confirm=true, exact expected_url and up to eight ordinary text inputs; replace selects text only, no submit request; partial work is not replay-safe. capture requires confirm=true and new PNG output_path; viewport only. All changes require confirm=true. Input requires a unique visible CSS selector; no password/OTP/payment fields.",
+        obj(json!({"action":{"type":"string","enum":["status","launch","list_tabs","new_tab","navigate","snapshot","ax_tree","wait","click","type","fill_fields","capture","close_tab","close"]},
             "engine":{"type":"string","enum":["chrome","edge"]},"headless":{"type":"boolean","default":true},
             "browser_id":{"type":"string","maxLength":32},"tab_id":{"type":"string","maxLength":128},"url":{"type":"string","maxLength":4096},
             "selector":{"type":"string","maxLength":1024},"text":{"type":"string","maxLength":8192},
+            "condition":{"type":"string","enum":["ready","selector_visible","selector_hidden","text_contains","url_equals"]},
+            "timeout_ms":{"type":"integer","minimum":100,"maximum":10000},"max_nodes":{"type":"integer","minimum":1,"maximum":128},"max_depth":{"type":"integer","minimum":1,"maximum":8},
+            "expected_url":{"type":"string","maxLength":4096},
+            "fields":{"type":"array","minItems":1,"maxItems":8,"items":obj(json!({"selector":{"type":"string","maxLength":1024},"text":{"type":"string","maxLength":2048},"replace":{"type":"boolean","default":false}}),&["selector","text"])},
+            "output_path":{"type":"string","description":"New PNG file in existing writable directory; never overwrite"},
+            "instructions_digest":nullable("string",Value::Null),
             "max_chars":{"type":"integer","minimum":1000,"maximum":30000},"confirm":{"type":"boolean","default":false}}),&["action"]),execute.clone()));
     all.push(descriptor("inspect_document","Read bounded text units from DOCX, XLSX, PPTX, UTF-8/UTF-16 text, Markdown, CSV/TSV, JSON or XML. No archive extraction, macros, formula evaluation or external relationships. PDF/legacy Office unsupported. For continuation use next_cursor and expected_sha256; inspect truncation flags.",
         obj(json!({"path":{"type":"string"},"cursor":{"type":"integer","minimum":0,"maximum":10000},"expected_sha256":{"type":"string","minLength":64,"maxLength":64},
@@ -2723,6 +2740,15 @@ fn transfer_action(
 async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext) -> Result<Value> {
     ctx.check(state)?;
     if name == "browser_control" {
+        let _capture_guard = if checked_str(a, "action")? == Some("capture") {
+            let guard = state.mutation_lane.lock().await;
+            ctx.check(state)?;
+            state.paths.recovery.require_clear(&ctx.auth.owner)?;
+            state.paths.transfer_recovery.require_clear()?;
+            Some(guard)
+        } else {
+            None
+        };
         let state_for_check = state.clone();
         let context = ctx.clone();
         return state
@@ -2841,7 +2867,8 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
             | "translation_batch"
             | "translation_review_batch"
             | "path_operation"
-    ) {
+    ) || (name == "desktop_control" && opt(a, "action") == Some("capture"))
+    {
         Some(state.mutation_lane.lock().await)
     } else {
         None
@@ -2861,8 +2888,9 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
             | "copy_path"
             | "delete_path"
             | "path_operation"
-    ) || (matches!(name, "translation_batch" | "translation_review_batch")
-        && opt(a, "action") != Some("status"))
+    ) || (name == "desktop_control" && opt(a, "action") == Some("capture"))
+        || (matches!(name, "translation_batch" | "translation_review_batch")
+            && opt(a, "action") != Some("status"))
     {
         p.recovery.require_clear(&ctx.auth.owner)?;
         p.transfer_recovery.require_clear()?;
@@ -3163,7 +3191,9 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
     let p = &state.paths;
     match name {
         "task_plan" => p.task_plans.call(p, &ctx.auth.owner, a),
-        "desktop_control" => crate::tools::desktop::call(a, state.desktop_control_enabled),
+        "desktop_control" => {
+            crate::tools::desktop::call(a, state.desktop_control_enabled, p, &|| ctx.check(state))
+        }
         "inspect_document" => crate::tools::documents::inspect(p, a),
         "list_roots" => Ok(json!({"roots":p.roots()})),
         "repo_map"
