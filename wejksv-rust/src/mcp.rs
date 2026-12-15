@@ -1554,13 +1554,13 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
             "request_id":{"type":"string","maxLength":128},"plan_id":{"type":"string","maxLength":32},"expected_revision":{"type":"integer","minimum":1},
             "step_index":{"type":"integer","minimum":0,"maximum":31},"step_state":{"type":"string","enum":["pending","running","done","blocked","skipped"]},
             "note":{"type":"string","maxLength":1000},"confirm":{"type":"boolean","default":false}}),&["action"]),write.clone()));
-    all.push(descriptor("desktop_control","Opt-in Windows desktop inventory and targeted control. Requires WEBJK_ENABLE_DESKTOP_CONTROL=1. list/inspect return a live window_token; mutations require confirm=true. Click coordinates are relative to target client area. Input requires the same visible foreground window. No automatic activation for input; do not blindly replay.",
+    all.push(descriptor("desktop_control","Opt-in Windows desktop inventory and targeted control. Requires explicit activation in WebJK extension settings (legacy environment-only installs: WEBJK_ENABLE_DESKTOP_CONTROL=1). list/inspect return a live window_token; mutations require confirm=true. Click coordinates are relative to target client area. Input requires the same visible foreground window. No automatic activation for input; do not blindly replay.",
         obj(json!({"action":{"type":"string","enum":["status","list","inspect","focus","minimize","restore","move_resize","click","type","key"]},
             "window_token":{"type":"string","maxLength":80},"pid":{"type":"integer","minimum":1},"max_windows":{"type":"integer","minimum":1,"maximum":128},
             "x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":64,"maximum":16384},"height":{"type":"integer","minimum":64,"maximum":16384},
             "text":{"type":"string","maxLength":2048},"key":{"type":"string","enum":["Enter","Escape","Tab","Backspace","Left","Right","Up","Down"]},
             "confirm":{"type":"boolean","default":false}}),&["action"]),execute.clone()));
-    all.push(descriptor("browser_control","Opt-in owned Chrome/Edge automation in a new isolated incognito profile. Requires WEBJK_ENABLE_BROWSER_CONTROL=1. No attach to existing browser, arbitrary JavaScript or file URLs. Launch/new tab/navigation/click/type/close require confirm=true; input uses a visible CSS selector. Snapshot returns rendered text and links, not cookies or input values.",
+    all.push(descriptor("browser_control","Opt-in owned Chrome/Edge automation in a new isolated incognito profile. Requires explicit activation in WebJK extension settings (legacy environment-only installs: WEBJK_ENABLE_BROWSER_CONTROL=1). No attach to existing browser, arbitrary JavaScript or file URLs. Launch/new tab/navigation/click/type/close require confirm=true; input uses a visible CSS selector. Snapshot returns rendered text and links, not cookies or input values.",
         obj(json!({"action":{"type":"string","enum":["status","launch","list_tabs","new_tab","navigate","snapshot","click","type","close_tab","close"]},
             "engine":{"type":"string","enum":["chrome","edge"]},"headless":{"type":"boolean","default":true},
             "browser_id":{"type":"string","maxLength":32},"tab_id":{"type":"string","maxLength":128},"url":{"type":"string","maxLength":4096},
@@ -3163,7 +3163,7 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
     let p = &state.paths;
     match name {
         "task_plan" => p.task_plans.call(p, &ctx.auth.owner, a),
-        "desktop_control" => crate::tools::desktop::call(a),
+        "desktop_control" => crate::tools::desktop::call(a, state.desktop_control_enabled),
         "inspect_document" => crate::tools::documents::inspect(p, a),
         "list_roots" => Ok(json!({"roots":p.roots()})),
         "repo_map"

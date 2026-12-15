@@ -135,6 +135,93 @@ def smoke(args, mode, count):
                 except subprocess.TimeoutExpired:
                     child.kill(); child.wait()
 
+def extension_settings_smoke(args):
+    """Verify settings persisted by the UI actually gate live tools."""
+    exe = args.exe.resolve()
+    with tempfile.TemporaryDirectory(prefix="wjk-extension-settings-") as tmp:
+        root = Path(tmp)
+        data = root / "data"
+        data.mkdir()
+        config = data / "webjk.config.json"
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        env = dict(os.environ, WEBJK_ROOT=str(root))
+        keys = ("WEBJK_TOOL_MODE", "WEBJK_ENABLE_DESKTOP_CONTROL", "WEBJK_ENABLE_BROWSER_CONTROL")
+        for key in keys:
+            env.pop(key, None)
+        owner = "extension-settings-test-token-123456"
+        def launch_and_check(configured, legacy, expected, source):
+            saved = {"version":1,"server":{"host":"127.0.0.1","port":port},"oauth":{"owner_token":owner},"work_profile":"safe","autostart":False}
+            if configured is not None:
+                saved["extensions"] = configured
+            config.write_text(json.dumps(saved), encoding="utf-8")
+            process = subprocess.Popen([str(exe), "--headless", "--data-dir", str(data)], cwd=exe.parent,
+                env=dict(env, **legacy), creationflags=subprocess.CREATE_NO_WINDOW)
+            headers = {"Accept":"application/json, text/event-stream","Content-Type":"application/json"}
+            def request(method, path, payload=None):
+                conn = http.client.HTTPConnection("127.0.0.1",port,timeout=5)
+                try:
+                    conn.request(method,path,body=None if payload is None else json.dumps(payload).encode(),headers=headers)
+                    response=conn.getresponse()
+                    return response.status, dict((k.lower(),v) for k,v in response.getheaders()), response.read(2*1024*1024)
+                finally:
+                    conn.close()
+            def rpc(i,method,params):
+                code, response_headers, raw=request("POST","/wjk",{"jsonrpc":"2.0","id":i,"method":method,"params":params})
+                assert code==200, raw
+                result=json.loads(next(line[6:] for line in raw.decode().splitlines() if line.startswith("data: ")))
+                assert result["id"]==i and "result" in result,result
+                return response_headers,result["result"]
+            try:
+                deadline=time.monotonic()+12
+                while time.monotonic()<deadline:
+                    assert process.poll() is None,process.returncode
+                    try:
+                        code,_,raw=request("GET","/healthz")
+                        if code==200:
+                            health=json.loads(raw)
+                            break
+                    except OSError:
+                        pass
+                    time.sleep(.1)
+                else:
+                    raise RuntimeError("extension settings server did not start")
+                mode, desktop, browser=expected
+                assert health["version"]==args.version and health["extension_settings_supported"],health
+                assert health["extension_settings_source"]==source and health["configured_extensions"]==configured,health
+                assert (health["tool_mode"],health["desktop_control_enabled"],health["browser_control_enabled"])==expected,health
+                assert health["tool_count"]==(40 if mode=="full" else 21),health
+                capabilities=health["extension_capabilities"]
+                assert all(capabilities[k] for k in ("task_plan","syntax_cache","inspect_document","resumable_copy")),capabilities
+                assert (capabilities["desktop_control"],capabilities["browser_control"])==(desktop,browser),capabilities
+                response_headers,_=rpc(1,"initialize",{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"settings-smoke","version":"1"}})
+                headers["Mcp-Session-Id"]=response_headers["mcp-session-id"]
+                headers["Mcp-Protocol-Version"]="2025-06-18"
+                assert request("POST","/wjk",{"jsonrpc":"2.0","method":"notifications/initialized"})[0]==202
+                _,catalog=rpc(2,"tools/list",{})
+                assert len(catalog["tools"])==health["tool_count"]
+                for rid,name,enabled in [(3,"desktop_control",desktop),(4,"browser_control",browser)]:
+                    _,result=rpc(rid,"tools/call",{"name":name,"arguments":{"action":"status"}})
+                    assert not result.get("isError") and result["structuredContent"]["enabled"]==enabled,result
+                assert request("DELETE","/wjk")[0] in (200,204)
+                persisted=json.loads(config.read_text(encoding="utf-8"))
+                assert persisted.get("extensions")==configured and persisted["oauth"]["owner_token"]==owner and persisted["work_profile"]=="safe",persisted
+                assert request("POST","/admin/shutdown?idle=1")[0]==200
+                process.wait(12)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try: process.wait(5)
+                    except subprocess.TimeoutExpired: process.kill();process.wait()
+        launch_and_check(None,{},("compact",False,False),"legacy_environment")
+        launch_and_check(None,dict(zip(keys,("full","1","1"))),("full",True,True),"legacy_environment")
+        launch_and_check({"tool_mode":"full","desktop_control":True,"browser_control":True},dict(zip(keys,("compact","0","0"))),
+            ("full",True,True),"config")
+        launch_and_check({"tool_mode":"compact","desktop_control":False,"browser_control":False},dict(zip(keys,("full","1","1"))),
+            ("compact",False,False),"config")
+        print("Extension settings PASS: legacy migration/env, persisted full/enable, explicit disable overrides env, actual MCP tool counts/status, graceful restart and configuration preservation")
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", type=Path)
@@ -142,5 +229,6 @@ def main():
     args = parser.parse_args()
     smoke(args, "compact", 21)
     smoke(args, "full", 40)
+    extension_settings_smoke(args)
 if __name__ == "__main__":
     main()

@@ -193,6 +193,7 @@ namespace WebJku
             BuildConnectionTab(_pages[ConnectionPageIndex]);
             BuildDiagnosticTab(_pages[DiagnosticPageIndex]);
             BuildPathPolicyTab(_pages[PathPolicyPageIndex]);
+            BuildExtensionsTab(_pages[ExtensionsPageIndex]);
             BuildAuthorityTab(_pages[AuthorityPageIndex]);
             _pageHost.Dock = DockStyle.Fill;
             _pageHost.Margin = new Padding(0);
@@ -426,7 +427,7 @@ namespace WebJku
                 ForeColor = DashboardTheme.SidebarMuted, Font = new Font("Segoe UI", 8F, FontStyle.Bold),
                 TextAlign = ContentAlignment.MiddleLeft }, 0, 1);
 
-            var menu = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 6, ColumnCount = 1,
+            var menu = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = MainTabTitles().Length + 1, ColumnCount = 1,
                 Margin = new Padding(0), BackColor = SidebarColor };
             menu.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             var titles = MainTabTitles();
@@ -436,7 +437,7 @@ namespace WebJku
                 menu.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
                 var button = new DashboardButton
                 {
-                    Text = titles[index], AccessibleName = titles[index], NavigationIcon = index,
+                    Text = titles[index], AccessibleName = titles[index], NavigationIcon = index == AuthorityPageIndex ? 4 : index == ExtensionsPageIndex ? 5 : index,
                     Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 2),
                     BackColor = DashboardTheme.Sidebar, ForeColor = DashboardTheme.SidebarInk,
                     Font = new Font("Segoe UI", 9.75F, FontStyle.Regular), Cursor = Cursors.Hand
@@ -556,6 +557,7 @@ namespace WebJku
                 "클라이언트별 접속 활동을 확인합니다.",
                 "오류와 경고를 점검하고 기록을 관리합니다.",
                 "경로별 읽기 및 쓰기 권한을 설정합니다.",
+                "도구 모드와 Windows·브라우저 제어를 설정하고 부가 기능의 실행 상태를 확인합니다.",
                 "MCP 클라이언트에 전달되는 기본 지침입니다."
             }[index];
             UpdateServerMenuVisibility(PageShowsServerMenu(index));

@@ -67,7 +67,8 @@ namespace WebJku
         private const int ConnectionPageIndex = 1;
         private const int DiagnosticPageIndex = 2;
         private const int PathPolicyPageIndex = 3;
-        private const int AuthorityPageIndex = 4;
+        private const int ExtensionsPageIndex = 4;
+        private const int AuthorityPageIndex = 5;
         internal const int DefaultWindowHeight = 800;
         internal const int MinimumWindowHeight = 800;
         internal const bool NewAccessRuleAllowsRead = true;
@@ -75,12 +76,12 @@ namespace WebJku
 
         internal static string[] MainTabTitles()
         {
-            return new[] { "채팅 세션", "접속 기록", "오류 진단", "접근 제한", "권위 문서" };
+            return new[] { "채팅 세션", "접속 기록", "오류 진단", "접근 제한", "부가 기능", "권위 문서" };
         }
 
         internal static bool PageShowsServerMenu(int pageIndex)
         {
-            return pageIndex >= SessionPageIndex && pageIndex < AuthorityPageIndex;
+            return pageIndex >= SessionPageIndex && pageIndex < ExtensionsPageIndex;
         }
 
         internal static string SessionDisplayName(Dictionary<string, object> row)
@@ -321,8 +322,9 @@ namespace WebJku
             try { _autostart.Checked = _server.IsAutostartEnabled(); }
             catch { _autostart.Checked = _config.Autostart; }
             UpdateEndpointPreview();
-            SetAuthority("compact");
+            SetAuthority(_config.Extensions.ToolMode);
             LoadPathRules();
+            LoadExtensionControls();
         }
 
         private async Task RefreshStateAsync(bool force = false)
@@ -340,6 +342,7 @@ namespace WebJku
                 catch { }
                 if (IsDisposed || Disposing || _updateApplying) return;
                 _state = state;
+                UpdateExtensionStatus(state);
                 if (state == null)
                 {
                     SetStatus(string.IsNullOrEmpty(_lastError) ? "stopped" : "error");

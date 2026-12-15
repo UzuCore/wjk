@@ -53,6 +53,7 @@ pub(crate) struct AppState {
     pub chats: state::ChatSessions,
     pub browser: state::BrowserClients,
     pub browser_control: tools::browser_control::Sessions,
+    pub desktop_control_enabled: bool,
     pub paths: tools::Paths,
     pub receipts: receipts::MutationReceipts,
     pub workflows: workflow::Workflows,
@@ -91,12 +92,8 @@ async fn run(args: Args) -> Result<()> {
         .unwrap_or(env::current_dir()?);
     let config = Config::load(data_dir.clone(), base_path, args.port)?;
     let port = config.server.port;
-    let tool_mode = env::var("WEBJK_TOOL_MODE")
-        .unwrap_or_else(|_| "compact".into())
-        .to_lowercase();
-    if !matches!(tool_mode.as_str(), "compact" | "full") {
-        anyhow::bail!("WEBJK_TOOL_MODE must be 'compact' or 'full'")
-    }
+    let extensions = config.effective_extensions()?;
+    let tool_mode = extensions.tool_mode.clone();
     let exe_dir = env::current_exe()?
         .parent()
         .unwrap_or(std::path::Path::new("."))
@@ -122,7 +119,11 @@ async fn run(args: Args) -> Result<()> {
         replay: Default::default(),
         chats: Default::default(),
         browser: Default::default(),
-        browser_control: tools::browser_control::Sessions::new(data_dir.join("browser-sessions")),
+        browser_control: tools::browser_control::Sessions::new(
+            data_dir.join("browser-sessions"),
+            extensions.browser_control,
+        ),
+        desktop_control_enabled: extensions.desktop_control,
         paths,
         receipts: receipts::MutationReceipts::load(
             data_dir.join("state").join("mutation-receipts.json"),
@@ -263,8 +264,19 @@ impl AppState {
             },
             "process_isolation": tools::process_isolation_mode(),
             "conpty_available": tools::terminal_available(),
-            "desktop_control_enabled": tools::desktop::enabled(),
-            "browser_control_enabled": tools::browser_control::enabled(),
+            "desktop_control_enabled": self.desktop_control_enabled,
+            "browser_control_enabled": self.browser_control.enabled(),
+            "extension_settings_supported": true,
+            "extension_settings_source": if self.config.extensions.is_some() { "config" } else { "legacy_environment" },
+            "configured_extensions": self.config.extensions,
+            "extension_capabilities": {
+                "task_plan": self.paths.task_plans.available(),
+                "syntax_cache": true,
+                "inspect_document": true,
+                "resumable_copy": self.paths.transfer_recovery.status(None)["storage_available"],
+                "desktop_control": self.desktop_control_enabled,
+                "browser_control": self.browser_control.enabled()
+            },
             "child_environment": "sanitized",
             "running_processes": self.processes.count() + self.paths.active_searches() + self.paths.transfers.count(),
             "active_searches": self.paths.active_searches(),

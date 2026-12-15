@@ -23,9 +23,6 @@ use uuid::Uuid;
 const MAX_SESSIONS: usize = 4;
 const MAX_TABS: usize = 32;
 const MAX_MESSAGE: usize = 2 * 1024 * 1024;
-pub fn enabled() -> bool {
-    cfg!(windows) && std::env::var("WEBJK_ENABLE_BROWSER_CONTROL").as_deref() == Ok("1")
-}
 fn invalid(message: &str) -> anyhow::Error {
     user(ToolErrorKind::InvalidInput, message)
 }
@@ -97,14 +94,19 @@ impl Session {
 }
 pub struct Sessions {
     root: PathBuf,
+    enabled: bool,
     rows: tokio::sync::Mutex<HashMap<String, Session>>,
 }
 impl Sessions {
-    pub fn new(root: PathBuf) -> Self {
+    pub fn new(root: PathBuf, enabled: bool) -> Self {
         Self {
             root,
+            enabled: cfg!(windows) && enabled,
             rows: Default::default(),
         }
+    }
+    pub fn enabled(&self) -> bool {
+        self.enabled
     }
     pub async fn close_owner(&self, owner: &str, processes: &Processes) {
         let mut rows = self.rows.lock().await;
@@ -138,12 +140,12 @@ impl Sessions {
         check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     ) -> Result<Value> {
         let action = text(a, "action", 32)?;
-        if action == "status" && !enabled() {
+        if action == "status" && !self.enabled() {
             return Ok(json!({"enabled":false,"sessions":[]}));
         }
-        if !enabled() {
+        if !self.enabled() {
             return Err(invalid(
-                "browser control disabled; set WEBJK_ENABLE_BROWSER_CONTROL=1 before starting the server",
+                "browser control disabled; enable it in WebJK extension settings or set WEBJK_ENABLE_BROWSER_CONTROL=1 before starting the server",
             ));
         }
         let mut rows = self.rows.lock().await;

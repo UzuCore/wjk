@@ -17,6 +17,19 @@ namespace WebJku
         public bool Write { get; set; }
     }
 
+    internal sealed class ExtensionSettings
+    {
+        internal string ToolMode { get; set; } = "compact";
+        internal bool DesktopControl { get; set; }
+        internal bool BrowserControl { get; set; }
+
+        internal bool Matches(ExtensionSettings other)
+        {
+            return other != null && ToolMode == other.ToolMode &&
+                DesktopControl == other.DesktopControl && BrowserControl == other.BrowserControl;
+        }
+    }
+
     internal sealed class JsonStore
     {
         private const int MaxConfigBytes = 16 * 1024 * 1024;
@@ -61,6 +74,48 @@ namespace WebJku
                 lock (_gate)
                     return Convert.ToString(_data["work_profile"], CultureInfo.InvariantCulture);
             }
+        }
+
+        public ExtensionSettings Extensions
+        {
+            get { lock (_gate) return ReadExtensions(_data); }
+        }
+        public bool HasExtensionSettings
+        {
+            get { lock (_gate) return _data.ContainsKey("extensions"); }
+        }
+
+        public void SetExtensions(ExtensionSettings settings)
+        {
+            if (settings == null) throw new ArgumentNullException("settings");
+            if (settings.ToolMode != "compact" && settings.ToolMode != "full")
+                throw new ArgumentOutOfRangeException("settings");
+            Update(data =>
+            {
+                var extensions = GetMap(data, "extensions");
+                extensions["tool_mode"] = settings.ToolMode;
+                extensions["desktop_control"] = settings.DesktopControl;
+                extensions["browser_control"] = settings.BrowserControl;
+            });
+        }
+
+        private static ExtensionSettings ReadExtensions(Dictionary<string, object> data)
+        {
+            object value;
+            if (!data.TryGetValue("extensions", out value)) return new ExtensionSettings();
+            var map = value as Dictionary<string, object>;
+            if (map == null) throw new InvalidDataException("부가 기능 설정 형식이 올바르지 않습니다.");
+            object raw;
+            var mode = map.TryGetValue("tool_mode", out raw) ? raw as string : "compact";
+            if (mode != "compact" && mode != "full") throw new InvalidDataException("도구 모드가 올바르지 않습니다.");
+            Func<string, bool> flag = key =>
+            {
+                object enabled;
+                if (!map.TryGetValue(key, out enabled)) return false;
+                if (!(enabled is bool)) throw new InvalidDataException("부가 기능 설정 값이 올바르지 않습니다: " + key);
+                return (bool)enabled;
+            };
+            return new ExtensionSettings { ToolMode = mode, DesktopControl = flag("desktop_control"), BrowserControl = flag("browser_control") };
         }
 
         public PathAccessRule[] GetPathRules()
@@ -210,6 +265,9 @@ namespace WebJku
 
         private static void Normalize(Dictionary<string, object> data)
         {
+            // Missing settings are the legacy defaults. Do not add fields just
+            // by opening an old configuration or on a read-only UI refresh.
+            ReadExtensions(data);
             if (data.ContainsKey("version") && Convert.ToInt32(data["version"], CultureInfo.InvariantCulture) != 1)
                 throw new InvalidDataException("지원하지 않는 설정 파일 버전입니다.");
             data["version"] = 1;

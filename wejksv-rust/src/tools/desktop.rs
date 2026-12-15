@@ -4,20 +4,18 @@ use crate::tool_error::{ToolErrorKind, user};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-pub fn enabled() -> bool {
-    cfg!(windows) && std::env::var("WEBJK_ENABLE_DESKTOP_CONTROL").as_deref() == Ok("1")
-}
-pub fn call(a: &Value) -> Result<Value> {
+pub fn call(a: &Value, enabled: bool) -> Result<Value> {
+    let enabled = cfg!(windows) && enabled;
     let action = a["action"].as_str().unwrap_or("status");
     if action == "status" {
         return Ok(
-            json!({"enabled":enabled(),"platform":"windows","interactive_desktop_required":true}),
+            json!({"enabled":enabled,"platform":"windows","interactive_desktop_required":true}),
         );
     }
-    if !enabled() {
+    if !enabled {
         return Err(user(
             ToolErrorKind::InvalidInput,
-            "desktop control is disabled; set WEBJK_ENABLE_DESKTOP_CONTROL=1 explicitly before starting the server",
+            "desktop control is disabled; enable it in WebJK extension settings or set WEBJK_ENABLE_DESKTOP_CONTROL=1 before starting the server",
         ));
     }
     #[cfg(windows)]

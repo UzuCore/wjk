@@ -14,6 +14,7 @@
 - OAuth 상태 파일: `%LOCALAPPDATA%\webjk\webjk.oauth.json`
 - 서버 PID 파일: `%LOCALAPPDATA%\webjk\wejksv.pid`
 - 기본 도구 모드: `compact`(21개 도구, full 40개)
+- v0.9.41부터 UI의 **부가 기능**에서 Compact/Full 및 GUI/브라우저 제어를 저장하고 안전하게 재시작할 수 있다. 설정을 명시적으로 저장하면 설정 파일의 extensions 값이 기존 환경 변수보다 우선한다. 설정을 저장하지 않은 기존 CLI 설치는 종전 환경 변수 방식을 유지한다.
 
 웹쫀쿠는 로그인한 Windows 사용자의 권한으로 모든 로컬 드라이브와 PowerShell 명령에 접근할 수 있다. 외부 연결을 승인하는 것은 해당 사용자 권한을 원격 AI에 제공하는 것과 같다.
 
@@ -98,8 +99,8 @@ MCP POST 응답은 완성된 문자열에 SSE 헤더만 붙이는 방식이 아�
 - `translation_batch`: 줄 대응 번역 전용. `start` 후 `commit_next`마다 현재 묶음 저장·완료선 기록·다음 묶음 반환을 한 호출로 처리
 - `translation_review_batch`: 기존 줄 대응 번역 검수 전용. 묶음 `pass` 기록 또는 수정 행 적용·완료선 기록·다음 묶음 반환을 한 호출로 처리
 - `task_plan`: 영속 계획·단계·체크포인트. 변경 시 최신 expected_revision을 전달하고 재시작 뒤 get으로 수동 재개한다. 자동 실행은 하지 않는다.
-- `desktop_control`: WEBJK_ENABLE_DESKTOP_CONTROL=1 설정으로 명시적 활성화. 현재 window_token을 확인하고 사용자 요청에 한해 confirm=true로 창을 제어한다. 실제 입력 전 동일 전경 창을 확인한다.
-- `browser_control`: WEBJK_ENABLE_BROWSER_CONTROL=1 설정으로 명시적 활성화. 새 격리 Chrome/Edge 세션만 제어하고 완료 후 close한다. 기존 프로필·임의 JavaScript·암호 입력은 지원하지 않는다.
+- `desktop_control`: 부가 기능 설정에서 명시적 활성화(저장 설정이 없는 기존 설치는 WEBJK_ENABLE_DESKTOP_CONTROL=1). 현재 window_token을 확인하고 사용자 요청에 한해 confirm=true로 창을 제어한다. 실제 입력 전 동일 전경 창을 확인한다.
+- `browser_control`: 부가 기능 설정에서 명시적 활성화(저장 설정이 없는 기존 설치는 WEBJK_ENABLE_BROWSER_CONTROL=1). 새 격리 Chrome/Edge 세션만 제어하고 완료 후 close한다. 기존 프로필·임의 JavaScript·암호 입력은 지원하지 않는다.
 - `inspect_document`: DOCX/XLSX/PPTX 및 지원 텍스트의 읽기 전용 추출. next_cursor와 expected_sha256을 함께 전달한다. PDF·구형 Office·문서 편집은 미지원이다.
 - `resumable_copy`: 목적지가 없는 일반 파일 복사를 명시적으로 시작하고 중단 후 status에서 recovery_id를 확인해 resume한다. 소스 및 접두부를 검증하며 기존 파일을 덮어쓰지 않는다. 다른 파일 전송은 기존 path_operation을 사용한다.
 
@@ -126,7 +127,7 @@ MCP POST 응답은 완성된 문자열에 SSE 헤더만 붙이는 방식이 아�
 *** End Patch
 ```
 
-기존 개별 도구 이름이 필요한 경우에만 사용자 환경변수 `WEBJK_TOOL_MODE`를 `full`로 설정하고 서버를 재시작한다. full 모드는 기존 상세 도구 17개, 공통 도구 4개, 일반 일괄 도구 2개와 번역 전용 도구 2개를 포함해 25개를 노출한다. 기본 compact로 돌아가려면 환경변수를 제거한다.
+기존 개별 도구 이름이 필요한 경우 부가 기능에서 Full(40개)을 선택하고 저장 및 안전 재시작을 사용한다. 기본 Compact(21개)로 돌아갈 때도 같은 화면에서 변경한다. 저장 설정이 없는 기존 설치는 아래 환경 변수 방식을 유지한다.
 
 `project_instructions`는 기존 클라이언트를 위한 full 모드 호환 도구다. compact에서는 `open_workspace`가 AGENTS.md 본문·digest 반환과 작업공간 등록을 한 호출로 처리한다.
 
@@ -232,7 +233,7 @@ ChatGPT 연결 승인 화면에서는 UI에 표시되는 OAuth 암호를 사용�
 | 서버가 시작되지 않음 | 포트 `32147` 점유 여부, `%LOCALAPPDATA%\webjk\wejksv-error.log`, 실행파일 격리 여부 확인 |
 | 검색에서 ripgrep 오류 | `tools\rg.exe` 누락 또는 백신 격리 여부 확인. 정상 배포본은 `engine: rg`를 반환 |
 | 변경 도구가 AGENTS.md 확인 오류를 반환 | compact에서는 `open_workspace`, full에서는 `open_workspace` 또는 `project_instructions`를 호출하고 새 지침을 따른 뒤 재시도 |
-| 예전 도구 이름을 찾을 수 없음 | 0.4.0부터 기본값은 compact. 클라이언트를 새 도구 이름으로 갱신하거나 `WEBJK_TOOL_MODE=full` 설정 후 서버 재시작 |
+| 예전 도구 이름을 찾을 수 없음 | 0.4.0부터 기본값은 compact. 클라이언트를 새 도구 이름으로 갱신하거나 부가 기능에서 Full 저장 후 서버 재시작 |
 | `show_changes`가 Git 저장소 오류를 반환 | 대상 경로가 Git 저장소 안인지, `git.exe`가 PATH에 있는지 확인 |
 | 외부 요청이 `421` | 프록시의 `Host`와 `oauth.public_endpoint`의 호스트가 일치하는지 확인 |
 | 외부 요청이 `401` | 인증 전이라면 정상. 토큰이 있다면 OAuth 재연결 및 리소스 주소 확인 |

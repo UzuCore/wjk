@@ -69,7 +69,7 @@ namespace WebJku
         // Small monochrome line icons, independent of installed icon fonts.
         internal static void DrawIcon(Graphics graphics, int icon, Rectangle box, Color color)
         {
-            var glyphs = new[] { "\uE8BD", "\uE8AB", "\uE7BA", "\uEA18", "\uE8A5" };
+            var glyphs = new[] { "\uE8BD", "\uE8AB", "\uE7BA", "\uEA18", "\uE8A5", "\uE713" };
             if (icon >= 0 && icon < glyphs.Length)
             {
                 using (var font = new Font("Segoe Fluent Icons", 16f, FontStyle.Regular, GraphicsUnit.Pixel))
@@ -114,6 +114,16 @@ namespace WebJku
                         graphics.DrawLines(pen, new[] { new PointF(12,2), new PointF(12,6), new PointF(16,6) });
                         graphics.DrawLine(pen, 7, 10, 13, 10);
                         graphics.DrawLine(pen, 7, 14, 13, 14);
+                        break;
+                    case 5: // extensions / settings
+                        graphics.DrawEllipse(pen, 6, 6, 8, 8);
+                        graphics.DrawEllipse(pen, 2, 2, 16, 16);
+                        for (int i = 0; i < 8; i++)
+                        {
+                            double angle = i * Math.PI / 4;
+                            graphics.DrawLine(pen, (float)(10 + Math.Cos(angle) * 8), (float)(10 + Math.Sin(angle) * 8),
+                                (float)(10 + Math.Cos(angle) * 10), (float)(10 + Math.Sin(angle) * 10));
+                        }
                         break;
                 }
             }

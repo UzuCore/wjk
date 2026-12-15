@@ -86,6 +86,41 @@ impl WorkProfile {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtensionSettings {
+    pub tool_mode: String,
+    pub desktop_control: bool,
+    pub browser_control: bool,
+}
+
+impl Default for ExtensionSettings {
+    fn default() -> Self {
+        Self {
+            tool_mode: "compact".into(),
+            desktop_control: false,
+            browser_control: false,
+        }
+    }
+}
+
+impl ExtensionSettings {
+    fn from_legacy_environment() -> Result<Self> {
+        let tool_mode = std::env::var("WEBJK_TOOL_MODE")
+            .unwrap_or_else(|_| "compact".into())
+            .to_ascii_lowercase();
+        if !matches!(tool_mode.as_str(), "compact" | "full") {
+            bail!("tool mode must be 'compact' or 'full'");
+        }
+        let flag = |key: &str| std::env::var_os(key).is_some_and(|value| value == "1");
+        Ok(Self {
+            tool_mode,
+            desktop_control: cfg!(windows) && flag("WEBJK_ENABLE_DESKTOP_CONTROL"),
+            browser_control: cfg!(windows) && flag("WEBJK_ENABLE_BROWSER_CONTROL"),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "config_version")]
     pub version: u32,
@@ -99,6 +134,8 @@ pub struct Config {
     pub work_profile: WorkProfile,
     #[serde(default)]
     pub path_rules: Vec<PathRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<ExtensionSettings>,
     #[serde(default)]
     #[serde(skip)]
     pub path: PathBuf,
@@ -147,6 +184,7 @@ impl Default for Config {
             autostart: false,
             work_profile: WorkProfile::Balanced,
             path_rules: Vec::new(),
+            extensions: None,
             path: PathBuf::new(),
             data_dir: PathBuf::new(),
             base_path: PathBuf::new(),
@@ -216,6 +254,19 @@ fn normalize_issuer(value: &str) -> Result<String> {
 }
 
 impl Config {
+    pub fn effective_extensions(&self) -> Result<ExtensionSettings> {
+        // A saved UI setting must be authoritative, especially when the
+        // user turns off input control previously enabled via environment.
+        // Existing CLI/environment-only installs remain unchanged.
+        if let Some(settings) = &self.extensions {
+            let mut settings = settings.clone();
+            settings.desktop_control &= cfg!(windows);
+            settings.browser_control &= cfg!(windows);
+            Ok(settings)
+        } else {
+            ExtensionSettings::from_legacy_environment()
+        }
+    }
     pub fn load(data_dir: PathBuf, base_path: PathBuf, port_override: Option<u16>) -> Result<Self> {
         fs::create_dir_all(&data_dir)
             .with_context(|| format!("설정 디렉터리를 만들 수 없습니다: {}", data_dir.display()))?;
@@ -228,6 +279,11 @@ impl Config {
         };
         if config.version != 1 {
             bail!("지원하지 않는 설정 파일 버전입니다");
+        }
+        if let Some(settings) = &config.extensions {
+            if !matches!(settings.tool_mode.as_str(), "compact" | "full") {
+                bail!("invalid extensions.tool_mode");
+            }
         }
         config.server.host = loopback();
         config.oauth.public_endpoint = normalize_endpoint(&config.oauth.public_endpoint)?;
@@ -300,6 +356,40 @@ impl Config {
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn explicit_extensions_roundtrip_and_legacy_config_unchanged() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "webjk-extension-config-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let initial = Config::load(root.clone(), root.clone(), None)?;
+        let old = fs::read(&initial.path)?;
+        assert!(initial.extensions.is_none());
+        assert!(!String::from_utf8_lossy(&old).contains("\"extensions\""));
+        let mut loaded = Config::load(root.clone(), root.clone(), None)?;
+        assert_eq!(fs::read(&loaded.path)?, old);
+        let owner = loaded.oauth.owner_token.clone();
+        loaded.extensions = Some(ExtensionSettings {
+            tool_mode: "full".into(),
+            desktop_control: true,
+            browser_control: true,
+        });
+        loaded.save()?;
+        let mut saved = Config::load(root.clone(), root.clone(), None)?;
+        assert_eq!(saved.oauth.owner_token, owner);
+        let active = saved.effective_extensions()?;
+        assert_eq!(active.tool_mode, "full");
+        assert_eq!(active.desktop_control, cfg!(windows));
+        assert_eq!(active.browser_control, cfg!(windows));
+        saved.extensions = Some(ExtensionSettings::default());
+        saved.save()?;
+        let active = Config::load(root.clone(), root.clone(), None)?.effective_extensions()?;
+        assert_eq!(active.tool_mode, "compact");
+        assert!(!active.desktop_control && !active.browser_control);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn concurrent_atomic_writes_leave_one_complete_payload() {
