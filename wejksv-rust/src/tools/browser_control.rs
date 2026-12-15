@@ -14,7 +14,7 @@ use std::{
     fs,
     io::Read,
     net::{SocketAddr, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -25,6 +25,7 @@ const MAX_SESSIONS: usize = 4;
 const MAX_TABS: usize = 32;
 const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 const MAX_CAPTURE_MESSAGE: usize = 24 * 1024 * 1024;
+const PROFILE_CLEANUP_RETRY: Duration = Duration::from_secs(3);
 const EDITABLE_TEST: &str = "(e.matches('textarea,input:not([type]),input[type=text],input[type=search],input[type=email],input[type=tel],input[type=url],input[type=number]')||e.isContentEditable)&&!e.closest('input[type=password]')&&!/password|one-time-code|cc-|webauthn/i.test(e.getAttribute('autocomplete')||'')";
 
 struct Field {
@@ -203,11 +204,45 @@ impl Session {
     fn row(&self) -> Value {
         json!({"browser_id":self.id,"engine":self.engine,"headless":self.headless,"process_id":self.process_id,"isolated_profile":true})
     }
-    fn cleanup(&self) -> bool {
-        if identity(&self.profile).ok().flatten().as_ref() != Some(&self.profile_identity) {
+    async fn cleanup(&self) -> bool {
+        cleanup_profile(self.profile.clone(), self.profile_identity.clone()).await
+    }
+}
+
+// Terminating a job does not mean that Windows has finished releasing
+// every descendant's file handle. Retry transient sharing violations on
+// a blocking worker, never on a Tokio runtime worker. Recheck identity
+// each time; do not remove a path that has been replaced or redirected.
+async fn cleanup_profile(profile: PathBuf, expected: Identity) -> bool {
+    tokio::task::spawn_blocking(move || remove_owned_profile(&profile, &expected))
+        .await
+        .unwrap_or(false)
+}
+
+fn remove_owned_profile(profile: &Path, expected: &Identity) -> bool {
+    let deadline = Instant::now() + PROFILE_CLEANUP_RETRY;
+    loop {
+        let error = match identity(profile) {
+            Ok(None) => return true,
+            Ok(Some(actual)) if &actual == expected => match fs::remove_dir_all(profile) {
+                Ok(()) => return true,
+                Err(error) => error,
+            },
+            Ok(Some(_)) => return false,
+            Err(error) => match error.downcast::<std::io::Error>() {
+                Ok(error) => error,
+                Err(_) => return false,
+            },
+        };
+        if error.kind() == std::io::ErrorKind::NotFound {
+            // A missing descendant is not proof that the root disappeared.
+        } else if !matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145)) {
             return false;
         }
-        fs::remove_dir_all(&self.profile).is_ok()
+        if Instant::now() >= deadline {
+            return matches!(identity(profile), Ok(None));
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 pub struct Sessions {
@@ -236,7 +271,7 @@ impl Sessions {
         for id in ids {
             if let Some(s) = rows.remove(&id) {
                 if processes.stop(Some(owner), &s.process_id).await.is_ok() {
-                    s.cleanup();
+                    s.cleanup().await;
                 }
             }
         }
@@ -245,7 +280,7 @@ impl Sessions {
         let mut rows = self.rows.lock().await;
         for (_, s) in rows.drain() {
             if processes.stop(Some(&s.owner), &s.process_id).await.is_ok() {
-                s.cleanup();
+                s.cleanup().await;
             }
         }
     }
@@ -280,7 +315,7 @@ impl Sessions {
         for id in expired {
             if let Some(s) = rows.remove(&id) {
                 if processes.stop(Some(&s.owner), &s.process_id).await.is_ok() {
-                    s.cleanup();
+                    s.cleanup().await;
                 }
             }
         }
@@ -359,9 +394,7 @@ impl Sessions {
             ) {
                 Ok(job) => job,
                 Err(error) => {
-                    if identity(&profile).ok().flatten().as_ref() == Some(&profile_identity) {
-                        let _ = fs::remove_dir_all(&profile);
-                    }
+                    cleanup_profile(profile, profile_identity).await;
                     return Err(error);
                 }
             };
@@ -393,10 +426,8 @@ impl Sessions {
                 Ok(pair) => pair,
                 Err(error) => {
                     let stopped = processes.stop(Some(owner), &process_id).await.is_ok();
-                    if stopped
-                        && identity(&profile).ok().flatten().as_ref() == Some(&profile_identity)
-                    {
-                        let _ = fs::remove_dir_all(&profile);
+                    if stopped {
+                        cleanup_profile(profile, profile_identity).await;
                     }
                     return Err(error);
                 }
@@ -431,7 +462,7 @@ impl Sessions {
                     .await
                     .is_ok()
                 {
-                    session.cleanup();
+                    session.cleanup().await;
                 }
                 return Err(error);
             }
@@ -449,7 +480,9 @@ impl Sessions {
             check()?;
             processes.stop(Some(owner), &session.process_id).await?;
             rows.remove(id);
-            return Ok(json!({"browser_id":id,"closed":true,"profile_removed":session.cleanup()}));
+            return Ok(
+                json!({"browser_id":id,"closed":true,"profile_removed":session.cleanup().await}),
+            );
         }
         if action == "capture" {
             let output = super::visual_output::Target::prepare(paths, a, "png")?;
@@ -930,6 +963,48 @@ impl Cdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cleanup_refuses_replaced_profile_and_accepts_already_removed_profile() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("webjk-profile-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let profile = root.join("profile");
+        fs::create_dir(&profile)?;
+        let expected = identity(&profile)?.unwrap();
+        let moved = root.join("moved");
+        fs::rename(&profile, &moved)?;
+        fs::create_dir(&profile)?;
+        fs::write(profile.join("keep.txt"), b"replacement")?;
+        assert!(!remove_owned_profile(&profile, &expected));
+        assert_eq!(fs::read(profile.join("keep.txt"))?, b"replacement");
+        assert!(remove_owned_profile(&moved, &expected));
+        assert!(remove_owned_profile(&moved, &expected));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_waits_for_transient_sharing_violation() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let profile = std::env::temp_dir().join(format!("webjk-profile-{}", Uuid::new_v4()));
+        fs::create_dir(&profile)?;
+        let expected = identity(&profile)?.unwrap();
+        let file = profile.join("locked.txt");
+        fs::write(&file, b"fixture")?;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&file)?;
+        assert!(fs::remove_dir_all(&profile).is_err());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            drop(handle);
+        });
+        let removed = remove_owned_profile(&profile, &expected);
+        release.join().unwrap();
+        assert!(removed);
+        assert!(!profile.exists());
+        Ok(())
+    }
     #[test]
     fn ax_omits_editable_subtrees_and_value_properties() {
         let nodes = vec![

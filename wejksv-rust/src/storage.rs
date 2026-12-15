@@ -723,6 +723,43 @@ mod tests {
     }
 
     #[test]
+    fn disk_full_during_staging_preserves_original_and_removes_partial_file() -> Result<()> {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("wjk-disk-full-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let existing = root.join("existing.txt");
+        let new = root.join("new.txt");
+        fs::write(&existing, b"original")?;
+        for (path, no_replace, preserve_metadata) in [(&existing, false, true), (&new, true, false)]
+        {
+            let result = atomic_write_impl(
+                path,
+                || Ok(()),
+                no_replace,
+                preserve_metadata,
+                false,
+                |file| {
+                    file.write_all(b"partially staged bytes")?;
+                    // Inject a disk-full error at the actual publication boundary
+                    // without exhausting the user's drive.
+                    #[cfg(windows)]
+                    let disk_full = std::io::Error::from_raw_os_error(112);
+                    #[cfg(not(windows))]
+                    let disk_full = std::io::Error::from_raw_os_error(28);
+                    Err(disk_full.into())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(fs::read(&existing)?, b"original");
+            assert!(!new.exists());
+            assert_eq!(fs::read_dir(&root)?.count(), 1);
+        }
+        atomic_write(&existing, b"retry succeeded")?;
+        assert_eq!(fs::read(&existing)?, b"retry succeeded");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
     fn streamed_json_preserves_external_state_and_never_exceeds_budget() -> Result<()> {
         let root = std::env::temp_dir().join(format!("wjk-json-store-{}", uuid::Uuid::new_v4()));
         let path = root.join("snapshot.json");
