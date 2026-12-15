@@ -1164,6 +1164,9 @@ fn tool_output_schema(name: &str) -> Value {
                 "manifests":{"type":"array","items":{"type":"string"}},
                 "languages":{"type":"object"},"file_samples":{"type":"array","items":{"type":"object"}},
                 "symbols":{"type":"array","items":{"type":"object"}},
+                "references":{"type":"array","items":{"type":"object"}},
+                "syntax":{"type":"object"},"tree":{"type":"object"},
+                "dependency_analysis":{"type":"object"},
                 "commands":{"type":"array","items":{"type":"object"}},
                 "truncated":{"type":"boolean"},"scan_truncated":{"type":"boolean"}}),
             &[
@@ -1342,6 +1345,13 @@ fn specialist_properties(name: &str) -> Value {
                 props["analysis_max_symbols"] = json!({"type":"integer","minimum":1,"maximum":500});
                 props["analysis_symbol_query"] = json!({"type":"string","maxLength":128});
                 props["analysis_symbol_language"] = json!({"type":"string","maxLength":32});
+                add_syntax_options(&mut props);
+            }
+            if name == "repo_map" {
+                add_tree_options(&mut props);
+            }
+            if name == "project_profile" {
+                props["analysis_include_dependencies"] = json!({"type":"boolean","default":false});
             }
             if matches!(name, "project_profile" | "detect_test_commands") {
                 props["analysis_command_kind"] =
@@ -1370,16 +1380,32 @@ fn specialist_properties(name: &str) -> Value {
     props
 }
 
+fn add_syntax_options(props: &mut Value) {
+    props["analysis_symbol_mode"] =
+        json!({"type":"string","enum":["lexical","syntax"],"default":"lexical"});
+    props["analysis_include_references"] = json!({"type":"boolean","default":false,"description":"Syntax mode only: unresolved calls/imports/constructors/macros, not semantic references."});
+    props["analysis_max_references"] =
+        json!({"type":"integer","minimum":1,"maximum":500,"default":100});
+}
+fn add_tree_options(props: &mut Value) {
+    props["analysis_include_tree"] = json!({"type":"boolean","default":false});
+    props["analysis_tree_cursor"] =
+        json!({"type":"integer","minimum":0,"maximum":50000,"default":0});
+    props["analysis_tree_max_rows"] =
+        json!({"type":"integer","minimum":1,"maximum":1000,"default":100});
+    props["expected_tree_sha256"] = json!({"type":"string","minLength":64,"maxLength":64});
+}
+
 fn specialist_description(name: &str) -> &'static str {
     match name {
         "repo_map" => {
-            "Bounded repository overview: language counts, manifest paths and file samples without reading source declarations. Skips generated folders and reparse points."
+            "Bounded repository overview, manifest paths and file samples. Optional analysis_include_tree returns digest-checked metadata pages; continue with analysis_tree_cursor and expected_tree_sha256. Skips generated folders and reparse points."
         }
         "repo_symbols" => {
-            "Find lexical declarations by optional case-insensitive name substring and language, with file/line. Bounded read; not a semantic AST or LSP."
+            "Find declarations by name/language. Default lexical; analysis_symbol_mode=syntax uses in-process concrete syntax trees for Rust, C#, Python, JS and TS/TSX, with spans and scope; optionally include unresolved reference candidates. No semantic resolution or LSP."
         }
         "project_profile" => {
-            "Summarize project manifests, languages and fixed test/build/check/lint command candidates including nested projects. Does not execute commands."
+            "Summarize project manifests, languages and reviewable commands. Optional analysis_include_dependencies reports declared Cargo/npm/.NET/Python dependencies and in-scope local manifest candidates without resolving, fetching or executing anything."
         }
         "detect_test_commands" => {
             "Return reviewable test/build/check/lint command candidates and relative working directories, optionally filtered by kind. Does not execute scripts."
@@ -1422,23 +1448,27 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
             ro.clone(),
         ));
     }
+    let mut workspace_props = json!({
+        "path":{"type":"string","minLength":1},
+        "first_page_entries":{"anyOf":[{"type":"integer","minimum":1,"maximum":50},{"type":"null"}],"default":null},
+        "analyze_project":{"type":"boolean","default":false},
+        "analysis_max_entries":{"type":"integer","minimum":1,"maximum":50000},
+        "analysis_max_depth":{"type":"integer","minimum":1,"maximum":16},
+        "analysis_max_symbols":{"type":"integer","minimum":0,"maximum":500},
+        "analysis_max_chars":{"type":"integer","minimum":1000,"maximum":50000},
+        "analysis_include_generated":{"type":"boolean","default":false},
+        "analysis_symbol_query":{"type":"string","maxLength":128},
+        "analysis_symbol_language":{"type":"string","maxLength":32},
+        "analysis_include_commands":{"type":"boolean","default":false},
+        "analysis_include_dependencies":{"type":"boolean","default":false},
+        "analysis_command_kind":{"type":"string","enum":["test","build","check","lint"]}
+    });
+    add_syntax_options(&mut workspace_props);
+    add_tree_options(&mut workspace_props);
     all.push(descriptor(
         "open_workspace",
         "Register one project root for 24 hours and read its instructions. Optional first_page_entries and analyze_project return a bounded directory page and project language/manifest/declaration overview. Reuse the returned @workspace_id/ prefix with relative paths.",
-        obj(json!({
-            "path":{"type":"string","minLength":1},
-            "first_page_entries":{"anyOf":[{"type":"integer","minimum":1,"maximum":50},{"type":"null"}],"default":null},
-            "analyze_project":{"type":"boolean","default":false},
-            "analysis_max_entries":{"type":"integer","minimum":1,"maximum":50000},
-            "analysis_max_depth":{"type":"integer","minimum":1,"maximum":16},
-            "analysis_max_symbols":{"type":"integer","minimum":0,"maximum":500},
-            "analysis_max_chars":{"type":"integer","minimum":1000,"maximum":50000},
-            "analysis_include_generated":{"type":"boolean","default":false},
-            "analysis_symbol_query":{"type":"string","maxLength":128},
-            "analysis_symbol_language":{"type":"string","maxLength":32},
-            "analysis_include_commands":{"type":"boolean","default":false},
-            "analysis_command_kind":{"type":"string","enum":["test","build","check","lint"]}
-        }), &["path"]),
+        obj(workspace_props, &["path"]),
         ro.clone(),
     ));
     if full {
@@ -1975,6 +2005,42 @@ fn project_options(a: &Value, max_chars: usize) -> Result<crate::tools::project_
     {
         bail!("analysis_command_kind must be test, build, check or lint");
     }
+    let syntax_symbols = match checked_str(a, "analysis_symbol_mode")?.unwrap_or("lexical") {
+        "lexical" => false,
+        "syntax" => true,
+        _ => {
+            return Err(option_type_error(
+                "analysis_symbol_mode",
+                "lexical or syntax",
+            ));
+        }
+    };
+    let include_references = checked_bool(a, "analysis_include_references")?;
+    if include_references && !syntax_symbols {
+        return Err(option_type_error(
+            "analysis_include_references",
+            "requires analysis_symbol_mode=syntax",
+        ));
+    }
+    let tree_cursor = checked_usize(a, "analysis_tree_cursor")?.unwrap_or(0);
+    let expected_tree_sha256 = bounded_string("expected_tree_sha256", 64)?;
+    let include_tree = checked_bool(a, "analysis_include_tree")?;
+    if tree_cursor > 50000 || (!include_tree && (tree_cursor > 0 || expected_tree_sha256.is_some()))
+    {
+        return Err(option_type_error(
+            "analysis_tree_cursor",
+            "requires enabled tree and cursor within 0..50000",
+        ));
+    }
+    if expected_tree_sha256
+        .as_ref()
+        .is_some_and(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(option_type_error(
+            "expected_tree_sha256",
+            "64 hexadecimal characters",
+        ));
+    }
     Ok(crate::tools::project_analysis::Options {
         max_entries: checked_usize(a, "analysis_max_entries")?
             .unwrap_or(10000)
@@ -1991,6 +2057,17 @@ fn project_options(a: &Value, max_chars: usize) -> Result<crate::tools::project_
         symbol_language: bounded_string("analysis_symbol_language", 32)?,
         include_commands: checked_bool(a, "analysis_include_commands")?,
         command_kind,
+        syntax_symbols,
+        include_references,
+        max_references: checked_usize(a, "analysis_max_references")?
+            .unwrap_or(100)
+            .clamp(1, 500),
+        include_dependencies: checked_bool(a, "analysis_include_dependencies")?,
+        tree_cursor: include_tree.then_some(tree_cursor),
+        tree_max_rows: checked_usize(a, "analysis_tree_max_rows")?
+            .unwrap_or(100)
+            .clamp(1, 1000),
+        expected_tree_sha256: expected_tree_sha256.map(|s| s.to_ascii_lowercase()),
         view: crate::tools::project_analysis::View::Overview,
     })
 }

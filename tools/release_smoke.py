@@ -100,8 +100,18 @@ def smoke(args, mode, count):
             _,r=rpc(10,"tools/call",{"name":"workflow_apply","arguments":{"workflow_id":wid,"request_id":"smoke-no-approval",
                 "patch":f"*** Begin Patch\n*** Update File: {root/'lib.rs'}\n@@\n-pub fn release_probe() {{}}\n+pub fn changed_probe() {{}}\n*** End Patch"}})
             assert r.get("isError") and (root/"lib.rs").read_text(encoding="utf-8")=="pub fn release_probe() {}\n",r
+            _,r=rpc(11,"tools/call",{"name":"read_text_files","arguments":{"requests":[
+                {"kind":"repo_symbols","path":str(root),"analysis_symbol_mode":"syntax","analysis_symbol_query":"release_probe"},
+                {"kind":"repo_map","path":str(root),"analysis_include_tree":True,"analysis_tree_max_rows":1},
+                {"kind":"project_profile","path":str(root),"analysis_include_dependencies":True}
+            ],"max_total_chars":20000}})
+            assert not r.get("isError") and r["structuredContent"]["succeeded"]==3,r
+            syntax,tree,profile=[row["result"] for row in r["structuredContent"]["results"]]
+            assert syntax["symbols"][0]["name"]=="release_probe" and syntax["symbols"][0]["source"]=="syntax",syntax
+            assert not syntax["syntax"]["semantic_resolution"] and tree["tree"]["returned"]==1 and tree["tree"]["listing_sha256"],tree
+            assert any(p["name"]=="smoke" and p["ecosystem"]=="cargo" for p in profile["dependency_analysis"]["projects"]),profile
             assert request("DELETE", "/wjk")[0] in (200,204)
-            print(f"Release smoke PASS: version, actual HTTP/SSE, {mode} {count}, Unicode read, specialist batch, reviewed workflow/status/list/approval gate")
+            print(f"Release smoke PASS: version, actual HTTP/SSE, {mode} {count}, Unicode read, specialist batch, reviewed workflow/status/list/approval gate, native syntax/tree/dependencies")
         finally:
             if child.poll() is None:
                 child.terminate()

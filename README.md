@@ -1,6 +1,11 @@
 # 웹쫀쿠 (webjku / wejksv)
 
-### 현재 버전: 0.9.38
+### 현재 버전: 0.9.39
+
+- 구문 기반 심볼 분석: repo_symbols 및 프로젝트 혼합 조회에서 analysis_symbol_mode=syntax를 선택하면 Rust, C#, Python, JavaScript, TypeScript/TSX의 내장 Tree-sitter 파서를 사용합니다. 선언 이름의 UTF-8 바이트 위치(행/열은 1부터, 파일 바이트 오프셋은 0부터, 끝은 제외), 전체 선언 범위, 상위 스코프 및 구문 오류 여부를 반환합니다. analysis_include_references=true는 호출/가져오기/생성자/매크로 등의 미해결 구문 후보입니다. 타입·오버로드·동적 호출 해석이나 LSP는 아닙니다. 기존 lexical 모드는 기본값이며 지원하지 않는 언어는 syntax 모드에서 명시적으로 제외합니다.
+- 프로젝트 트리: repo_map의 analysis_include_tree=true로 정렬된 경로/종류/크기/수정시각 페이지를 조회합니다. analysis_tree_max_rows(최대 1000), analysis_tree_cursor 및 expected_tree_sha256을 사용해 이어가며 관측한 목록/메타데이터가 바뀌면 재조회합니다. 내용 해시 또는 원자적 파일시스템 스냅샷은 아니며 탐색 깊이/개수/출력 한도와 경로 정책을 따릅니다.
+- 정적 의존성: project_profile의 analysis_include_dependencies=true로 Cargo.toml, package.json, .NET 프로젝트/중앙 패키지 설정 및 pyproject.toml에 선언된 의존성과 스캔 범위 안에서 발견한 로컬 manifest 연결 후보를 반환합니다. 잠금 파일의 전이 의존성, MSBuild 조건/변수 및 실제 버전 해석은 수행하지 않습니다. 원격 URL·인증 값이나 프로젝트 스크립트 본문을 반환하지 않으며 네트워크 요청과 빌드를 실행하지 않습니다.
+- Compact 16 / Full 35 및 기존 UI, 설정, 도구 이름 유지. open_workspace(analyze_project=true) 또는 read_text_files(kind=project)에서 새 분석 옵션을 함께 사용할 수 있습니다. 파서는 네이티브 실행 파일에 링크되어 별도 프로그램 설치가 필요 없습니다. 신규 라이선스는 [third_party/project-analysis/NOTICES.md](third_party/project-analysis/NOTICES.md)와 배포 ZIP의 README에 포함합니다.
 
 - 선택형 검증 계획: 기존 workflow_inspect의 기본 legacy 모드는 유지합니다. verification_mode=reviewed는 변경 대상의 가장 가까운 프로젝트 manifest를 기준으로 test/check/lint/build 후보와 실행 cwd, 대상 매핑, 알려진 설정 파일 해시 및 미매핑 대상을 반환합니다. verification_kinds 및 verification_timeout_seconds(1~300초/단계)를 선택할 수 있습니다. 최대 8단계, 대상의 상위 디렉터리만 탐색하며 임의의 스크립트 본문을 명령으로 받지 않습니다.
 - workflow_apply는 reviewed 모드에서 verify=true일 때 반환된 verification_plan.plan_sha256을 approved_plan_sha256으로 정확하게 전달해야 합니다. 검증 계획, 대상 및 AGENTS.md 변경을 검사하고, 알려진 명령/설정/지침 파일을 같은 패치로 수정하는 자동 검증을 거절합니다. 해당 변경은 verify=false로 분리 후 명령을 다시 검토하십시오. 검증 전후 알려진 입력 및 대상 파일 해시를 확인하고 실패하면 가드된 undo를 시도합니다. 검사 대상 밖의 테스트/빌드 부작용은 롤백하지 않으며 외부 변경은 덮어쓰지 않습니다. 모든 스크립트·의존성을 해시하는 샌드박스가 아닙니다.

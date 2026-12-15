@@ -30,6 +30,7 @@ $rgPath = Join-Path $projectRoot 'tools\rg.exe'
 $secretScanPath = Join-Path $projectRoot 'tools\release_secret_scan.py'
 $safeUpdatePath = Join-Path $projectRoot 'tools\safe_update.ps1'
 $ripgrepLicenseDir = Join-Path $projectRoot 'third_party\ripgrep'
+$projectAnalysisNotices = Join-Path $projectRoot 'third_party\project-analysis\NOTICES.md'
 if (-not $Fast -and -not (Test-Path -LiteralPath $venvPython)) {
     python -m venv (Join-Path $projectRoot '.venv')
     if ($LASTEXITCODE -ne 0) { throw 'Python environment creation failed' }
@@ -44,7 +45,7 @@ if (-not (Test-Path -LiteralPath $iconPath)) {
 if (-not (Test-Path -LiteralPath $aiGuidePath)) {
     throw "AI install guide was not found: $aiGuidePath"
 }
-foreach ($requiredPath in @($rustManifest, $uiProject, $uiTestProject, $authorityCompactPath, $authorityFullPath, $rgPath, $ripgrepLicenseDir, $secretScanPath, $safeUpdatePath)) {
+foreach ($requiredPath in @($rustManifest, $uiProject, $uiTestProject, $authorityCompactPath, $authorityFullPath, $rgPath, $ripgrepLicenseDir, $projectAnalysisNotices, $secretScanPath, $safeUpdatePath)) {
     if (-not (Test-Path -LiteralPath $requiredPath)) {
         throw "Required build input was not found: $requiredPath"
     }
@@ -165,6 +166,9 @@ Copy-Item -LiteralPath (Join-Path $uiDist 'webjku.exe') -Destination $rootUiPath
 
 Copy-Item -LiteralPath (Join-Path $projectRoot 'README.md') -Destination (Join-Path $uiDist 'README.md') -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'README.md') -Destination (Join-Path $serverDist 'README.md') -Force
+# Keep the exact archive file set accepted by older release verifiers.
+# The existing README carries the full notices for newly linked parsers.
+[IO.File]::AppendAllText((Join-Path $serverDist 'README.md'), [Environment]::NewLine + [Environment]::NewLine + '---' + [Environment]::NewLine + [Environment]::NewLine + [IO.File]::ReadAllText($projectAnalysisNotices), [Text.UTF8Encoding]::new($false))
 New-Item -ItemType Directory -Force -Path $releaseRoot | Out-Null
 $packageRoot = Join-Path $releaseRoot 'webjku-package'
 if (Test-Path -LiteralPath $packageRoot) {
@@ -174,7 +178,7 @@ New-Item -ItemType Directory -Force -Path $packageRoot | Out-Null
 Copy-Item -LiteralPath (Join-Path $uiDist 'webjku.exe') -Destination (Join-Path $packageRoot 'webjku.exe') -Force
 Copy-Item -LiteralPath (Join-Path $serverDist 'wejksv.exe') -Destination (Join-Path $packageRoot 'wejksv.exe') -Force
 Copy-Item -LiteralPath (Join-Path $serverDist 'tools') -Destination (Join-Path $packageRoot 'tools') -Recurse -Force
-Copy-Item -LiteralPath (Join-Path $projectRoot 'README.md') -Destination (Join-Path $packageRoot 'README.md') -Force
+Copy-Item -LiteralPath (Join-Path $serverDist 'README.md') -Destination (Join-Path $packageRoot 'README.md') -Force
 Copy-Item -LiteralPath $aiGuidePath -Destination (Join-Path $packageRoot 'AI_INSTALL_GUIDE.md') -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $packageRoot 'third_party') | Out-Null
 Copy-Item -LiteralPath (Join-Path $serverDist 'third_party\ripgrep') -Destination (Join-Path $packageRoot 'third_party\ripgrep') -Recurse -Force

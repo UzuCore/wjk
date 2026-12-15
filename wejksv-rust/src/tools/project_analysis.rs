@@ -1,5 +1,8 @@
-//! Bounded read-only project reconnaissance. Declaration results are lexical
-//! hints, not an AST, language server, call graph, or semantic index.
+//! Bounded read-only project reconnaissance. Optional in-process concrete
+//! syntax trees and static manifest declarations are not semantic resolution.
+mod dependencies;
+mod syntax;
+mod tree;
 use super::{Paths, is_reparse, path_within};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -19,6 +22,13 @@ pub(crate) struct Options {
     pub symbol_language: Option<String>,
     pub include_commands: bool,
     pub command_kind: Option<String>,
+    pub syntax_symbols: bool,
+    pub include_references: bool,
+    pub max_references: usize,
+    pub include_dependencies: bool,
+    pub tree_cursor: Option<usize>,
+    pub tree_max_rows: usize,
+    pub expected_tree_sha256: Option<String>,
     pub view: View,
 }
 
@@ -101,6 +111,7 @@ fn manifest(path: &Path) -> bool {
             | "setup.cfg"
     ) || name.ends_with(".csproj")
         || name.ends_with(".fsproj")
+        || name.ends_with(".vbproj")
         || name.ends_with(".sln")
         || name.ends_with(".slnx")
 }
@@ -337,6 +348,15 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
     } else {
         0
     };
+    let use_syntax =
+        options.syntax_symbols && matches!(options.view, View::Overview | View::Symbols);
+    let include_refs = use_syntax && options.include_references;
+    let max_refs = options.max_references.min(500);
+    let mut syntax_engine = use_syntax.then(syntax::Engine::new);
+    let mut references = Vec::new();
+    let mut references_limited = false;
+    let mut unsupported_syntax_files = 0usize;
+    let mut tree = options.tree_cursor.map(|_| tree::Collector::new());
     let max_chars = options.max_chars.clamp(1000, 50000);
     let query = options.symbol_query.as_deref().unwrap_or("").to_lowercase();
     let language_filter = options.symbol_language.as_deref().unwrap_or("");
@@ -418,6 +438,9 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
                     continue;
                 }
                 directories += 1;
+                if let Some(tree) = tree.as_mut() {
+                    tree.add(&root, &path, &metadata);
+                }
                 if depth + 1 < max_depth {
                     children.push((path, depth + 1));
                 } else {
@@ -430,6 +453,9 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
                 continue;
             }
             files += 1;
+            if let Some(tree) = tree.as_mut() {
+                tree.add(&root, &path, &metadata);
+            }
             bytes = bytes.saturating_add(metadata.len());
             let lang = language(&path);
             if let Some(lang) = lang {
@@ -447,20 +473,38 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
                     json!({"path":relative(&root, &path),"language":lang,"bytes":metadata.len()}),
                 );
             }
-            if max_symbols == 0
+            if (max_symbols == 0 && !include_refs)
                 || (!language_filter.is_empty()
                     && !lang.is_some_and(|l| l.eq_ignore_ascii_case(language_filter)))
             {
                 continue;
             }
-            let Some(regex) = lang.and_then(pattern) else {
+            let Some(lang) = lang else {
                 continue;
             };
-            if symbols.len() >= max_symbols
+            let regex = if use_syntax {
+                if !syntax::supported(lang) {
+                    unsupported_syntax_files += 1;
+                    continue;
+                }
+                None
+            } else {
+                let Some(regex) = pattern(lang) else {
+                    continue;
+                };
+                Some(regex)
+            };
+            if (symbols.len() >= max_symbols && (!include_refs || references.len() >= max_refs))
+                || syntax_engine
+                    .as_ref()
+                    .is_some_and(syntax::Engine::exhausted)
                 || metadata.len() > MAX_SYMBOL_FILE_BYTES
                 || metadata.len() as usize > MAX_SYMBOL_BYTES.saturating_sub(symbol_bytes)
             {
                 symbol_limited = true;
+                if include_refs {
+                    references_limited = true;
+                }
                 continue;
             }
             let limit = (MAX_SYMBOL_FILE_BYTES as usize).min(MAX_SYMBOL_BYTES - symbol_bytes);
@@ -473,13 +517,37 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
             };
             symbol_bytes += raw.len();
             let text = match std::str::from_utf8(&raw) {
-                Ok(text) if !text.contains('\0') => text.trim_start_matches('\u{feff}'),
+                Ok(text) if !text.contains('\0') => {
+                    if use_syntax {
+                        text
+                    } else {
+                        text.trim_start_matches('\u{feff}')
+                    }
+                }
                 _ => {
                     symbol_errors += 1;
                     continue;
                 }
             };
             symbol_files += 1;
+            if let Some(engine) = syntax_engine.as_mut() {
+                let rows = engine.scan(
+                    lang,
+                    &path,
+                    &relative(&root, &path),
+                    text,
+                    &query,
+                    max_symbols.saturating_sub(symbols.len()),
+                    max_refs.saturating_sub(references.len()),
+                    include_refs,
+                );
+                symbols.extend(rows.symbols);
+                references.extend(rows.references);
+                symbol_limited |= rows.symbols_limited || engine.limited;
+                references_limited |= rows.references_limited || (include_refs && engine.limited);
+                continue;
+            }
+            let regex = regex.expect("lexical scanner selected");
             for (index, line) in text.lines().enumerate() {
                 if symbols.len() >= max_symbols {
                     symbol_limited = true;
@@ -513,13 +581,47 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
     if let Some(kind) = options.command_kind.as_deref() {
         commands.retain(|row| row["kind"].as_str() == Some(kind));
     }
-    let mut value = json!({"root":root,"analysis_kind":"bounded_filesystem_and_lexical_declarations",
+    let mut value = json!({"root":root,"analysis_kind":if use_syntax{"bounded_filesystem_and_concrete_syntax"}else{"bounded_filesystem_and_lexical_declarations"},
         "visited_entries":visited,"files":files,"directories":directories,"bytes":bytes,"languages":languages,
         "manifests":manifests,"file_samples":samples,"symbols":symbols,
         "symbol_files_read":symbol_files,"symbol_bytes_read":symbol_bytes,"symbol_read_errors":symbol_errors,
         "scan_truncated":scan_limited,"symbols_truncated":symbol_limited,"output_truncated":false,
         "skipped_generated":skipped_generated,"skipped_reparse":skipped_reparse,
         "skipped_denied":skipped_denied,"scan_errors":errors,"manifests_truncated":manifests_truncated});
+    if let Some(engine) = syntax_engine {
+        value["syntax"] = json!({"supported_languages":["Rust","C#","Python","JavaScript","TypeScript"],
+            "files_parsed":engine.parsed,"files_with_syntax_errors":engine.recovered,"parse_failures":engine.failed,
+            "nodes_visited":engine.nodes,"unsupported_language_files":unsupported_syntax_files,
+            "truncated":engine.limited,"semantic_resolution":false,"language_server_started":false,
+            "coordinates":"1-based lines and UTF-8 byte columns; 0-based end-exclusive file byte offsets"});
+        if include_refs {
+            value["references"] = json!(references);
+            value["references_truncated"] = json!(references_limited);
+        }
+    }
+    if options.include_dependencies {
+        value["dependency_analysis"] = dependencies::inspect(
+            paths,
+            &root,
+            &manifests,
+            manifests_truncated || scan_limited,
+        );
+    }
+    if let Some(tree) = tree {
+        let page = tree.page(
+            &root,
+            &tree::Options {
+                cursor: options.tree_cursor.unwrap_or(0),
+                max_rows: options.tree_max_rows,
+                expected: options.expected_tree_sha256.clone(),
+            },
+            max_entries,
+            max_depth,
+            options.include_generated,
+            scan_limited || errors > 0,
+        )?;
+        value["tree"] = page;
+    }
     if include_commands {
         value["commands"] = json!(commands);
         value["command_read_errors"] = json!(command_read_errors);
@@ -560,11 +662,37 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
             }
         }
     }
-    value["truncated"] = json!(scan_limited || symbol_limited || manifests_truncated);
+    value["truncated"] = json!(
+        scan_limited
+            || symbol_limited
+            || manifests_truncated
+            || references_limited
+            || value["dependency_analysis"]["truncated"] == true
+            || value["tree"]["scope_incomplete"] == true
+    );
     let mut output_chars = value.to_string().chars().count();
-    while output_chars > max_chars {
+    if output_chars > max_chars {
+        value["output_truncated"] = json!(true);
+        value["truncated"] = json!(true);
+        output_chars = value.to_string().chars().count();
+    }
+    loop {
+        if output_chars <= max_chars {
+            // Verify the exact serialized budget at the boundary. This
+            // accounts for changes to boolean fields and numeric counters.
+            output_chars = value.to_string().chars().count();
+            if output_chars <= max_chars {
+                break;
+            }
+        }
         let mut removed = false;
-        for key in ["symbols", "file_samples", "manifests", "commands"] {
+        for key in [
+            "file_samples",
+            "references",
+            "symbols",
+            "manifests",
+            "commands",
+        ] {
             if let Some(array) = value.get_mut(key).and_then(Value::as_array_mut)
                 && !array.is_empty()
             {
@@ -576,6 +704,27 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
                 removed = true;
                 break;
             }
+        }
+        if !removed {
+            for key in ["edges", "projects"] {
+                if let Some(array) = value
+                    .get_mut("dependency_analysis")
+                    .and_then(|graph| graph.get_mut(key))
+                    .and_then(Value::as_array_mut)
+                    && let Some(item) = array.pop()
+                {
+                    output_chars = output_chars.saturating_sub(
+                        item.to_string().chars().count() + usize::from(!array.is_empty()),
+                    );
+                    value["dependency_analysis"]["truncated"] = json!(true);
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        if !removed && let Some(delta) = tree::trim_last(&mut value) {
+            output_chars = output_chars.saturating_sub(delta);
+            removed = true;
         }
         if !removed {
             anyhow::bail!("project analysis summary exceeds max_chars");
@@ -590,6 +739,216 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
 mod tests {
     use super::*;
     use crate::config::PathRule;
+    #[test]
+    fn syntax_dependencies_tree_policy_and_page_drift() -> Result<()> {
+        let temp = std::env::temp_dir().join(format!("webjk-structure-{}", uuid::Uuid::new_v4()));
+        let root = temp.join("project");
+        for directory in [
+            "src",
+            "rustlib/src",
+            "web",
+            "shared",
+            "dotnet",
+            "private",
+            "target",
+            "python",
+        ] {
+            fs::create_dir_all(root.join(directory))?;
+        }
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='1.0.0'\n[dependencies]\nlocal={path='rustlib'}\nremote={git='https://SECRET_FIXTURE@example.invalid/repo'}\n[target.'cfg(windows)'.dependencies]\nwin='1'\n",
+        )?;
+        fs::write(
+            root.join("rustlib/Cargo.toml"),
+            "[package]\nname='local'\nversion='0.1.0'\n",
+        )?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "struct Worker;\nimpl Worker {\n pub\n async fn run(&self) { helper(); }\n}\n/*\nfn fake() {}\n*/\n",
+        )?;
+        fs::write(
+            root.join("web/package.json"),
+            r#"{"name":"web","dependencies":{"shared":"workspace:*","local":"file:../shared","outside":"file:../../outside","remote":"https://SECRET_FIXTURE@example.invalid/x"},"scripts":{"test":"DO_NOT_EXECUTE"}}"#,
+        )?;
+        fs::write(
+            root.join("shared/package.json"),
+            r#"{"name":"shared","version":"1.0.0"}"#,
+        )?;
+        fs::write(
+            root.join("web/main.tsx"),
+            "export class Worker { run(){ helper(); return <div/>; } }",
+        )?;
+        fs::write(
+            root.join("dotnet/App.csproj"),
+            r#"<Project><ItemGroup><ProjectReference Include="Core.csproj"/><PackageReference Include="Example" Version="1.2.3"/></ItemGroup></Project>"#,
+        )?;
+        fs::write(root.join("dotnet/Core.csproj"), "<Project/>")?;
+        fs::write(
+            root.join("dotnet/App.cs"),
+            "namespace Demo; class Worker { public void Run() { Helper(); } }",
+        )?;
+        fs::write(
+            root.join("python/pyproject.toml"),
+            "[project]\nname='python-fixture'\ndependencies=['requests>=2.0','pkg @ https://SECRET_FIXTURE@example.invalid/pkg']\n",
+        )?;
+        fs::write(
+            root.join("python/main.py"),
+            "class Worker:\n    def run(self):\n        helper()\n",
+        )?;
+        fs::write(root.join("private/hidden.rs"), "fn SECRET_FIXTURE() {}")?;
+        fs::write(
+            root.join("private/package.json"),
+            r#"{"name":"SECRET_FIXTURE"}"#,
+        )?;
+        fs::write(
+            root.join("target/generated.rs"),
+            "fn generated_fixture() {}",
+        )?;
+        let paths = Paths::new_with_rules(
+            root.clone(),
+            &root,
+            temp.join("state"),
+            vec![PathRule {
+                path: root.join("private"),
+                read: false,
+                write: false,
+            }],
+        );
+        let options = || Options {
+            max_entries: 1000,
+            max_depth: 8,
+            max_symbols: 100,
+            max_chars: 50000,
+            include_generated: false,
+            symbol_query: None,
+            symbol_language: None,
+            include_commands: true,
+            command_kind: None,
+            syntax_symbols: true,
+            include_references: true,
+            max_references: 100,
+            include_dependencies: true,
+            tree_cursor: Some(0),
+            tree_max_rows: 3,
+            expected_tree_sha256: None,
+            view: View::Overview,
+        };
+        let result = inspect(&paths, root.to_str().unwrap(), options())?;
+        assert_eq!(result["syntax"]["semantic_resolution"], false);
+        assert_eq!(result["syntax"]["files_parsed"], 4);
+        assert!(
+            result["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "run"
+                    && s["language"] == "Rust"
+                    && s["scope"] == json!(["Worker"]))
+        );
+        assert!(
+            result["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "Run" && s["language"] == "C#")
+        );
+        assert!(
+            result["references"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "helper")
+        );
+        assert!(!result.to_string().contains("SECRET_FIXTURE"), "{result}");
+        assert!(!result.to_string().contains("DO_NOT_EXECUTE"));
+        assert!(!result.to_string().contains("generated_fixture"));
+        assert!(
+            !result["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "fake")
+        );
+        let graph = &result["dependency_analysis"];
+        assert_eq!(graph["project_count"], 7);
+        let edges = graph["edges"].as_array().unwrap();
+        for (name, target) in [
+            ("local", "rustlib/Cargo.toml"),
+            ("shared", "shared/package.json"),
+            ("local", "shared/package.json"),
+            ("Core", "dotnet/Core.csproj"),
+        ] {
+            assert!(
+                edges
+                    .iter()
+                    .any(|e| e["name"] == name && e["target_manifest"] == target),
+                "{name} -> {target}: {graph}"
+            );
+        }
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["name"] == "outside" && e["target_manifest"].is_null())
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["name"] == "win" && e["conditional"] == true)
+        );
+        let digest = result["tree"]["listing_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let next = result["tree"]["next_cursor"].as_u64().unwrap() as usize;
+        let next_page = inspect(
+            &paths,
+            root.to_str().unwrap(),
+            Options {
+                view: View::Map,
+                tree_cursor: Some(next),
+                expected_tree_sha256: Some(digest.clone()),
+                include_dependencies: false,
+                ..options()
+            },
+        )?;
+        assert_eq!(next_page["tree"]["listing_sha256"], digest);
+        assert_eq!(next_page["tree"]["cursor"], next);
+        assert_ne!(
+            next_page["tree"]["entries"][0]["path"],
+            result["tree"]["entries"][0]["path"]
+        );
+        fs::write(root.join("added.txt"), "new")?;
+        assert!(
+            inspect(
+                &paths,
+                root.to_str().unwrap(),
+                Options {
+                    view: View::Map,
+                    tree_cursor: Some(next),
+                    expected_tree_sha256: Some(digest),
+                    ..options()
+                }
+            )
+            .is_err()
+        );
+        let tiny = inspect(
+            &paths,
+            root.to_str().unwrap(),
+            Options {
+                view: View::Map,
+                max_chars: 1600,
+                tree_max_rows: 1000,
+                include_dependencies: false,
+                ..options()
+            },
+        )?;
+        assert!(tiny.to_string().chars().count() <= 1600);
+        assert!(tiny["tree"]["returned"].as_u64().unwrap() > 0);
+        assert_eq!(tiny["tree"]["next_cursor"], tiny["tree"]["returned"]);
+        fs::remove_dir_all(temp)?;
+        Ok(())
+    }
     #[test]
     fn project_overview_bounds_and_policy() -> Result<()> {
         let root = std::env::temp_dir().join(format!("webjk-project-{}", uuid::Uuid::new_v4()));
@@ -637,6 +996,13 @@ mod tests {
             symbol_language: None,
             include_commands: false,
             command_kind: None,
+            syntax_symbols: false,
+            include_references: false,
+            max_references: 100,
+            include_dependencies: false,
+            tree_cursor: None,
+            tree_max_rows: 100,
+            expected_tree_sha256: None,
             view: View::Overview,
         };
         let result = inspect(&paths, root.to_str().unwrap(), opts())?;

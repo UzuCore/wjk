@@ -1370,7 +1370,66 @@ async def exercise_project_analysis(session: ClientSession, root: Path, mode: st
     assert len(limited["symbols"]) == 1 and limited["symbols_truncated"], limited
     assert batch.structured_content["returned_chars"] <= 5000, batch
     await exercise_specialists(session, fixture, mode)
+    await exercise_native_project_analysis(session, fixture / "native-analysis", mode)
     print(f"Project analysis {mode} PASS: manifests, languages, lexical declarations, generated exclusion, mixed batch bounds", flush=True)
+
+
+async def exercise_native_project_analysis(session: ClientSession, fixture: Path, mode: str) -> None:
+    fixture.mkdir(parents=True,exist_ok=True)
+    sources={
+        "lib.rs":"/*\nfn fake() {}\n*/\nstruct Worker;\nimpl Worker {\n pub\n fn run(&self) { helper(); }\n}\n",
+        "app.cs":"namespace Demo; class Worker { public void Run() { Helper(); } }",
+        "app.py":"class Worker:\n    def run(self):\n        helper()\n",
+        "app.js":"class Worker { run(){ helper(); } }\nimport x from './mod.js';",
+        "app.tsx":"class Worker { run(){ helper(); return <div/>; } }",
+    }
+    for name,text in sources.items():
+        (fixture/name).write_bytes(text.encode("utf-8"))
+    (fixture/"Cargo.toml").write_bytes(b"[package]\nname='native'\n[dependencies]\nchild={path='child'}\n")
+    (fixture/"child").mkdir(exist_ok=True)
+    (fixture/"child/Cargo.toml").write_bytes(b"[package]\nname='child'\nversion='0.1.0'\n")
+    (fixture/"package.json").write_text(json.dumps({"name":"native","dependencies":{"remote":"https://SECRET_NATIVE_FIXTURE@example.invalid/remote"}}),encoding="utf-8")
+    async def invoke(name,args,*,error=False):
+        if mode=="full":
+            result=await session.call_tool(name,args)
+            assert bool(result.is_error)==error,(name,result)
+            return None if error else result.structured_content
+        result=await session.call_tool("read_text_files",{"requests":[dict(args,kind=name)],"max_total_chars":40000})
+        assert not result.is_error,result
+        row=result.structured_content["results"][0]
+        assert row["kind"]==name and ("error" in row)==error,(name,row)
+        return None if error else row["result"]
+    path=str(fixture)
+    row=await invoke("repo_symbols",{"path":path,"analysis_symbol_mode":"syntax","analysis_include_references":True,
+        "analysis_max_symbols":100,"analysis_max_references":100,"max_chars":25000})
+    assert row["syntax"]["files_parsed"]==5 and not row["syntax"]["semantic_resolution"],row
+    assert {s["language"] for s in row["symbols"]}=={"Rust","C#","Python","JavaScript","TypeScript"},row
+    assert not any(s["name"]=="fake" for s in row["symbols"]),row
+    for item in row["symbols"]:
+        raw=(fixture/item["path"]).read_bytes()
+        assert raw[item["start_byte"]:item["end_byte"]].decode("utf-8")==item["name"],item
+    assert any(s["name"]=="run" and s["scope"]==["Worker"] and s["language"]=="Rust" for s in row["symbols"]),row
+    assert len([r for r in row["references"] if r["kind"]=="call" and r["name"].lower()=="helper"])==5,row
+    profile=await invoke("project_profile",{"path":path,"analysis_include_dependencies":True,"max_chars":12000})
+    graph=profile["dependency_analysis"]
+    assert any(e["name"]=="child" and e["target_manifest"]=="child/Cargo.toml" for e in graph["edges"]),graph
+    assert "SECRET_NATIVE_FIXTURE" not in json.dumps(profile),profile
+    assert not graph["resolved_dependency_graph"] and not graph["commands_executed"],graph
+    first=(await invoke("repo_map",{"path":path,"analysis_include_tree":True,"analysis_tree_max_rows":2}))["tree"]
+    next_page=(await invoke("repo_map",{"path":path,"analysis_include_tree":True,"analysis_tree_max_rows":2,
+        "analysis_tree_cursor":first["next_cursor"],"expected_tree_sha256":first["listing_sha256"]}))["tree"]
+    assert next_page["cursor"]==2 and first["listing_sha256"]==next_page["listing_sha256"],next_page
+    assert {r["path"] for r in first["entries"]}.isdisjoint(r["path"] for r in next_page["entries"])
+    (fixture/"changed.txt").write_bytes(b"changed")
+    await invoke("repo_map",{"path":path,"analysis_include_tree":True,"analysis_tree_cursor":first["next_cursor"],
+        "expected_tree_sha256":first["listing_sha256"]},error=True)
+    combined=await session.call_tool("read_text_files",{"requests":[{"kind":"project","path":path,"analysis_symbol_mode":"syntax",
+        "analysis_include_references":True,"analysis_include_dependencies":True,"analysis_include_tree":True,
+        "analysis_include_commands":True,"max_chars":30000}],"max_total_chars":40000})
+    assert not combined.is_error and combined.structured_content["succeeded"]==1,combined
+    info=combined.structured_content["results"][0]["result"]
+    assert info["syntax"]["files_parsed"]==5 and info["tree"]["total"]>=9 and info["dependency_analysis"]["edge_count"]==2,info
+    print(f"Native project analysis {mode} PASS: five languages, byte spans/scopes, reference candidates, static local dependencies, digest-checked tree paging and mixed batch",flush=True)
 
 
 async def exercise_specialists(session: ClientSession, fixture: Path, mode: str) -> None:
