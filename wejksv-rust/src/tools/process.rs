@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     env, fs,
     io::Write,
     path::{Path, PathBuf},
@@ -33,6 +33,7 @@ const MAX_FINISHED_JOBS: usize = 128;
 const FINISHED_TTL_SECONDS: u64 = 24 * 3600;
 const MAX_WAIT_SECONDS: u64 = 20;
 const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+const OUTPUT_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
 pub fn process_isolation_mode() -> &'static str {
     if cfg!(windows) {
@@ -290,6 +291,7 @@ pub(super) struct Capture {
     spill_failed: bool,
     spill_bytes: usize,
     spill_capped: bool,
+    spill_closed: bool,
     changed: Option<Arc<tokio::sync::Notify>>,
 }
 impl Capture {
@@ -308,6 +310,7 @@ impl Capture {
             spill_failed: false,
             spill_bytes: 0,
             spill_capped: false,
+            spill_closed: false,
             changed: None,
         }
     }
@@ -445,6 +448,11 @@ impl Capture {
         if self.spill_failed {
             return None;
         }
+        if self.spill_closed {
+            return (self.spill_bytes != 0)
+                .then(|| self.spill_path.as_ref().map(|p| p.display().to_string()))
+                .flatten();
+        }
         if force && self.spill_file.is_none() && !self.complete.is_empty() {
             let path = self.spill_path.as_ref()?;
             if path.parent().map(fs::create_dir_all).transpose().is_err() {
@@ -479,6 +487,17 @@ impl Capture {
                 .map(|path| path.display().to_string());
         }
         None
+    }
+    fn finish_spill(&mut self) {
+        if let Some(mut file) = self.spill_file.take() {
+            if file.flush().is_err() {
+                self.spill_failed = true;
+            }
+        }
+        self.spill_closed = true;
+        // The retained tail already contains all small job output.
+        // No more capture writes are possible once both readers drain.
+        self.complete = String::new();
     }
 }
 
@@ -767,13 +786,26 @@ impl Drop for ProcessJob {
 
 pub struct Processes {
     jobs: Mutex<HashMap<String, Arc<ProcessJob>>>,
+    foreground: Mutex<HashSet<String>>,
+    last_output_cleanup: Mutex<Instant>,
     output_dir: PathBuf,
+}
+struct ForegroundOutput<'a> {
+    runs: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+impl Drop for ForegroundOutput<'_> {
+    fn drop(&mut self) {
+        self.runs.lock().remove(&self.id);
+    }
 }
 impl Processes {
     pub fn new(output_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&output_dir);
         let result = Self {
             jobs: Mutex::new(HashMap::new()),
+            foreground: Mutex::new(HashSet::new()),
+            last_output_cleanup: Mutex::new(Instant::now()),
             output_dir,
         };
         result.cleanup_output_files();
@@ -798,24 +830,43 @@ impl Processes {
                 {
                     return None;
                 }
-                let metadata = entry.metadata().ok()?;
+                let metadata = fs::symlink_metadata(entry.path()).ok()?;
                 metadata.is_file().then(|| {
                     (
+                        id.to_owned(),
                         entry.path(),
                         metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
                     )
                 })
             })
             .collect::<Vec<_>>();
-        files.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
+        // Snapshot protection after enumerating existing filenames: an
+        // artifact is registered before any writer creates it. The UUID
+        // names are never reused. Don't hold these locks over disk I/O.
+        let mut protected = self.foreground.lock().clone();
+        protected.extend(self.jobs.lock().keys().cloned());
+        files.sort_by_key(|(_, _, modified)| std::cmp::Reverse(*modified));
         let cutoff = std::time::SystemTime::now()
             .checked_sub(Duration::from_secs(7 * 86_400))
             .unwrap_or(std::time::UNIX_EPOCH);
-        for (index, (path, modified)) in files.into_iter().enumerate() {
+        for (index, (_, path, modified)) in files
+            .into_iter()
+            .filter(|(id, _, _)| !protected.contains(id))
+            .enumerate()
+        {
             if index >= 128 || modified < cutoff {
                 let _ = fs::remove_file(path);
             }
         }
+    }
+    fn maintain_output_files(&self) {
+        let mut last = self.last_output_cleanup.lock();
+        if last.elapsed() < OUTPUT_CLEANUP_INTERVAL {
+            return;
+        }
+        *last = Instant::now();
+        drop(last);
+        self.cleanup_output_files();
     }
     pub async fn run(&self, command: &str, cwd: &Path, timeout: u64, max: usize) -> Result<Value> {
         self.run_launch(Launch::PowerShell(command), cwd, timeout, max)
@@ -844,6 +895,11 @@ impl Processes {
             "process_tree_fallback"
         };
         let run_id = Uuid::new_v4().simple().to_string();
+        self.foreground.lock().insert(run_id.clone());
+        let _output_guard = ForegroundOutput {
+            runs: &self.foreground,
+            id: run_id.clone(),
+        };
         let stdout = Arc::new(Mutex::new(
             Capture::new(output_limit, output_limit)
                 .with_spill(self.artifact(&run_id, "stdout"), output_limit),
@@ -1400,6 +1456,7 @@ impl Processes {
             drain_job(&job).await;
         }
         self.cleanup_stale();
+        self.maintain_output_files();
     }
     pub async fn revoke_owner(&self, owner: &str) {
         let ids: Vec<_> = self
@@ -1479,6 +1536,7 @@ async fn drain_job(job: &ProcessJob) {
             drain_capture(stdout, Duration::from_secs(2)),
             drain_capture(stderr, Duration::from_secs(2))
         );
+        job.output.lock().finish_spill();
     }
 }
 
@@ -2075,6 +2133,40 @@ mod tests {
         let _processes = Processes::new(root.clone());
         assert_eq!(fs::read(root.join("user-notes.log"))?, b"keep");
         assert_eq!(fs::read_dir(&root)?.count(), 129);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn periodic_output_cleanup_preserves_in_use_artifacts() -> Result<()> {
+        let root = env::temp_dir().join(format!("webjk-live-output-clean-{}", Uuid::new_v4()));
+        let processes = Processes::new(root.clone());
+        let active = format!("{:032x}", 0);
+        let active_path = processes.artifact(&active, "stdout");
+        processes.foreground.lock().insert(active.clone());
+        fs::write(&active_path, b"active")?;
+        for i in 1..=130 {
+            fs::write(
+                processes.artifact(&format!("{i:032x}"), "stdout"),
+                b"fixture",
+            )?;
+        }
+        fs::write(root.join("user-notes.log"), b"keep")?;
+        *processes.last_output_cleanup.lock() = Instant::now() - OUTPUT_CLEANUP_INTERVAL;
+        processes.maintain_output_files();
+        assert_eq!(fs::read(&active_path)?, b"active");
+        assert_eq!(fs::read(root.join("user-notes.log"))?, b"keep");
+        assert_eq!(fs::read_dir(&root)?.count(), 130);
+        let spill = processes.artifact(&active, "stderr");
+        let mut capture = Capture::new(0, 16).with_spill(spill.clone(), 1);
+        capture.append("retained output");
+        capture.finish_spill();
+        assert!(capture.spill_file.is_none());
+        assert_eq!(
+            capture.artifact_path(false),
+            Some(spill.display().to_string())
+        );
+        assert_eq!(fs::read(&spill)?, b"retained output");
         fs::remove_dir_all(root)?;
         Ok(())
     }

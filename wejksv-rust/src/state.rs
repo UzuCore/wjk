@@ -506,12 +506,25 @@ impl McpSessions {
         require_idle: bool,
         processes_idle: impl FnOnce() -> bool,
     ) -> bool {
+        self.begin_shutdown_with_policy(require_idle, false, processes_idle)
+    }
+
+    pub fn begin_shutdown_with_policy(
+        &self,
+        require_idle: bool,
+        allow_idle_sessions: bool,
+        processes_idle: impl FnOnce() -> bool,
+    ) -> bool {
         let mut rows = self.rows.lock();
         if require_idle {
-            // A client can be thinking between tool calls or reconnecting.
-            // Check sessions and close admission under the same lock.
+            // Default: preserve even a thinking/reconnecting client.
+            // Only an explicitly confirmed maintenance operation may
+            // retire idle sessions. Never cancel admitted work for it.
             self.prune(&mut rows, now());
-            if !rows.is_empty() || !processes_idle() {
+            if (!allow_idle_sessions && !rows.is_empty())
+                || rows.values().any(|row| row.active_calls != 0)
+                || !processes_idle()
+            {
                 return false;
             }
         }
@@ -1428,6 +1441,29 @@ mod tests {
         }
         sessions.close(&ids[0], "", None).unwrap();
         assert!(sessions.create("2025-06-18", "").is_some());
+    }
+
+    #[test]
+    fn confirmed_maintenance_retires_only_idle_sessions() {
+        let sessions = McpSessions::default();
+        let live = sessions.create("2025-06-18", "").unwrap();
+        let detached = sessions.create("2025-06-18", "").unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        assert!(matches!(
+            sessions.attach_sse(&live, "", None, sender),
+            AttachSseResult::Attached(_)
+        ));
+        assert!(!sessions.begin_shutdown(true, || true));
+        assert!(!sessions.begin_shutdown_with_policy(true, true, || false));
+        let call = sessions.begin_call(&detached, "", None, "work").unwrap();
+        assert!(!sessions.begin_shutdown_with_policy(true, true, || true));
+        assert!(!call.load(Ordering::Acquire));
+        assert!(sessions.touch(&live, "", None).is_ok());
+        sessions.end_call(&detached, "work");
+        assert!(sessions.begin_shutdown_with_policy(true, true, || true));
+        assert_eq!(sessions.snapshot().0, 0);
+        assert!(sessions.create("2025-06-18", "").is_none());
+        assert!(sessions.begin_call(&live, "", None, "late").is_err());
     }
 
     #[test]

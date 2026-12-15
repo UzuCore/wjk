@@ -48,8 +48,9 @@ def run(previous: Path, candidate: Path, updater: Path) -> None:
                     "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                     "-File", str(updater), "-ArchivePath", str(candidate), "-TargetRoot", str(installation),
                 ]
-                def update():
-                    return subprocess.run(command, env=env, capture_output=True, timeout=90)
+                def update(allow=False):
+                    return subprocess.run(command+ (["-AllowIdleSessions"] if allow else []),
+                                          env=env, capture_output=True, timeout=90)
                 def unchanged(result):
                     assert result.returncode != 0, result.stdout
                     assert server.process.poll() is None
@@ -63,6 +64,8 @@ def run(previous: Path, candidate: Path, updater: Path) -> None:
                     assert b"protected shutdown is unavailable" in result.stderr, result.stderr
                     print("PowerShell legacy guard PASS: no forced stop or file change", flush=True)
                     continue
+                allow_idle = current.get("idle_session_restart_supported") is True
+                old_pid = server.process.pid
                 with httpx2.Client(timeout=15) as client:
                     url = server.base + "/wjk"
                     headers = {"Accept": "application/json, text/event-stream"}
@@ -89,11 +92,14 @@ def run(previous: Path, candidate: Path, updater: Path) -> None:
                         unchanged(result)
                         assert b"update deferred" in result.stderr, result.stderr
                     finally:
-                        client.delete(url, headers=headers).raise_for_status()
+                        # For the new policy leave the detached session alive.
+                        # The explicit flag (not an unconditional force stop)
+                        # must retire it as part of real file replacement.
+                        if not allow_idle:
+                            client.delete(url, headers=headers).raise_for_status()
                     print("PowerShell live/detached session guard PASS: old PID and hashes preserved", flush=True)
-                old_pid = server.process.pid
                 try:
-                    result = update()
+                    result = update(allow_idle)
                     assert result.returncode == 0, (result.stdout, result.stderr)
                     health = httpx2.get(server.base + "/healthz", timeout=5).json()
                     assert health["ok"] and health["server_pid"] != old_pid, health
@@ -101,6 +107,8 @@ def run(previous: Path, candidate: Path, updater: Path) -> None:
                     assert server.process.wait(10) == 0
                     assert all(digest(installation / name) == sha for name, sha in expected_hashes.items())
                     print("PowerShell idle protected restart PASS: verified candidate package, new PID", flush=True)
+                    if allow_idle:
+                        print("PowerShell confirmed idle session restart PASS: explicit opt-in updates despite retained idle record",flush=True)
                 finally:
                     # Only the freshly launched disposable installation's
                     # endpoint is eligible; never touch a live installation.

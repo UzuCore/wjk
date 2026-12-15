@@ -158,18 +158,20 @@ namespace WebJku
             catch { target.Dispose(); throw; }
         }
 
-        internal static bool UpdateServerIsIdle(Dictionary<string, object> health)
+        internal static bool UpdateServerIsIdle(Dictionary<string, object> health, bool allowIdleSessions = false)
         {
             if (health == null || !Json.Flag(health, "ok") || Json.Text(health, "name") != "wejksv" ||
                 !health.ContainsKey("running_processes") || !health.ContainsKey("session_pressure"))
                 throw new IOException("서버 작업 상태를 확인하지 못했습니다.");
             var pressure = Json.Map(health["session_pressure"]);
-            return ReadWorkCount(pressure, "active_calls") == 0 &&
-                ReadWorkCount(health, "running_processes") == 0 &&
-                ReadWorkCount(pressure, "live_sse") == 0 &&
-                ReadWorkCount(pressure, "records") == 0 &&
-                ReadWorkCount(health, "active_mcp_sse_connections") == 0 &&
-                ReadWorkCount(health, "mcp_session_records") == 0;
+            long calls = ReadWorkCount(pressure, "active_calls");
+            long processes = ReadWorkCount(health, "running_processes");
+            long streams = ReadWorkCount(pressure, "live_sse");
+            long records = ReadWorkCount(pressure, "records");
+            long healthStreams = ReadWorkCount(health, "active_mcp_sse_connections");
+            long healthRecords = ReadWorkCount(health, "mcp_session_records");
+            return calls == 0 && processes == 0 &&
+                (allowIdleSessions || (streams == 0 && records == 0 && healthStreams == 0 && healthRecords == 0));
         }
 
         private static long ReadWorkCount(Dictionary<string, object> values, string key)
@@ -182,7 +184,7 @@ namespace WebJku
             return count;
         }
 
-        internal async Task<bool> StopForUpdateAsync(string serverPath)
+        internal async Task<bool> StopForUpdateAsync(string serverPath, bool allowIdleSessions = false)
         {
             using (var target = FindUpdateTarget(serverPath))
             {
@@ -196,8 +198,11 @@ namespace WebJku
                 {
                     if (ReadPid() != target.Id) throw new IOException("서버 프로세스가 변경되었습니다.");
                     var health = await GetHealthAsync().ConfigureAwait(false);
-                    if (!UpdateServerIsIdle(health))
-                        throw new UpdateDeferredException("MCP 연결 또는 작업이 남아 있습니다. 작업을 마치고 연결을 종료한 뒤 다시 시도하세요. 기존 서버와 파일은 그대로 유지됩니다.");
+                    if (!UpdateServerIsIdle(health, true))
+                        throw new UpdateDeferredException("실행 중인 MCP 호출 또는 서버 작업이 있습니다. 완료 후 다시 시도하세요. 기존 서버와 파일은 그대로 유지됩니다.");
+                    bool canRetireIdle = allowIdleSessions && Json.Flag(health, "idle_session_restart_supported");
+                    if (!UpdateServerIsIdle(health, canRetireIdle))
+                        throw new UpdateDeferredException("대기 중인 MCP 세션이 남아 있습니다. 연결을 종료하거나 유휴 세션 재시작을 승인해 주세요. 이전 버전은 작업 완료 후 직접 중지해야 합니다.");
                     if (Json.Text(health, "update_shutdown_guard") != "session_idle_v2")
                         throw new UpdateDeferredException("이전 서버는 연결 보호 종료를 지원하지 않습니다. 작업을 마친 뒤 직접 서버를 종료하고 다시 시도하세요.");
                     if (ReadWorkCount(health, "server_pid") != target.Id)
@@ -205,7 +210,8 @@ namespace WebJku
                     // The server rechecks under its session-admission lock.
                     using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
                     using (var response = await _http.PostAsync(
-                        "http://127.0.0.1:" + _config.Port + "/admin/shutdown?idle=1&pid=" + target.Id,
+                        "http://127.0.0.1:" + _config.Port + "/admin/shutdown?idle=1&pid=" + target.Id +
+                        (canRetireIdle ? "&allow_idle_sessions=1" : ""),
                         new ByteArrayContent(new byte[0]), cancellation.Token).ConfigureAwait(false))
                     {
                         if (response.StatusCode == System.Net.HttpStatusCode.Conflict)

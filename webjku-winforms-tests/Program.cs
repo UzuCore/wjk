@@ -232,6 +232,24 @@ namespace WebJku.Tests
                 Assert((int)grid.Rows[0].Cells[0].Value == 18, "reorder falls back without stale cells");
                 MainForm.ReplaceStableRows(grid, Enumerable.Empty<System.Collections.Generic.KeyValuePair<string, object[]>>());
                 Assert(grid.Rows.Count == 0, "disconnect clears all rows");
+                // Replay many polling cycles, including temporary outage,
+                // reordered results, and selected-row changes. This is a
+                // UI fixture stress test, not an unattended desktop soak.
+                for (int cycle = 0; cycle < 1500; cycle++)
+                {
+                    int count = cycle % 11 == 0 ? 0 : 15 + cycle % 21;
+                    var value = cycle.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    var next = rows(count, value);
+                    if ((cycle & 1) != 0) Array.Reverse(next);
+                    MainForm.ReplaceStableRows(grid, next);
+                    Assert(grid.Rows.Count == count, "polling row count " + cycle);
+                    for (int i = 0; i < count; i++)
+                        Assert((string)grid.Rows[i].Tag == next[i].Key &&
+                            (string)grid.Rows[i].Cells[1].Value == value, "polling row content " + cycle);
+                    if (count > 0 && cycle % 7 == 0)
+                        grid.CurrentCell = grid.Rows[count / 2].Cells[0];
+                }
+                Console.WriteLine("UI stable row polling PASS: 1500 update/reorder/disconnect cycles");
             }
         }
 
@@ -561,18 +579,22 @@ namespace WebJku.Tests
                 ["session_pressure"] = new Dictionary<string, object> { ["active_calls"] = 0, ["live_sse"] = 1, ["records"] = 1 }
             };
             Assert(!ServerController.UpdateServerIsIdle(health), "idle live SSE blocks restart");
+            Assert(ServerController.UpdateServerIsIdle(health, true), "confirmed maintenance permits idle live SSE");
             health["active_mcp_sse_connections"] = 0;
             var pressure = (Dictionary<string, object>)health["session_pressure"];
             pressure["live_sse"] = 0;
             Assert(!ServerController.UpdateServerIsIdle(health), "detached session blocks restart");
+            Assert(ServerController.UpdateServerIsIdle(health, true), "confirmed maintenance permits detached idle session");
             health["mcp_session_records"] = 0;
             pressure["records"] = 0;
             Assert(ServerController.UpdateServerIsIdle(health), "no session or work permits restart");
             health["running_processes"] = 1;
             Assert(!ServerController.UpdateServerIsIdle(health), "active process blocks shutdown");
+            Assert(!ServerController.UpdateServerIsIdle(health, true), "confirmed maintenance never interrupts active process");
             health["running_processes"] = 0;
             ((Dictionary<string, object>)health["session_pressure"])["active_calls"] = 1;
             Assert(!ServerController.UpdateServerIsIdle(health), "active MCP call blocks shutdown");
+            Assert(!ServerController.UpdateServerIsIdle(health, true), "confirmed maintenance never interrupts active call");
             pressure["active_calls"] = 0;
             pressure["records"] = null;
             ExpectUpdateFailure(() => ServerController.UpdateServerIsIdle(health));
@@ -810,6 +832,33 @@ namespace WebJku.Tests
                             }
                         }
                         Console.WriteLine("ACTUAL UPDATE GUARD PASS: live and detached sessions protected; same session still responds");
+                    }
+                    if (newVersion >= new Version(0, 9, 46))
+                    {
+                        using (var http = new HttpClient(new HttpClientHandler { UseProxy = false }))
+                        {
+                            http.Timeout = TimeSpan.FromSeconds(15);
+                            var origin = "http://127.0.0.1:" + port;
+                            http.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+                            http.DefaultRequestHeaders.Accept.ParseAdd("text/event-stream");
+                            using (var response = await http.PostAsync(origin + "/wjk", new StringContent(
+                                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"confirmed-update-test\",\"version\":\"1\"}}}", Encoding.UTF8, "application/json")).ConfigureAwait(false))
+                            {
+                                response.EnsureSuccessStatusCode();
+                                http.DefaultRequestHeaders.Add("Mcp-Session-Id", response.Headers.GetValues("Mcp-Session-Id").Single());
+                                http.DefaultRequestHeaders.Add("Mcp-Protocol-Version", "2025-06-18");
+                            }
+                            using (var stream = await http.GetAsync(origin + "/wjk", HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
+                            {
+                                stream.EnsureSuccessStatusCode();
+                                Assert(await controller.StopForUpdateAsync(server, allowIdleSessions: true).ConfigureAwait(false),
+                                    "confirmed maintenance closes an actually connected idle SSE session");
+                            }
+                        }
+                        await controller.StartForUpdateAsync(server, newVersion).ConfigureAwait(false);
+                        Assert(File.ReadAllBytes(store.ConfigPath).SequenceEqual(config) && File.ReadAllText(marker) == "한글🙂",
+                            "confirmed restart preserves configuration and user files");
+                        Console.WriteLine("ACTUAL CONFIRMED IDLE RESTART PASS: GUI controller closes idle live session, starts same verified version");
                     }
                     if (newVersion >= new Version(0, 9, 41))
                     {

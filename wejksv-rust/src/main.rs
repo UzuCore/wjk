@@ -80,12 +80,40 @@ async fn main() {
         .clone()
         .or_else(|| env::var_os("WEBJK_DATA_DIR").map(PathBuf::from))
         .unwrap_or_else(default_data_dir);
+    // Own the data directory before Config::load (which persists settings)
+    // or any journal/receipt initialization. An alternate --port must not
+    // allow a second writer to the same durable state.
+    let _instance = match lock_instance(&error_data_dir) {
+        Ok(guard) => guard,
+        Err(error) => {
+            // Do not replace the running instance's diagnostic log.
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+    };
     if let Err(error) = run(args).await {
         let data_dir = error_data_dir;
         let _ = fs::create_dir_all(&data_dir);
         let _ = fs::write(data_dir.join("wejksv-error.log"), format!("{error:#}\n"));
         std::process::exit(1);
     }
+}
+
+fn lock_instance(data_dir: &Path) -> Result<fs::File> {
+    fs::create_dir_all(data_dir)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Other instances can open the file and test the lock but cannot
+        // unlink/rename it while this handle lives (no FILE_SHARE_DELETE).
+        options.share_mode(1 | 2);
+    }
+    let file = options.open(data_dir.join("wejksv.instance.lock"))?;
+    file.try_lock()
+        .context("WebJK data directory is already in use")?;
+    Ok(file)
 }
 
 async fn run(args: Args) -> Result<()> {
@@ -99,6 +127,11 @@ async fn run(args: Args) -> Result<()> {
         .unwrap_or(env::current_dir()?);
     let config = Config::load(data_dir.clone(), base_path, args.port)?;
     let port = config.server.port;
+    // Fail before loading/recovering durable stores if a different data
+    // directory already owns this port.
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .context("서버 포트를 열 수 없습니다")?;
     let extensions = config.effective_extensions()?;
     let tool_mode = extensions.tool_mode.clone();
     let exe_dir = env::current_exe()?
@@ -198,9 +231,6 @@ async fn run(args: Args) -> Result<()> {
                 .delete(mcp::delete_endpoint),
         )
         .with_state(app_state.clone());
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
-        .await
-        .context("서버 포트를 열 수 없습니다")?;
     fs::write(
         data_dir.join("wejksv.pid"),
         serde_json::to_vec(&json!({"pid":std::process::id(),"started_at":state::now()}))?,
@@ -248,6 +278,7 @@ impl AppState {
             "path_policy": self.paths.policy_state(),
             "session_pressure": session_pressure,
             "update_shutdown_guard": "session_idle_v2",
+            "idle_session_restart_supported": true,
             "server_pid": std::process::id(),
             "mutation_receipts": self.receipts.stats(),
             "interrupted_edit": self.paths.recovery.status(None),
@@ -413,17 +444,27 @@ async fn admin_shutdown(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> StatusCode {
     let idle = query.get("idle").is_some_and(|v| v == "1");
+    let allow_idle_sessions = query.get("allow_idle_sessions").is_some_and(|v| v == "1");
+    if allow_idle_sessions
+        && (!idle
+            || query.get("pid").and_then(|v| v.parse::<u32>().ok()) != Some(std::process::id()))
+    {
+        return StatusCode::CONFLICT;
+    }
     if query
         .get("pid")
         .is_some_and(|v| v.parse::<u32>().ok() != Some(std::process::id()))
     {
         return StatusCode::CONFLICT;
     }
-    if !state.mcp_sessions.begin_shutdown(idle, || {
-        state.processes.count() == 0
-            && state.paths.active_searches() == 0
-            && state.paths.transfers.count() == 0
-    }) {
+    if !state
+        .mcp_sessions
+        .begin_shutdown_with_policy(idle, allow_idle_sessions, || {
+            state.processes.count() == 0
+                && state.paths.active_searches() == 0
+                && state.paths.transfers.count() == 0
+        })
+    {
         return StatusCode::CONFLICT;
     }
     state.shutdown.notify_one();
@@ -725,4 +766,21 @@ async fn shutdown(state: Arc<AppState>) {
         _ = state.shutdown.notified() => {},
     }
     state.mcp_sessions.begin_shutdown(false, || true);
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+    #[test]
+    fn same_data_directory_cannot_have_two_state_writers() -> Result<()> {
+        let dir = env::temp_dir().join(format!("webjk-instance-{}", uuid::Uuid::new_v4()));
+        let first = lock_instance(&dir)?;
+        assert!(lock_instance(&dir).is_err());
+        drop(first);
+        // The persistent lock filename is not a stale-PID sentinel.
+        let second = lock_instance(&dir)?;
+        drop(second);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

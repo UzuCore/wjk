@@ -255,8 +255,9 @@ namespace WebJku
                         "웹쫀쿠 " + release.Version.ToString(3) + " 업데이트가 있습니다.\n" +
                         "GitHub 공식 릴리스의 SHA-256을 확인한 뒤 실행 파일을 갱신합니다.\n" +
                         "서명되지 않은 배포본일 수 있습니다.\n" +
-                        "진행 중인 작업 또는 MCP 세션이 있으면 설치를 보류합니다.\n" +
-                        "연결과 작업이 종료된 후 서버와 UI를 다시 시작합니다. 설치하시겠습니까?",
+                        "실행 중인 호출 또는 작업이 있으면 설치를 보류합니다.\n" +
+                        "대기 중인 MCP 연결은 종료되며 업데이트 후 다시 연결해야 할 수 있습니다.\n" +
+                        "모든 AI 작업을 마친 상태에서만 승인해 주세요. 설치하시겠습니까?",
                         "웹쫀쿠 업데이트", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
                     if (confirm != DialogResult.Yes)
                     {
@@ -279,7 +280,7 @@ namespace WebJku
                     {
                         SetMessage("서버 작업을 확인하고 업데이트를 적용하는 중입니다.");
                         await ReleaseUpdater.ActivateAndRestartAsync(
-                            () => _server.StopForUpdateAsync(server),
+                            () => _server.StopForUpdateAsync(server, allowIdleSessions: true),
                             () => Task.Run(() => ReleaseUpdater.InstallForRestart(ui, server, release, files)),
                             expected => _server.StartForUpdateAsync(server, expected),
                             () => _server.ConfirmStoppedAsync(server),

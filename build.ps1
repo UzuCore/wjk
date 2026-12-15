@@ -161,6 +161,10 @@ if (-not $Fast) {
     if ($LASTEXITCODE -ne 0) { throw 'Phase17-20 derived document/review compatibility tests failed' }
     & $venvPython (Join-Path $projectRoot 'tools\stability_test.py') (Join-Path $serverDist 'wejksv.exe') --suite quick
     if ($LASTEXITCODE -ne 0) { throw 'Stability regressions failed' }
+    & $venvPython (Join-Path $projectRoot 'tools\confirmed_update_test.py') (Join-Path $serverDist 'wejksv.exe')
+    if ($LASTEXITCODE -ne 0) { throw 'Confirmed idle update policy regression failed' }
+    & $venvPython (Join-Path $projectRoot 'tools\long_operation_test.py') (Join-Path $serverDist 'wejksv.exe')
+    if ($LASTEXITCODE -ne 0) { throw 'Long-operation data integrity regressions failed' }
 } else {
     & $pythonExe (Join-Path $projectRoot 'tools\release_smoke.py') (Join-Path $serverDist 'wejksv.exe') $releaseVersion
     if ($LASTEXITCODE -ne 0) { throw 'Release smoke test failed' }

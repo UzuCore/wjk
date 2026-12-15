@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory = $true)][string]$ArchivePath,
     [string]$TargetRoot = '',
     [switch]$VerifyOnly,
+    [switch]$AllowIdleSessions,
     [int]$HealthTimeoutSeconds = 15
 )
 
@@ -104,10 +105,12 @@ function Assert-WebJKIdle {
         $health.server_pid -ne $TargetProcess.Id -or $TargetProcess.HasExited) {
         throw 'Server identity or protected shutdown is unavailable. Finish work and stop the server manually before updating. No files were replaced.'
     }
+    $allow = $AllowIdleSessions -and $health.idle_session_restart_supported -eq $true
     foreach ($field in @('running_processes','active_mcp_sse_connections','mcp_session_records')) {
         $property = $health.PSObject.Properties[$field]
         if ($null -eq $property -or $null -eq $property.Value -or
-            ([string]$property.Value) -notmatch '^\d+$' -or [long]$property.Value -ne 0) {
+            ([string]$property.Value) -notmatch '^\d+$' -or
+            ([long]$property.Value -ne 0 -and ($field -eq 'running_processes' -or -not $allow))) {
             throw 'MCP sessions or server work remain; update deferred. No files were replaced.'
         }
     }
@@ -115,7 +118,8 @@ function Assert-WebJKIdle {
         if ($null -eq $health.session_pressure) { throw 'Cannot verify MCP sessions; update deferred.' }
         $property = $health.session_pressure.PSObject.Properties[$field]
         if ($null -eq $property -or $null -eq $property.Value -or
-            ([string]$property.Value) -notmatch '^\d+$' -or [long]$property.Value -ne 0) {
+            ([string]$property.Value) -notmatch '^\d+$' -or
+            ([long]$property.Value -ne 0 -and ($field -eq 'active_calls' -or -not $allow))) {
             throw 'MCP sessions or server work remain; update deferred. No files were replaced.'
         }
     }
@@ -126,7 +130,9 @@ function Stop-WebJKServerForUpdate {
     Assert-WebJKIdle -Port $Port -TargetProcess $TargetProcess
     # The server checks and closes admission atomically. A 409 or timeout
     # must never fall back to a force stop or file replacement.
-    Invoke-WebRequest -UseBasicParsing -Method Post -Uri ("http://127.0.0.1:{0}/admin/shutdown?idle=1&pid={1}" -f $Port,$TargetProcess.Id) -TimeoutSec 4 | Out-Null
+    $uri = "http://127.0.0.1:{0}/admin/shutdown?idle=1&pid={1}" -f $Port,$TargetProcess.Id
+    if ($AllowIdleSessions) { $uri += '&allow_idle_sessions=1' }
+    Invoke-WebRequest -UseBasicParsing -Method Post -Uri $uri -TimeoutSec 4 | Out-Null
     if (-not $TargetProcess.WaitForExit(30000)) { throw 'Server graceful shutdown timed out. No files were replaced.' }
     if (Test-WebJKPort $Port) { throw 'Server port is still occupied. No files were replaced.' }
 }

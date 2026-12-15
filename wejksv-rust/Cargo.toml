@@ -1,6 +1,6 @@
 [package]
 name = "wejksv"
-version = "0.9.45"
+version = "0.9.47"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
