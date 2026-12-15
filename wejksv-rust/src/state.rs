@@ -21,7 +21,6 @@ const MAX_BROWSER_CLIENT_RECORDS: usize = 32;
 const MAX_MCP_SESSION_RECORDS: usize = 512;
 const SOFT_MCP_SESSION_RECORDS: usize = 384;
 pub const MCP_IDLE_SESSION_TTL_SECONDS: u64 = 900;
-const MCP_SOFT_IDLE_SECONDS: u64 = 120;
 const MAX_SESSION_CALLS: usize = 32;
 const MAX_TOTAL_CALLS: usize = 512;
 pub const BROWSER_HEARTBEAT_TTL_SECONDS: u64 = 15;
@@ -187,7 +186,8 @@ impl Diagnostics {
             revision: log.revision.wrapping_add(1),
             ..Default::default()
         };
-        self.next.store(0, Ordering::Relaxed);
+        // Keep IDs monotonic for this server epoch. A UI that has not
+        // observed the empty log must still see a new notice after clear.
         Ok(())
     }
     pub fn counts(&self) -> (usize, usize) {
@@ -322,38 +322,11 @@ impl McpSessions {
             return None;
         }
         self.prune(&mut rows, timestamp);
-        if rows.len() >= SOFT_MCP_SESSION_RECORDS {
-            let mut candidates = rows
-                .iter()
-                .filter(|(_, row)| {
-                    !Self::has_live_sse(row)
-                        && row.active_calls == 0
-                        && timestamp.saturating_sub(row.last_seen) > MCP_SOFT_IDLE_SECONDS
-                })
-                .map(|(key, row)| (key.clone(), row.last_seen))
-                .collect::<Vec<_>>();
-            candidates.sort_by_key(|(_, last_seen)| *last_seen);
-            for (key, _) in candidates {
-                if rows.len() < SOFT_MCP_SESSION_RECORDS {
-                    break;
-                }
-                rows.remove(&key);
-                self.pressure_closed.fetch_add(1, Ordering::Relaxed);
-            }
-        }
         if rows.len() >= MAX_MCP_SESSION_RECORDS {
-            let oldest = rows
-                .iter()
-                .filter(|(_, row)| !Self::has_live_sse(row) && row.active_calls == 0)
-                .min_by_key(|(_, row)| row.last_seen)
-                .map(|(key, _)| key.clone());
-            if let Some(oldest) = oldest {
-                rows.remove(&oldest);
-                self.pressure_closed.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.rejected.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
+            // Never trade away an existing client's reconnect grace to
+            // accept a new client. Expired/closed sessions were pruned above.
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            return None;
         }
         let session_id = uuid::Uuid::new_v4().simple().to_string();
         rows.insert(
@@ -1338,6 +1311,8 @@ mod tests {
         let (third, rows, _, _) = d.conditional_rows(Some(&second));
         assert_ne!(first, third);
         assert!(rows.unwrap().is_empty());
+        d.record("info", "user_notice", "fixture", "after clear");
+        assert_eq!(d.rows()[0].event_id, 2);
         let restarted = Diagnostics::load(path);
         assert!(restarted.conditional_rows(Some(&third)).1.is_some());
         assert_ne!(restarted.conditional_rows(None).0, third);
@@ -1433,6 +1408,26 @@ mod tests {
         for id in ids {
             sessions.end_call(&id, "1");
         }
+    }
+
+    #[test]
+    fn fresh_detached_sessions_survive_capacity_pressure() {
+        let sessions = McpSessions::default();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_MCP_SESSION_RECORDS {
+            ids.push(sessions.create("2025-06-18", "").unwrap());
+        }
+        // A disconnected client may legitimately think for several minutes.
+        for row in sessions.rows.lock().values_mut() {
+            row.last_seen = now().saturating_sub(180);
+        }
+        assert!(sessions.create("2025-06-18", "").is_none());
+        assert_eq!(sessions.snapshot().0, MAX_MCP_SESSION_RECORDS);
+        for id in &ids {
+            assert!(sessions.touch(id, "", None).is_ok());
+        }
+        sessions.close(&ids[0], "", None).unwrap();
+        assert!(sessions.create("2025-06-18", "").is_some());
     }
 
     #[test]

@@ -418,7 +418,13 @@ impl Sessions {
                 let mut c = Cdp::connect(&s, check_connection, MAX_MESSAGE)?;
                 c.rpc("Browser.getVersion", json!({}), None)
             })
-            .await?;
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+            .and_then(|value| {
+                check()?;
+                Ok(value)
+            });
             if let Err(error) = probe {
                 if processes
                     .stop(Some(owner), &session.process_id)

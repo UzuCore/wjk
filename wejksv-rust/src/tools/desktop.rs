@@ -151,7 +151,7 @@ mod native {
     fn token(hwnd: HWND, pid: u32, started: u64) -> String {
         format!("{:x}:{pid}:{started:x}", hwnd as usize)
     }
-    pub(super) fn target(a: &Value) -> Result<HWND> {
+    fn parse_target(a: &Value) -> Result<(HWND, u32, u64)> {
         let value = a["window_token"]
             .as_str()
             .filter(|s| s.len() <= 80)
@@ -160,7 +160,14 @@ mod native {
         let hwnd = usize::from_str_radix(parts.next().context("missing HWND")?, 16)? as HWND;
         let pid = parts.next().context("missing PID")?.parse::<u32>()?;
         let started = u64::from_str_radix(parts.next().context("missing creation time")?, 16)?;
-        if parts.next().is_some() || identity(hwnd)? != (pid, started) {
+        if parts.next().is_some() || hwnd.is_null() || pid == 0 || started == 0 {
+            return Err(invalid("invalid window token"));
+        }
+        Ok((hwnd, pid, started))
+    }
+    pub(super) fn target(a: &Value) -> Result<HWND> {
+        let (hwnd, pid, started) = parse_target(a)?;
+        if identity(hwnd)? != (pid, started) {
             return Err(invalid("window identity changed; list again"));
         }
         Ok(hwnd)
@@ -430,7 +437,6 @@ mod native {
         )
     }
     fn wait_window(a: &Value, check: &dyn Fn() -> Result<()>) -> Result<Value> {
-        let hwnd = target(a)?;
         let condition = a["condition"].as_str().context("condition required")?;
         if !matches!(
             condition,
@@ -443,6 +449,10 @@ mod native {
                 | "closed"
         ) {
             bail!("unknown window wait condition");
+        }
+        let (hwnd, pid, started) = parse_target(a)?;
+        if condition != "closed" {
+            target(a)?;
         }
         let needle = if condition == "title_contains" {
             Some(
@@ -463,10 +473,41 @@ mod native {
                     json!({"matched":condition=="closed","closed":true,"elapsed_ms":start.elapsed().as_millis()}),
                 );
             }
-            if target(a)? != hwnd {
-                bail!("window identity changed while waiting");
+            // A window may disappear between IsWindow, GetAncestor and
+            // GetWindowThreadProcessId. For a close wait, a confirmed
+            // missing/reused HWND is success, while transient identity
+            // failure is retried rather than treated as proof of closure.
+            if condition == "closed" {
+                match identity(hwnd) {
+                    Ok(actual) if actual != (pid, started) => {
+                        return Ok(
+                            json!({"matched":true,"closed":true,"elapsed_ms":start.elapsed().as_millis()}),
+                        );
+                    }
+                    Err(_) if unsafe { IsWindow(hwnd) } == 0 => {
+                        return Ok(
+                            json!({"matched":true,"closed":true,"elapsed_ms":start.elapsed().as_millis()}),
+                        );
+                    }
+                    _ => {}
+                }
+                if start.elapsed().as_millis() >= u128::from(timeout) {
+                    return Ok(
+                        json!({"matched":false,"timed_out":true,"closed":false,"elapsed_ms":start.elapsed().as_millis()}),
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(75));
+                continue;
             }
-            let current = row(hwnd)?;
+            let current = match target(a).and_then(|_| row(hwnd)) {
+                Ok(row) => row,
+                Err(_) if unsafe { IsWindow(hwnd) } == 0 => {
+                    return Ok(
+                        json!({"matched":false,"closed":true,"elapsed_ms":start.elapsed().as_millis()}),
+                    );
+                }
+                Err(e) => return Err(e),
+            };
             let matched = match condition {
                 "visible" => current["visible"] == true && current["minimized"] == false,
                 "foreground" => current["foreground"] == true,

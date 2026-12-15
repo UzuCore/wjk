@@ -23,6 +23,9 @@ def digest(path: Path) -> str:
 
 
 def run(previous: Path, candidate: Path, updater: Path) -> None:
+    with zipfile.ZipFile(candidate) as archive:
+        expected_hashes = {name: hashlib.sha256(archive.read(name)).hexdigest()
+                           for name in ("wejksv.exe", "webjku.exe")}
     with tempfile.TemporaryDirectory(prefix="webjk-update-guard-") as tmp:
         root = Path(tmp)
         for old in (True, False):
@@ -53,7 +56,8 @@ def run(previous: Path, candidate: Path, updater: Path) -> None:
                     assert all(digest(installation / name) == sha for name, sha in hashes.items())
                     health = httpx2.get(server.base + "/healthz", timeout=5).json()
                     assert health["ok"]
-                if old:
+                current = httpx2.get(server.base+"/healthz",timeout=5).json()
+                if old and current.get("update_shutdown_guard") != "session_idle_v2":
                     result = update()
                     unchanged(result)
                     assert b"protected shutdown is unavailable" in result.stderr, result.stderr
@@ -95,8 +99,8 @@ def run(previous: Path, candidate: Path, updater: Path) -> None:
                     assert health["ok"] and health["server_pid"] != old_pid, health
                     assert health["update_shutdown_guard"] == "session_idle_v2"
                     assert server.process.wait(10) == 0
-                    assert all(digest(installation / name) == sha for name, sha in hashes.items())
-                    print("PowerShell idle protected restart PASS: same verified package, new PID", flush=True)
+                    assert all(digest(installation / name) == sha for name, sha in expected_hashes.items())
+                    print("PowerShell idle protected restart PASS: verified candidate package, new PID", flush=True)
                 finally:
                     # Only the freshly launched disposable installation's
                     # endpoint is eligible; never touch a live installation.

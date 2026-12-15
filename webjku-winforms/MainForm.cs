@@ -394,10 +394,20 @@ namespace WebJku
 
         private long _lastUserNoticeId = -1;
         private object[] _lastNoticeRows;
+        private string _lastNoticeEpoch;
         private void ShowUserNotices(Dictionary<string, object> state)
         {
-            // Ignore history at first attachment and after diagnostics reset.
+            // Ignore history at first attachment and after server restart.
             // One newest recent notice per UI poll; no external delivery.
+            string revision = Json.Text(state, "diagnostic_revision");
+            int separator = revision.LastIndexOf('-');
+            string epoch = separator > 0 ? revision.Substring(0, separator) : revision;
+            if (!String.Equals(epoch, _lastNoticeEpoch, StringComparison.Ordinal))
+            {
+                _lastNoticeEpoch = epoch;
+                _lastUserNoticeId = -1;
+                _lastNoticeRows = null;
+            }
             var rows = Json.Array(state, "diagnostic_events");
             if (ReferenceEquals(rows, _lastNoticeRows)) return;
             _lastNoticeRows = rows;
@@ -413,7 +423,7 @@ namespace WebJku
                 SetMessage(title + " · " + message);
                 if (_trayIcon.Visible) _trayIcon.ShowBalloonTip(5000, title, message, ToolTipIcon.Info);
             }
-            _lastUserNoticeId = id;
+            _lastUserNoticeId = Math.Max(_lastUserNoticeId, id);
         }
 
         private void RenderSessions(object[] rows)

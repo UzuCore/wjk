@@ -20,6 +20,7 @@ fn snapshot(
     raw: &str,
     expected: Option<&str>,
     limit: usize,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<(Vec<u8>, String)> {
     let path = paths.resolve(Some(raw))?;
     let file = open_file(paths, &path)?;
@@ -27,7 +28,16 @@ fn snapshot(
         bail!("document input exceeds byte limit");
     }
     let mut data = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut data)?;
+    let mut reader = file.take(limit as u64 + 1);
+    let mut buffer = vec![0; 128 * 1024];
+    loop {
+        check()?;
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buffer[..n]);
+    }
     if data.len() > limit {
         bail!("document input exceeds byte limit");
     }
@@ -42,12 +52,17 @@ fn required<'a>(a: &'a Value, k: &str, max: usize) -> Result<&'a str> {
         .filter(|v| !v.is_empty() && v.len() <= max && !v.contains('\0'))
         .with_context(|| format!("invalid {k}"))
 }
-fn source(paths: &Paths, a: &Value, limit: usize) -> Result<(Vec<u8>, String)> {
+fn source(
+    paths: &Paths,
+    a: &Value,
+    limit: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<(Vec<u8>, String)> {
     let hash = required(a, "expected_sha256", 64)?;
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("exact expected_sha256 is required");
     }
-    snapshot(paths, required(a, "path", 4096)?, Some(hash), limit)
+    snapshot(paths, required(a, "path", 4096)?, Some(hash), limit, check)
 }
 pub fn inspect_media(
     paths: &Paths,
@@ -61,7 +76,7 @@ pub fn inspect_media(
     if cursor > 10000 || (cursor > 0 && expected.is_none()) {
         bail!("continuation requires matching SHA256");
     }
-    let (data, hash) = snapshot(paths, &path.to_string_lossy(), expected, MAX_INPUT)?;
+    let (data, hash) = snapshot(paths, &path.to_string_lossy(), expected, MAX_INPUT, check)?;
     let max_chars = a["max_chars"].as_u64().unwrap_or(16000).clamp(1000, 50000);
     let request = json!({"action":if extension=="pdf" {"pdf_inspect"} else {"image_info"},
         "cursor":cursor,"max_chars":max_chars.saturating_sub(600+path.to_string_lossy().chars().count() as u64*2).max(100),
@@ -106,7 +121,12 @@ fn leaf_range(
     }
     Ok(leaf.range())
 }
-fn office_replace(data: &[u8], ext: &str, a: &Value) -> Result<Vec<u8>> {
+fn office_replace(
+    data: &[u8],
+    ext: &str,
+    a: &Value,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<u8>> {
     let old = required(a, "old_text", 8192)?;
     let new = a["new_text"]
         .as_str()
@@ -137,6 +157,9 @@ fn office_replace(data: &[u8], ext: &str, a: &Value) -> Result<Vec<u8>> {
     let mut names = std::collections::BTreeSet::new();
     let mut declared = 0u64;
     for i in 0..zip.len() {
+        if i % 128 == 0 {
+            check()?;
+        }
         let entry = zip.by_index_raw(i)?;
         let n = entry.name();
         let lower = n.to_ascii_lowercase();
@@ -250,6 +273,7 @@ fn office_replace(data: &[u8], ext: &str, a: &Value) -> Result<Vec<u8>> {
     let mut out = ZipWriter::new(Cursor::new(Vec::new()));
     out.set_raw_comment(zip.comment().to_vec().into_boxed_slice())?;
     for i in 0..zip.len() {
+        check()?;
         let entry = zip.by_index(i)?;
         if entry.name() == part {
             let opts = SimpleFileOptions::default().compression_method(entry.compression());
@@ -280,9 +304,9 @@ pub fn call(paths: &Paths, a: &Value, check: &dyn Fn() -> Result<()>) -> Result<
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let target = Target::prepare(paths, a, &ext)?;
-            let (data, hash) = source(paths, a, MAX_INPUT)?;
+            let (data, hash) = source(paths, a, MAX_INPUT, check)?;
             source_hashes.push(hash);
-            let bytes = office_replace(&data, &ext, a)?;
+            let bytes = office_replace(&data, &ext, a, check)?;
             (
                 ext,
                 bytes,
@@ -292,7 +316,7 @@ pub fn call(paths: &Paths, a: &Value, check: &dyn Fn() -> Result<()>) -> Result<
         }
         "image_preview" => {
             let target = Target::prepare(paths, a, "png")?;
-            let (data, hash) = source(paths, a, MAX_INPUT)?;
+            let (data, hash) = source(paths, a, MAX_INPUT, check)?;
             source_hashes.push(hash);
             let bytes = codec::run(
                 &json!({"action":"image_preview","max_side":a["max_side"]}),
@@ -333,7 +357,7 @@ pub fn call(paths: &Paths, a: &Value, check: &dyn Fn() -> Result<()>) -> Result<
             let mut remaining = MAX_INPUT;
             for row in rows {
                 check()?;
-                let (data, hash) = source(paths, row, remaining)?;
+                let (data, hash) = source(paths, row, remaining, check)?;
                 remaining = remaining.saturating_sub(data.len());
                 inputs.push(data);
                 source_hashes.push(hash);

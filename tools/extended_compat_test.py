@@ -343,6 +343,12 @@ $f.Controls.Add($label); $f.Controls.Add($button); $f.Controls.Add($password)
                     group.start_soon(close_fixture)
                     closed=await call(session,"desktop_control",dict(target,action="wait",condition="closed",timeout_ms=3000))
                     assert closed["matched"],closed
+                # The original logical target is already gone before this
+                # second call. A close wait must still succeed, never
+                # require a live HWND and report an InvalidInput error.
+                already=await call(session,"desktop_control",dict(target,action="wait",condition="closed",timeout_ms=300))
+                assert already["matched"] and already["closed"],already
+                await call(session,"desktop_control",{"action":"wait","condition":"closed","window_token":"bad-token"},error=True)
                 await call(session,"desktop_control",dict(target,action="inspect"),error=True)
                 print(f"Real Win32 fixture PASS: UIA {len(tree['nodes'])} nodes/password omission, monitor/DPI, wait/timeout/closed, BMP {saved['width']}x{saved['height']} SHA256/no-overwrite, no-activation resize, confirmation and foreground gates, stale refusal; no desktop input sent",flush=True)
     finally:

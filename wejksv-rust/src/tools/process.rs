@@ -1252,10 +1252,24 @@ impl Processes {
         wait_seconds: u64,
         until_exit: bool,
     ) -> Result<Value> {
+        self.wait_status_checked(owner, id, tail, cursor, wait_seconds, until_exit, || Ok(()))
+            .await
+    }
+    pub(crate) async fn wait_status_checked(
+        &self,
+        owner: Option<&str>,
+        id: &str,
+        tail: usize,
+        cursor: Option<usize>,
+        wait_seconds: u64,
+        until_exit: bool,
+        check: impl Fn() -> Result<()> + Send + Sync,
+    ) -> Result<Value> {
         let job = self.lookup(owner, id)?;
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(wait_seconds.min(MAX_WAIT_SECONDS));
         let code = loop {
+            check()?;
             let changed = job.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
@@ -1278,6 +1292,7 @@ impl Processes {
         if code.is_some() {
             drain_job(&job).await;
         }
+        check()?;
         let mut row = job_row(&job, code);
         let mut output = job.output.lock();
         let (text, next_cursor, dropped, truncated) =

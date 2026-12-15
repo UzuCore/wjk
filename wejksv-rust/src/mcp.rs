@@ -2302,14 +2302,17 @@ async fn inspect_one(
         | "detect_test_commands"
         | "file_info"
         | "workspace_doctor" => {
-            let permit = SYNC_TOOL_SLOTS
-                .acquire()
-                .await
-                .map_err(|_| anyhow::anyhow!("tool worker unavailable"))?;
+            let document_permit = if kind == "document" {
+                Some(acquire_slot(&DOCUMENT_TOOL_SLOTS, &state, &ctx).await?)
+            } else {
+                None
+            };
+            let permit = acquire_slot(&SYNC_TOOL_SLOTS, &state, &ctx).await?;
             // Acquire an owned slot before starting a blocking operation.
             // The static semaphore's permit stays held until the worker exits.
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
+                let _document_permit=document_permit;
                 ctx.check(&state)?;
                 let path = s(&item, "path")?;
                 match opt(&item, "kind").unwrap_or("read") {
@@ -2494,22 +2497,31 @@ async fn read_text_files_batch(
         let mut workers = tokio::task::JoinSet::new();
         for (index, item) in requests.iter().enumerate().skip(next).take(active) {
             let item = item.clone();
-            let paths = state.paths.clone();
+            let state = state.clone();
+            let ctx = ctx.clone();
             let cap = u(&item, "max_chars", 10000)
                 .clamp(1000, crate::tools::MAX_READ_CHARS as u64)
                 .min(fair_budget as u64) as usize;
-            workers.spawn_blocking(move || {
+            workers.spawn(async move {
                 let label = opt(&item, "path").unwrap_or("").to_string();
-                let result = (|| {
-                    paths.read_text_options(
-                        s(&item, "path")?,
-                        u(&item, "start_line", 1) as usize,
-                        u(&item, "max_lines", 500) as usize,
-                        cap,
-                        u(&item, "start_char", 0) as usize,
-                        read_options(&item)?,
-                    )
-                })();
+                let result = async {
+                    let permit = acquire_slot(&SYNC_TOOL_SLOTS, &state, &ctx).await?;
+                    ctx.check(&state)?;
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        ctx.check(&state)?;
+                        state.paths.read_text_options(
+                            s(&item, "path")?,
+                            u(&item, "start_line", 1) as usize,
+                            u(&item, "max_lines", 500) as usize,
+                            cap,
+                            u(&item, "start_char", 0) as usize,
+                            read_options(&item)?,
+                        )
+                    })
+                    .await?
+                }
+                .await;
                 (index, label, result)
             });
         }
@@ -2520,6 +2532,7 @@ async fn read_text_files_batch(
             })?);
         }
         completed.sort_by_key(|(index, _, _)| *index);
+        ctx.check(state)?;
         let mut wave_diagnostics = Vec::new();
         for (index, label, result) in completed {
             match result {
@@ -2663,6 +2676,30 @@ async fn search_files_batch(state: &Arc<AppState>, a: &Value, ctx: &CallContext)
 
 // Keep blocking filesystem and mutation operations off Tokio's network workers.
 static SYNC_TOOL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+// A PDF/image helper may allocate up to 512MiB, in addition to snapshots.
+// Bound aggregate memory before reading input; waiting document calls do
+// not consume a general blocking-worker permit.
+static DOCUMENT_TOOL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+async fn acquire_slot(
+    slots: &'static tokio::sync::Semaphore,
+    state: &AppState,
+    ctx: &CallContext,
+) -> Result<tokio::sync::SemaphorePermit<'static>> {
+    ctx.check(state)?;
+    let waiting = slots.acquire();
+    tokio::pin!(waiting);
+    loop {
+        tokio::select! {
+            result=&mut waiting=>{
+                let permit=result.map_err(|_|anyhow::anyhow!("tool worker unavailable"))?;
+                ctx.check(state)?;
+                return Ok(permit);
+            }
+            _=tokio::time::sleep(Duration::from_millis(100))=>ctx.check(state)?,
+        }
+    }
+}
 
 fn transfer_action(
     state: &Arc<AppState>,
@@ -2841,10 +2878,7 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 let id = s(a, "workflow_id")?.to_owned();
                 let include_plan = checked_bool(a, "include_plan")?;
                 let include_output = checked_bool(a, "include_output")?;
-                let permit = SYNC_TOOL_SLOTS
-                    .acquire()
-                    .await
-                    .map_err(|_| anyhow::anyhow!("tool worker unavailable"))?;
+                let permit = acquire_slot(&SYNC_TOOL_SLOTS, state, ctx).await?;
                 let state = state.clone();
                 let ctx = ctx.clone();
                 return tokio::task::spawn_blocking(move || {
@@ -2863,10 +2897,7 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
             }
             "list" => {
                 let args = a.clone();
-                let permit = SYNC_TOOL_SLOTS
-                    .acquire()
-                    .await
-                    .map_err(|_| anyhow::anyhow!("tool worker unavailable"))?;
+                let permit = acquire_slot(&SYNC_TOOL_SLOTS, state, ctx).await?;
                 let state = state.clone();
                 let ctx = ctx.clone();
                 return tokio::task::spawn_blocking(move || {
@@ -3088,13 +3119,15 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 return Ok(result);
             }
             if name == "exec_command" && b(a, "background", false) {
-                state.processes.start_launch(
+                ctx.check(state)?;
+                let result = state.processes.start_launch(
                     &ctx.auth.owner,
                     launch.launch(),
                     &cwd,
                     enable_stdin,
                     max_runtime,
-                )
+                )?;
+                checked_process_handoff(state, ctx, result).await
             } else if let Some(wait) = a.get("background_after_seconds").filter(|v| !v.is_null()) {
                 let wait = wait
                     .as_u64()
@@ -3105,6 +3138,7 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                             "background_after_seconds must be between 1 and 20",
                         )
                     })?;
+                ctx.check(state)?;
                 let started = state.processes.start_launch(
                     &ctx.auth.owner,
                     launch.launch(),
@@ -3115,19 +3149,35 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 let id = started["process_id"]
                     .as_str()
                     .context("background process missing ID")?;
-                let mut row = state
+                let waited = state
                     .processes
-                    .wait_status(
+                    .wait_status_checked(
                         Some(&ctx.auth.owner),
                         id,
                         u(a, "max_output_chars", 100000) as usize,
                         Some(0),
                         wait,
                         true,
+                        || ctx.check(state),
                     )
-                    .await?;
+                    .await;
+                // Until a process ID is returned, the caller cannot manage
+                // the new job. Cancel or failed handoff must reap it.
+                let mut row = match waited {
+                    Ok(row) => row,
+                    Err(error) => {
+                        state
+                            .processes
+                            .stop(Some(&ctx.auth.owner), id)
+                            .await
+                            .with_context(|| {
+                                format!("could not clean up undelivered process {id} after {error}")
+                            })?;
+                        return Err(error);
+                    }
+                };
                 row["background_continues"] = json!(row["status"] == "running");
-                Ok(row)
+                checked_process_handoff(state, ctx, row).await
             } else {
                 if enable_stdin {
                     return Err(option_type_error(
@@ -3187,13 +3237,15 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
                 }
                 return Ok(result);
             }
-            state.processes.start_launch(
+            ctx.check(state)?;
+            let result = state.processes.start_launch(
                 &ctx.auth.owner,
                 launch.launch(),
                 &cwd,
                 checked_bool(a, "enable_stdin")?,
                 managed_runtime(a)?,
-            )
+            )?;
+            checked_process_handoff(state, ctx, result).await
         }
         "process_status" => {
             process_status_action(
@@ -3225,16 +3277,21 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
             x => bail!("unknown process action: {x}"),
         },
         _ => {
-            let permit = SYNC_TOOL_SLOTS
-                .acquire()
-                .await
-                .map_err(|_| anyhow::anyhow!("tool worker unavailable"))?;
+            let document_permit = if name == "inspect_document"
+                || (name == "document_operation" && opt(a, "action") != Some("diagnostic_export"))
+            {
+                Some(acquire_slot(&DOCUMENT_TOOL_SLOTS, state, ctx).await?)
+            } else {
+                None
+            };
+            let permit = acquire_slot(&SYNC_TOOL_SLOTS, state, ctx).await?;
             let state = state.clone();
             let name = name.to_owned();
             let args = a.clone();
             let ctx = ctx.clone();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
+                let _document_permit = document_permit;
                 ctx.check(&state)?;
                 execute_sync(&state, &name, &args, &ctx)
             })
@@ -3242,6 +3299,26 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
             .map_err(|error| anyhow::anyhow!("tool worker failed: {error}"))?
         }
     }
+}
+
+async fn checked_process_handoff(
+    state: &Arc<AppState>,
+    ctx: &CallContext,
+    result: Value,
+) -> Result<Value> {
+    if let Err(error) = ctx.check(state) {
+        if let Some(id) = result["process_id"].as_str() {
+            state
+                .processes
+                .stop(Some(&ctx.auth.owner), id)
+                .await
+                .with_context(|| {
+                    format!("could not clean up undelivered process {id} after {error}")
+                })?;
+        }
+        return Err(error);
+    }
+    Ok(result)
 }
 
 fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext) -> Result<Value> {

@@ -17,6 +17,10 @@ use std::{
 
 const MAX_FILE: usize = 512 * 1024;
 const MAX_TOTAL: usize = 32 * 1024 * 1024;
+// One review can inspect 1,024 files. A smaller LRU than a single scan
+// thrashes on every repeated traversal. Two full scans fit, with bounded
+// position-only entries (at most 200 matches each) and no source text.
+const REVIEW_CACHE_ENTRIES: usize = 2048;
 fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root)
         .unwrap_or(p)
@@ -180,7 +184,7 @@ fn cached_findings(
     }
     let mut rows = cache.lock();
     if !rows.iter().any(|r| r.key == key) {
-        while rows.len() >= 256 {
+        while rows.len() >= REVIEW_CACHE_ENTRIES {
             rows.pop_front();
         }
         rows.push_back(Cached {

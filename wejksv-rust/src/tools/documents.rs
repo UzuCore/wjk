@@ -87,11 +87,12 @@ pub(super) fn open_file(paths: &Paths, path: &Path) -> Result<fs::File> {
     let file = fs::File::open(path)?;
     Ok(file)
 }
-fn hash_file(file: &mut fs::File, limit: u64) -> Result<String> {
+fn hash_file(file: &mut fs::File, limit: u64, check: &dyn Fn() -> Result<()>) -> Result<String> {
     let mut digest = Sha256::new();
     let mut bytes = 0u64;
     let mut buffer = vec![0u8; 128 * 1024];
     loop {
+        check()?;
         let n = file.read(&mut buffer)?;
         if n == 0 {
             break;
@@ -105,19 +106,23 @@ fn hash_file(file: &mut fs::File, limit: u64) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
     Ok(hex::encode(digest.finalize()))
 }
-struct Package {
+struct Package<'a> {
     zip: ZipArchive<fs::File>,
     names: BTreeSet<String>,
     expanded: usize,
+    check: &'a dyn Fn() -> Result<()>,
 }
-impl Package {
-    fn new(file: fs::File) -> Result<Self> {
+impl<'a> Package<'a> {
+    fn new(file: fs::File, check: &'a dyn Fn() -> Result<()>) -> Result<Self> {
         let mut zip = ZipArchive::new(file).context("invalid or unsupported OOXML ZIP")?;
         if zip.len() > MAX_PARTS {
             return Err(invalid("document ZIP entry limit exceeded"));
         }
         let mut names = BTreeSet::new();
         for i in 0..zip.len() {
+            if i % 128 == 0 {
+                check()?;
+            }
             let entry = zip.by_index_raw(i)?;
             // No filesystem extraction, even for valid entries. Reject
             // ambiguous names so by_name cannot silently select a duplicate.
@@ -139,9 +144,11 @@ impl Package {
             zip,
             names,
             expanded: 0,
+            check,
         })
     }
     fn part(&mut self, name: &str) -> Result<Option<String>> {
+        (self.check)()?;
         if !self.names.contains(name) {
             return Ok(None);
         }
@@ -257,6 +264,9 @@ fn word(package: &mut Package, units: &mut Units) -> Result<()> {
         .context("missing Word body")?;
     let mut budget = 500_000;
     for (i, p) in body.descendants().filter(|n| tag(*n, "p")).enumerate() {
+        if i % 128 == 0 {
+            (package.check)()?;
+        }
         let text = paragraph_text(p, &mut budget)?;
         if !text.is_empty() {
             units.add("paragraph", format!("paragraph {}", i + 1), text);
@@ -324,6 +334,9 @@ fn shared_strings(package: &mut Package) -> Result<Vec<String>> {
     let mut strings = Vec::new();
     let mut chars = 0usize;
     for item in doc.descendants().filter(|n| tag(*n, "si")) {
+        if strings.len() % 128 == 0 {
+            (package.check)()?;
+        }
         if strings.len() >= 50000 {
             return Err(invalid("shared string count exceeded"));
         }
@@ -400,6 +413,9 @@ fn spreadsheet(package: &mut Package, units: &mut Units) -> Result<()> {
             .cloned()
             .unwrap_or_else(|| format!("sheet part {number}"));
         for (i, row) in doc.descendants().filter(|n| tag(*n, "row")).enumerate() {
+            if i % 128 == 0 {
+                (package.check)()?;
+            }
             let mut result = String::new();
             for (index, cell) in row.children().filter(|n| tag(*n, "c")).enumerate() {
                 let coord = cell
@@ -494,7 +510,7 @@ pub fn inspect_checked(paths: &Paths, a: &Value, check: &dyn Fn() -> Result<()>)
         )
     {
         return Err(invalid(
-            "supported document formats: DOCX, PPTX, XLSX, UTF-8/UTF-16 text, Markdown, CSV/TSV, JSON and XML (text); PDF and legacy Office not supported",
+            "supported document formats: DOCX, PPTX, XLSX, PDF, PNG/JPEG/BMP/GIF/WebP, UTF-8/UTF-16 text, Markdown, CSV/TSV, JSON and XML; legacy Office not supported",
         ));
     }
     let mut file = open_file(paths, &path)?;
@@ -502,7 +518,7 @@ pub fn inspect_checked(paths: &Paths, a: &Value, check: &dyn Fn() -> Result<()>)
     if file.metadata()?.len() > limit {
         return Err(invalid("document file exceeds input limit"));
     }
-    let hash = hash_file(&mut file, limit)?;
+    let hash = hash_file(&mut file, limit, check)?;
     let cursor = a.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
     let expected = a.get("expected_sha256").and_then(Value::as_str);
     if cursor > MAX_UNITS
@@ -525,7 +541,7 @@ pub fn inspect_checked(paths: &Paths, a: &Value, check: &dyn Fn() -> Result<()>)
         .clamp(1, 500) as usize;
     let mut units = Units::default();
     let expanded = if package {
-        let mut package = Package::new(file)?;
+        let mut package = Package::new(file, check)?;
         match extension.as_str() {
             "docx" => word(&mut package, &mut units)?,
             "pptx" => slides(&mut package, &mut units)?,
@@ -542,6 +558,9 @@ pub fn inspect_checked(paths: &Paths, a: &Value, check: &dyn Fn() -> Result<()>)
         let bytes = raw.len();
         let text = decode(raw)?;
         for (i, line) in text.lines().enumerate() {
+            if i % 128 == 0 {
+                check()?;
+            }
             units.add("line", format!("line {}", i + 1), line.into());
             if units.full() {
                 units.truncated = true;
@@ -550,6 +569,7 @@ pub fn inspect_checked(paths: &Paths, a: &Value, check: &dyn Fn() -> Result<()>)
         }
         bytes
     };
+    check()?;
     if cursor > units.rows.len() {
         return Err(invalid("document cursor exceeds captured units"));
     }
