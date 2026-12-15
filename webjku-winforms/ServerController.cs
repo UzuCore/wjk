@@ -15,6 +15,11 @@ using System.Web.Script.Serialization;
 
 namespace WebJku
 {
+    internal sealed class UpdateDeferredException : IOException
+    {
+        internal UpdateDeferredException(string message) : base(message) { }
+    }
+
     internal sealed class ServerController : IDisposable
     {
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -159,10 +164,22 @@ namespace WebJku
                 !health.ContainsKey("running_processes") || !health.ContainsKey("session_pressure"))
                 throw new IOException("서버 작업 상태를 확인하지 못했습니다.");
             var pressure = Json.Map(health["session_pressure"]);
-            if (!pressure.ContainsKey("active_calls")) throw new IOException("서버 호출 상태를 확인하지 못했습니다.");
-            long calls = Convert.ToInt64(pressure["active_calls"], CultureInfo.InvariantCulture);
-            long processes = Convert.ToInt64(health["running_processes"], CultureInfo.InvariantCulture);
-            return calls == 0 && processes == 0;
+            return ReadWorkCount(pressure, "active_calls") == 0 &&
+                ReadWorkCount(health, "running_processes") == 0 &&
+                ReadWorkCount(pressure, "live_sse") == 0 &&
+                ReadWorkCount(pressure, "records") == 0 &&
+                ReadWorkCount(health, "active_mcp_sse_connections") == 0 &&
+                ReadWorkCount(health, "mcp_session_records") == 0;
+        }
+
+        private static long ReadWorkCount(Dictionary<string, object> values, string key)
+        {
+            object raw;
+            long count;
+            if (!values.TryGetValue(key, out raw) || raw == null ||
+                !long.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture), NumberStyles.None, CultureInfo.InvariantCulture, out count))
+                throw new IOException("서버 연결 또는 작업 상태를 확인하지 못했습니다. 재시작하지 않았습니다.");
+            return count;
         }
 
         internal async Task<bool> StopForUpdateAsync(string serverPath)
@@ -175,30 +192,26 @@ namespace WebJku
                         throw new IOException("서버 포트에 확인되지 않은 프로세스가 실행 중입니다.");
                     return false;
                 }
-                var deadline = DateTime.UtcNow.AddSeconds(15);
-                while (!target.HasExited)
+                if (!target.HasExited)
                 {
                     if (ReadPid() != target.Id) throw new IOException("서버 프로세스가 변경되었습니다.");
                     var health = await GetHealthAsync().ConfigureAwait(false);
-                    if (UpdateServerIsIdle(health))
+                    if (!UpdateServerIsIdle(health))
+                        throw new UpdateDeferredException("MCP 연결 또는 작업이 남아 있습니다. 작업을 마치고 연결을 종료한 뒤 다시 시도하세요. 기존 서버와 파일은 그대로 유지됩니다.");
+                    if (Json.Text(health, "update_shutdown_guard") != "session_idle_v2")
+                        throw new UpdateDeferredException("이전 서버는 연결 보호 종료를 지원하지 않습니다. 작업을 마친 뒤 직접 서버를 종료하고 다시 시도하세요.");
+                    if (ReadWorkCount(health, "server_pid") != target.Id)
+                        throw new IOException("응답한 서버와 실행 파일의 프로세스가 일치하지 않습니다.");
+                    // The server rechecks under its session-admission lock.
+                    using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+                    using (var response = await _http.PostAsync(
+                        "http://127.0.0.1:" + _config.Port + "/admin/shutdown?idle=1&pid=" + target.Id,
+                        new ByteArrayContent(new byte[0]), cancellation.Token).ConfigureAwait(false))
                     {
-                        // New servers atomically check idle + close admission.
-                        // Older servers ignore the query and retain their preflight.
-                        using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
-                        using (var response = await _http.PostAsync(
-                            "http://127.0.0.1:" + _config.Port + "/admin/shutdown?idle=1",
-                            new ByteArrayContent(new byte[0]), cancellation.Token).ConfigureAwait(false))
-                        {
-                            if (response.StatusCode != System.Net.HttpStatusCode.Conflict)
-                            {
-                                response.EnsureSuccessStatusCode();
-                                break;
-                            }
-                        }
+                        if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
+                            throw new UpdateDeferredException("업데이트 확인 중 새 연결 또는 작업이 시작되었습니다. 기존 서버를 유지합니다.");
+                        response.EnsureSuccessStatusCode();
                     }
-                    if (DateTime.UtcNow >= deadline)
-                        throw new IOException("진행 중인 서버 작업이 있습니다. 완료 후 업데이트를 다시 시도하세요.");
-                    await Task.Delay(250).ConfigureAwait(false);
                 }
                 if (!target.HasExited)
                 {

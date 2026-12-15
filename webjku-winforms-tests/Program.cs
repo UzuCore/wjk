@@ -557,14 +557,25 @@ namespace WebJku.Tests
             var next = new Version(0, 9, 17);
             var health = new Dictionary<string, object> {
                 ["ok"] = true, ["name"] = "wejksv", ["running_processes"] = 0,
-                ["session_pressure"] = new Dictionary<string, object> { ["active_calls"] = 0, ["live_sse"] = 1 }
+                ["active_mcp_sse_connections"] = 1, ["mcp_session_records"] = 1,
+                ["session_pressure"] = new Dictionary<string, object> { ["active_calls"] = 0, ["live_sse"] = 1, ["records"] = 1 }
             };
-            Assert(ServerController.UpdateServerIsIdle(health), "idle SSE connection permits graceful restart");
+            Assert(!ServerController.UpdateServerIsIdle(health), "idle live SSE blocks restart");
+            health["active_mcp_sse_connections"] = 0;
+            var pressure = (Dictionary<string, object>)health["session_pressure"];
+            pressure["live_sse"] = 0;
+            Assert(!ServerController.UpdateServerIsIdle(health), "detached session blocks restart");
+            health["mcp_session_records"] = 0;
+            pressure["records"] = 0;
+            Assert(ServerController.UpdateServerIsIdle(health), "no session or work permits restart");
             health["running_processes"] = 1;
             Assert(!ServerController.UpdateServerIsIdle(health), "active process blocks shutdown");
             health["running_processes"] = 0;
             ((Dictionary<string, object>)health["session_pressure"])["active_calls"] = 1;
             Assert(!ServerController.UpdateServerIsIdle(health), "active MCP call blocks shutdown");
+            pressure["active_calls"] = 0;
+            pressure["records"] = null;
+            ExpectUpdateFailure(() => ServerController.UpdateServerIsIdle(health));
             health.Remove("session_pressure");
             ExpectUpdateFailure(() => ServerController.UpdateServerIsIdle(health));
 
@@ -662,11 +673,37 @@ namespace WebJku.Tests
                     Assert(pid > 0, "actual old server PID");
                     Func<Task<ReleaseUpdater.Installation>> install =
                         () => Task.Run(() => ReleaseUpdater.InstallForRestart(ui, server, newRelease, afterFiles));
+                    // A legacy server cannot atomically protect idle sessions.
+                    // Explicitly stop only this known disposable fixture, with
+                    // zero sessions, to verify the one-time migration/rollback.
+                    Func<Task<bool>> stopOld = async () =>
+                    {
+                        if (oldVersion >= new Version(0, 9, 44))
+                            return await controller.StopForUpdateAsync(server).ConfigureAwait(false);
+                        bool refused = false;
+                        try { await controller.StopForUpdateAsync(server).ConfigureAwait(false); }
+                        catch (UpdateDeferredException) { refused = true; }
+                        Assert(refused, "legacy server requires explicit stop, never automatic shutdown");
+                        using (var http = new HttpClient(new HttpClientHandler { UseProxy = false }))
+                        {
+                            var origin = "http://127.0.0.1:" + port;
+                            var health = Json.Map(Json.CreateSerializer().DeserializeObject(await http.GetStringAsync(origin + "/healthz").ConfigureAwait(false)));
+                            Assert(ServerController.UpdateServerIsIdle(health), "isolated legacy migration has no work or sessions");
+                            using (var response = await http.PostAsync(origin + "/admin/shutdown?idle=1", new ByteArrayContent(new byte[0])).ConfigureAwait(false))
+                                response.EnsureSuccessStatusCode();
+                        }
+                        for (int attempt = 0; attempt < 100; attempt++)
+                        {
+                            if (await controller.ConfirmStoppedAsync(server).ConfigureAwait(false)) return true;
+                            await Task.Delay(100).ConfigureAwait(false);
+                        }
+                        throw new IOException("isolated legacy server did not stop");
+                    };
                     bool rolledBack = false;
                     try
                     {
                         await ReleaseUpdater.ActivateAndRestartAsync(
-                            () => controller.StopForUpdateAsync(server), install,
+                            stopOld, install,
                             expected => expected == newVersion
                                 ? Task.FromException(new IOException("injected startup failure"))
                                 : controller.StartForUpdateAsync(server, expected),
@@ -676,8 +713,8 @@ namespace WebJku.Tests
                     Assert(rolledBack && ReleaseUpdater.DiskVersion(server) == oldVersion &&
                         ReleaseUpdater.DiskVersion(ui) == oldVersion, "actual rollback restores old binaries");
                     Console.WriteLine("ACTUAL ROLLBACK PASS: old server restarted after injected launch failure");
-                    // Keep a real standalone MCP SSE stream attached while the
-                    // idle server shuts down. The existing graceful shutdown closes it.
+                    // A real live but idle stream must protect the old
+                    // installation before file replacement.
                     using (var http = new HttpClient(new HttpClientHandler { UseProxy = false }))
                     {
                         http.Timeout = TimeSpan.FromSeconds(8);
@@ -699,18 +736,81 @@ namespace WebJku.Tests
                             stream.EnsureSuccessStatusCode();
                             var h = Json.Map(Json.CreateSerializer().DeserializeObject(await http.GetStringAsync(origin + "/healthz").ConfigureAwait(false)));
                             Assert(Json.Number(h, "active_mcp_sse_connections") == 1, "actual SSE stream attached during update");
-                            await ReleaseUpdater.ActivateAndRestartAsync(
-                                () => controller.StopForUpdateAsync(server), install,
-                                expected => controller.StartForUpdateAsync(server, expected),
-                                () => controller.ConfirmStoppedAsync(server), oldVersion).ConfigureAwait(false);
+                            bool deferred = false;
+                            try
+                            {
+                                await ReleaseUpdater.ActivateAndRestartAsync(
+                                    () => controller.StopForUpdateAsync(server), install,
+                                    expected => controller.StartForUpdateAsync(server, expected),
+                                    () => controller.ConfirmStoppedAsync(server), oldVersion).ConfigureAwait(false);
+                            }
+                            catch (UpdateDeferredException) { deferred = true; }
+                            Assert(deferred && ReleaseUpdater.DiskVersion(server) == oldVersion &&
+                                ReleaseUpdater.DiskVersion(ui) == oldVersion, "live session blocks update without changing files");
+                            using (var response = await http.PostAsync(origin + "/wjk", new StringContent(
+                                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}", Encoding.UTF8, "application/json")).ConfigureAwait(false))
+                                response.EnsureSuccessStatusCode();
                         }
+                        bool reconnectDeferred = false;
+                        try { await controller.StopForUpdateAsync(server).ConfigureAwait(false); }
+                        catch (UpdateDeferredException) { reconnectDeferred = true; }
+                        Assert(reconnectDeferred, "detached MCP session also blocks update");
+                        using (var response = await http.DeleteAsync(origin + "/wjk").ConfigureAwait(false))
+                            response.EnsureSuccessStatusCode();
                     }
+                    await ReleaseUpdater.ActivateAndRestartAsync(
+                        stopOld, install,
+                        expected => controller.StartForUpdateAsync(server, expected),
+                        () => controller.ConfirmStoppedAsync(server), oldVersion).ConfigureAwait(false);
                     var newPid = Json.Number(Json.Map(Json.CreateSerializer().DeserializeObject(File.ReadAllText(pidPath))), "pid");
                     Assert(newPid > 0 && newPid != pid && ReleaseUpdater.DiskVersion(ui) == newVersion &&
                         ReleaseUpdater.DiskVersion(server) == newVersion, "actual version switch and new server PID");
                     Assert(File.ReadAllBytes(store.ConfigPath).SequenceEqual(config) && File.ReadAllText(marker) == "한글🙂",
                         "actual update preserves configuration and user data");
                     Console.WriteLine("ACTUAL RESTART PASS: " + oldVersion + " -> " + newVersion + ", old PID " + pid + ", new PID " + newPid);
+                    if (newVersion >= new Version(0, 9, 44))
+                    {
+                        using (var http = new HttpClient(new HttpClientHandler { UseProxy = false }))
+                        {
+                            http.Timeout = TimeSpan.FromSeconds(15);
+                            var origin = "http://127.0.0.1:" + port;
+                            http.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+                            http.DefaultRequestHeaders.Accept.ParseAdd("text/event-stream");
+                            using (var response = await http.PostAsync(origin + "/wjk", new StringContent(
+                                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"protected-update-test\",\"version\":\"1\"}}}", Encoding.UTF8, "application/json")).ConfigureAwait(false))
+                            {
+                                response.EnsureSuccessStatusCode();
+                                http.DefaultRequestHeaders.Add("Mcp-Session-Id", response.Headers.GetValues("Mcp-Session-Id").Single());
+                                http.DefaultRequestHeaders.Add("Mcp-Protocol-Version", "2025-06-18");
+                            }
+                            try
+                            {
+                                using (var stream = await http.GetAsync(origin + "/wjk", HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
+                                {
+                                    stream.EnsureSuccessStatusCode();
+                                    bool deferred = false;
+                                    try { await controller.StopForUpdateAsync(server).ConfigureAwait(false); }
+                                    catch (UpdateDeferredException) { deferred = true; }
+                                    Assert(deferred, "new server controller rejects idle live session");
+                                    using (var response = await http.PostAsync(origin + "/admin/shutdown?idle=1", new ByteArrayContent(new byte[0])).ConfigureAwait(false))
+                                        Assert(response.StatusCode == System.Net.HttpStatusCode.Conflict, "server rejects idle shutdown under admission lock");
+                                    using (var response = await http.PostAsync(origin + "/wjk", new StringContent(
+                                        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}", Encoding.UTF8, "application/json")).ConfigureAwait(false))
+                                        response.EnsureSuccessStatusCode();
+                                }
+                                bool deferredReconnect = false;
+                                try { await controller.StopForUpdateAsync(server).ConfigureAwait(false); }
+                                catch (UpdateDeferredException) { deferredReconnect = true; }
+                                Assert(deferredReconnect, "new controller protects detached session");
+                            }
+                            finally
+                            {
+                                using (var response = await http.DeleteAsync(origin + "/wjk").ConfigureAwait(false))
+                                    response.EnsureSuccessStatusCode();
+                            }
+                        }
+                        Console.WriteLine("ACTUAL UPDATE GUARD PASS: live and detached sessions protected; same session still responds");
+                    }
                     if (newVersion >= new Version(0, 9, 41))
                     {
                         // Exercise the same persisted settings and graceful

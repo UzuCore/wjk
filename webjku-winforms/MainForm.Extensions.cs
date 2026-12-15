@@ -313,6 +313,7 @@ namespace WebJku
                 await RefreshStateAsync(true);
                 SetMessage("서버 재시작 완료 · MCP 클라이언트 연결을 새로 고치세요");
             }
+            catch (UpdateDeferredException error) { SetMessage("설정 저장 완료 · 재시작 보류 · " + error.Message); }
             catch (Exception error) { ShowControlError("부가 기능 설정 적용 실패", error); }
             finally
             {

@@ -255,7 +255,8 @@ namespace WebJku
                         "웹쫀쿠 " + release.Version.ToString(3) + " 업데이트가 있습니다.\n" +
                         "GitHub 공식 릴리스의 SHA-256을 확인한 뒤 실행 파일을 갱신합니다.\n" +
                         "서명되지 않은 배포본일 수 있습니다.\n" +
-                        "설치 후 UI와 서버가 자동 재시작되며 연결이 잠시 끊어집니다. 설치하시겠습니까?",
+                        "진행 중인 작업 또는 MCP 세션이 있으면 설치를 보류합니다.\n" +
+                        "연결과 작업이 종료된 후 서버와 UI를 다시 시작합니다. 설치하시겠습니까?",
                         "웹쫀쿠 업데이트", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
                     if (confirm != DialogResult.Yes)
                     {
@@ -301,7 +302,11 @@ namespace WebJku
             }
             catch (Exception error)
             {
-                if ((manual || activationAttempted) && !IsDisposed && !Disposing) ShowControlError("업데이트 실패", error);
+                if (error is UpdateDeferredException)
+                {
+                    if (!IsDisposed && !Disposing) SetMessage("업데이트 보류 · " + error.Message);
+                }
+                else if ((manual || activationAttempted) && !IsDisposed && !Disposing) ShowControlError("업데이트 실패", error);
                 else if (!IsDisposed && !Disposing) SetMessage("업데이트 확인 실패: 트레이 메뉴에서 다시 확인할 수 있습니다.");
             }
             finally

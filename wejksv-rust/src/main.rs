@@ -247,6 +247,8 @@ impl AppState {
             "work_profile": self.config.work_profile.as_str(),
             "path_policy": self.paths.policy_state(),
             "session_pressure": session_pressure,
+            "update_shutdown_guard": "session_idle_v2",
+            "server_pid": std::process::id(),
             "mutation_receipts": self.receipts.stats(),
             "interrupted_edit": self.paths.recovery.status(None),
             "interrupted_transfer": self.paths.transfer_recovery.status(None),
@@ -411,6 +413,12 @@ async fn admin_shutdown(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> StatusCode {
     let idle = query.get("idle").is_some_and(|v| v == "1");
+    if query
+        .get("pid")
+        .is_some_and(|v| v.parse::<u32>().ok() != Some(std::process::id()))
+    {
+        return StatusCode::CONFLICT;
+    }
     if !state.mcp_sessions.begin_shutdown(idle, || {
         state.processes.count() == 0
             && state.paths.active_searches() == 0

@@ -64,6 +64,73 @@ function Stop-WebJKExecutable {
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
+function Test-WebJKPort {
+    param([int]$Port)
+    return @([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+        Where-Object { $_.Port -eq $Port }).Count -gt 0
+}
+
+function Get-WebJKServerTarget {
+    param([string]$ExecutablePath, [string]$DataDir, [int]$Port)
+    $full = [System.IO.Path]::GetFullPath($ExecutablePath)
+    $matches = @(Get-CimInstance Win32_Process -ErrorAction Stop |
+        Where-Object { $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath) -eq $full) })
+    if ($matches.Count -eq 0) {
+        if (Test-WebJKPort $Port) { throw 'An unidentified server owns the configured port. No files were replaced.' }
+        return $null
+    }
+    if ($matches.Count -ne 1) { throw 'Multiple matching servers; update refused.' }
+    $pidFile = Join-Path $DataDir 'wejksv.pid'
+    $record = Get-Content -LiteralPath $pidFile -Raw | ConvertFrom-Json
+    if ([int]$record.pid -ne [int]$matches[0].ProcessId) { throw 'Server PID does not match the installation.' }
+    $targetProcess = [System.Diagnostics.Process]::GetProcessById([int]$record.pid)
+    try {
+        $null = $targetProcess.Handle # keep identity across shutdown, never reuse a PID
+        if ($targetProcess.HasExited -or [System.IO.Path]::GetFullPath($targetProcess.MainModule.FileName) -ne $full) {
+            throw 'Server identity changed.'
+        }
+        return $targetProcess
+    } catch {
+        $targetProcess.Dispose()
+        throw
+    }
+}
+
+function Assert-WebJKIdle {
+    param([int]$Port, [System.Diagnostics.Process]$TargetProcess)
+    $health = Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/healthz" -f $Port) -TimeoutSec 4
+    if ($health.ok -ne $true -or $health.name -ne 'wejksv' -or
+        $health.update_shutdown_guard -ne 'session_idle_v2' -or
+        $health.server_pid -ne $TargetProcess.Id -or $TargetProcess.HasExited) {
+        throw 'Server identity or protected shutdown is unavailable. Finish work and stop the server manually before updating. No files were replaced.'
+    }
+    foreach ($field in @('running_processes','active_mcp_sse_connections','mcp_session_records')) {
+        $property = $health.PSObject.Properties[$field]
+        if ($null -eq $property -or $null -eq $property.Value -or
+            ([string]$property.Value) -notmatch '^\d+$' -or [long]$property.Value -ne 0) {
+            throw 'MCP sessions or server work remain; update deferred. No files were replaced.'
+        }
+    }
+    foreach ($field in @('active_calls','live_sse','records')) {
+        if ($null -eq $health.session_pressure) { throw 'Cannot verify MCP sessions; update deferred.' }
+        $property = $health.session_pressure.PSObject.Properties[$field]
+        if ($null -eq $property -or $null -eq $property.Value -or
+            ([string]$property.Value) -notmatch '^\d+$' -or [long]$property.Value -ne 0) {
+            throw 'MCP sessions or server work remain; update deferred. No files were replaced.'
+        }
+    }
+}
+
+function Stop-WebJKServerForUpdate {
+    param([int]$Port, [System.Diagnostics.Process]$TargetProcess)
+    Assert-WebJKIdle -Port $Port -TargetProcess $TargetProcess
+    # The server checks and closes admission atomically. A 409 or timeout
+    # must never fall back to a force stop or file replacement.
+    Invoke-WebRequest -UseBasicParsing -Method Post -Uri ("http://127.0.0.1:{0}/admin/shutdown?idle=1&pid={1}" -f $Port,$TargetProcess.Id) -TimeoutSec 4 | Out-Null
+    if (-not $TargetProcess.WaitForExit(30000)) { throw 'Server graceful shutdown timed out. No files were replaced.' }
+    if (Test-WebJKPort $Port) { throw 'Server port is still occupied. No files were replaced.' }
+}
+
 function Copy-WebJKWithRetry {
     param(
         [Parameter(Mandatory = $true)][string]$Source,
@@ -109,6 +176,8 @@ if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
 }
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ("webjk-update-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $temp | Out-Null
+$preserveTemp = $false
+$serverProcess = $null
 try {
     Expand-Archive -LiteralPath $archive -DestinationPath $temp -Force
     $packageRoot = $temp
@@ -150,14 +219,10 @@ try {
     $uiDistTarget = Join-Path $target 'dist\webjku\webjku.exe'
     $wasUiRunning = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object { $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath) -eq $uiTarget) }).Count -gt 0
-    $wasServerRunning = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath) -eq $serverTarget) }).Count -gt 0
+    $serverProcess = Get-WebJKServerTarget -ExecutablePath $serverTarget -DataDir $dataDir -Port $port
+    $wasServerRunning = $null -ne $serverProcess
     if ($wasServerRunning) {
-        $currentHealth = Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/healthz" -f $port) -TimeoutSec 4
-        if ($currentHealth.ok -ne $true -or [int]$currentHealth.running_processes -gt 0 -or
-            [int]$currentHealth.active_mcp_sse_connections -gt 0) {
-            throw 'The existing WebJK server is busy or unhealthy. No files were replaced.'
-        }
+        Assert-WebJKIdle -Port $port -TargetProcess $serverProcess
     }
     $backup = Join-Path $temp 'backup'
     New-Item -ItemType Directory -Force -Path $backup | Out-Null
@@ -174,26 +239,26 @@ try {
         }
     }
     $updateSucceeded = $false
+    $serverStopped = $false
+    $uiStopped = $false
+    $filesTouched = $false
+    $newServer = $null
     try {
-        if ($wasUiRunning) { Stop-WebJKExecutable -ExecutablePath $uiTarget }
         if ($wasServerRunning) {
-            try { Invoke-WebRequest -Method Post -Uri ("http://127.0.0.1:{0}/admin/shutdown" -f $port) -TimeoutSec 2 | Out-Null } catch { }
-            $deadline = [DateTime]::UtcNow.AddSeconds(8)
-            while ([DateTime]::UtcNow -lt $deadline) {
-                $alive = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-                    Where-Object { $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath) -eq $serverTarget) }).Count -gt 0
-                if (-not $alive) { break }
-                Start-Sleep -Milliseconds 100
-            }
-            Stop-WebJKExecutable -ExecutablePath $serverTarget
+            Stop-WebJKServerForUpdate -Port $port -TargetProcess $serverProcess
+            $serverStopped = $true
         }
+        if ($wasUiRunning) { Stop-WebJKExecutable -ExecutablePath $uiTarget; $uiStopped = $true }
+        if (Test-WebJKPort $port) { throw 'A server started during update; no files were replaced.' }
+        $filesTouched = $true
         foreach ($item in $destinations) {
             Copy-WebJKWithRetry -Source $item.Source -Destination $item.Destination
         }
         $health = $null
         if ($wasServerRunning) {
-            Start-Process -FilePath $serverTarget -ArgumentList @('--headless', '--data-dir', $dataDir) -WorkingDirectory (Split-Path -Parent $serverTarget) -WindowStyle Hidden | Out-Null
+            $newServer = Start-Process -FilePath $serverTarget -ArgumentList @('--headless', '--data-dir', ('"' + $dataDir + '"')) -WorkingDirectory (Split-Path -Parent $serverTarget) -WindowStyle Hidden -PassThru
             $health = Wait-WebJKHealth -Port $port -Version $package.Version -TimeoutSeconds $HealthTimeoutSeconds
+            if ($health.server_pid -ne $newServer.Id) { throw 'Updated server PID does not match.' }
         }
         if ($wasUiRunning) {
             Start-Process -FilePath $uiTarget -WorkingDirectory $target -WindowStyle Hidden | Out-Null
@@ -209,21 +274,33 @@ try {
         } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $dataDir 'state\safe-update-receipt.json') -Encoding UTF8
     } finally {
         if (-not $updateSucceeded) {
-            Stop-WebJKExecutable -ExecutablePath $uiTarget
-            Stop-WebJKExecutable -ExecutablePath $serverTarget
-            foreach ($item in $destinations) {
-                if (Test-Path -LiteralPath $item.Backup -PathType Leaf) {
-                    Copy-WebJKWithRetry -Source $item.Backup -Destination $item.Destination
+            # A rejected stop must not enter rollback, kill a live server,
+            # or restart a UI that has never been stopped.
+            if ($filesTouched -or $serverStopped -or $uiStopped) {
+                $preserveTemp = $true
+                if (($null -ne $newServer -and -not $newServer.HasExited) -or (Test-WebJKPort $port)) {
+                    throw "Automatic rollback deferred: a server is still running. No process was force-stopped. Recovery files: $temp"
                 }
-            }
-            if ($wasServerRunning -and (Test-Path -LiteralPath $serverTarget -PathType Leaf)) {
-                Start-Process -FilePath $serverTarget -ArgumentList @('--headless', '--data-dir', $dataDir) -WorkingDirectory (Split-Path -Parent $serverTarget) -WindowStyle Hidden | Out-Null
-            }
-            if ($wasUiRunning -and (Test-Path -LiteralPath $uiTarget -PathType Leaf)) {
-                Start-Process -FilePath $uiTarget -WorkingDirectory $target -WindowStyle Hidden | Out-Null
+                if ($filesTouched) {
+                    foreach ($item in $destinations) {
+                        if (Test-Path -LiteralPath $item.Backup -PathType Leaf) {
+                            Copy-WebJKWithRetry -Source $item.Backup -Destination $item.Destination
+                        } elseif (Test-Path -LiteralPath $item.Destination -PathType Leaf) {
+                            throw "No original backup for this path; refusing to remove an unverified file. Recovery files: $temp"
+                        }
+                    }
+                }
+                if ($serverStopped -and (Test-Path -LiteralPath $serverTarget -PathType Leaf)) {
+                    Start-Process -FilePath $serverTarget -ArgumentList @('--headless', '--data-dir', ('"' + $dataDir + '"')) -WorkingDirectory (Split-Path -Parent $serverTarget) -WindowStyle Hidden | Out-Null
+                }
+                if ($uiStopped -and (Test-Path -LiteralPath $uiTarget -PathType Leaf)) {
+                    Start-Process -FilePath $uiTarget -WorkingDirectory $target -WindowStyle Hidden | Out-Null
+                }
+                $preserveTemp = $false
             }
         }
     }
 } finally {
-    Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
+    if ($null -ne $serverProcess) { $serverProcess.Dispose() }
+    if (-not $preserveTemp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
 }

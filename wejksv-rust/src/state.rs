@@ -20,7 +20,6 @@ const MAX_CHAT_SESSION_RECORDS: usize = 512;
 const MAX_BROWSER_CLIENT_RECORDS: usize = 32;
 const MAX_MCP_SESSION_RECORDS: usize = 512;
 const SOFT_MCP_SESSION_RECORDS: usize = 384;
-const MCP_SESSION_TTL_SECONDS: u64 = 86400;
 pub const MCP_IDLE_SESSION_TTL_SECONDS: u64 = 900;
 const MCP_SOFT_IDLE_SECONDS: u64 = 120;
 const MAX_SESSION_CALLS: usize = 32;
@@ -302,12 +301,15 @@ impl McpSessions {
             if row.closed {
                 return false;
             }
-            let ttl = if Self::has_live_sse(row) {
-                MCP_SESSION_TTL_SECONDS
-            } else {
-                MCP_IDLE_SESSION_TTL_SECONDS
-            };
-            timestamp.saturating_sub(row.last_seen) <= ttl
+            // Live streams are never idle just because no tool was called.
+            // If closure precedes the cleanup task, keep the reconnect grace.
+            if Self::has_live_sse(row) {
+                return true;
+            }
+            if row.standalone_sse.take().is_some() {
+                row.last_seen = timestamp;
+            }
+            timestamp.saturating_sub(row.last_seen) <= MCP_IDLE_SESSION_TTL_SECONDS
         });
         self.idle_closed
             .fetch_add(before.saturating_sub(rows.len()) as u64, Ordering::Relaxed);
@@ -520,6 +522,7 @@ impl McpSessions {
                 .is_some_and(|stream| stream.sender.same_channel(sender))
         {
             row.standalone_sse = None;
+            row.last_seen = now();
         }
     }
 
@@ -531,8 +534,13 @@ impl McpSessions {
         processes_idle: impl FnOnce() -> bool,
     ) -> bool {
         let mut rows = self.rows.lock();
-        if require_idle && (rows.values().any(|row| row.active_calls != 0) || !processes_idle()) {
-            return false;
+        if require_idle {
+            // A client can be thinking between tool calls or reconnecting.
+            // Check sessions and close admission under the same lock.
+            self.prune(&mut rows, now());
+            if !rows.is_empty() || !processes_idle() {
+                return false;
+            }
         }
         self.accepting.store(false, Ordering::Release);
         rows.retain(|_, row| {
@@ -971,7 +979,7 @@ mod tests {
         AttachSseResult, BROWSER_HEARTBEAT_TTL_SECONDS, BrowserClients, BrowserHeartbeat,
         BrowserTabHeartbeat, ChatSessions, DIAGNOSTIC_CLASSIFICATION_VERSION, DiagnosticEvent,
         Diagnostics, MAX_DIAGNOSTIC_RECORDS, MAX_MCP_SESSION_RECORDS, MCP_IDLE_SESSION_TTL_SECONDS,
-        MCP_SESSION_TTL_SECONDS, McpSessions, SessionError, now,
+        McpSessions, SessionError, now,
     };
     use serde_json::json;
     use std::{collections::VecDeque, fs, sync::atomic::Ordering};
@@ -1395,7 +1403,10 @@ mod tests {
         assert_eq!(pressure["live_sse"], live_sse);
         drop(receiver);
         let (records, live_sse, _) = sessions.snapshot();
-        assert_eq!((records, live_sse), (0, 0));
+        assert_eq!((records, live_sse), (1, 0));
+        assert!(!sessions.begin_shutdown(true, || true));
+        sessions.rows.lock().get_mut(&live_id).unwrap().last_seen = stale;
+        assert_eq!(sessions.snapshot().0, 0);
     }
 
     #[test]
@@ -1410,7 +1421,7 @@ mod tests {
         {
             let mut rows = sessions.rows.lock();
             for row in rows.values_mut() {
-                row.last_seen = now().saturating_sub(MCP_SESSION_TTL_SECONDS + 1);
+                row.last_seen = now().saturating_sub(MCP_IDLE_SESSION_TTL_SECONDS + 1);
             }
         }
         assert_eq!(sessions.snapshot().0, MAX_MCP_SESSION_RECORDS);
@@ -1422,6 +1433,30 @@ mod tests {
         for id in ids {
             sessions.end_call(&id, "1");
         }
+    }
+
+    #[test]
+    fn idle_update_never_retires_open_or_reconnecting_sessions() {
+        let sessions = McpSessions::default();
+        let id = sessions.create("2025-06-18", "").unwrap();
+        assert!(!sessions.begin_shutdown(true, || true));
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        assert!(matches!(
+            sessions.attach_sse(&id, "", None, sender.clone()),
+            AttachSseResult::Attached(_)
+        ));
+        sessions.rows.lock().get_mut(&id).unwrap().last_seen = now().saturating_sub(86401);
+        assert_eq!(sessions.snapshot().1, 1);
+        assert!(!sessions.begin_shutdown(true, || true));
+        drop(receiver);
+        sessions.detach_sse(&id, &sender);
+        assert_eq!(sessions.snapshot().0, 1);
+        assert_eq!(sessions.snapshot().1, 0);
+        assert!(!sessions.begin_shutdown(true, || true));
+        assert_eq!(sessions.touch(&id, "", None).as_deref(), Ok("2025-06-18"));
+        sessions.close(&id, "", None).unwrap();
+        assert!(sessions.begin_shutdown(true, || true));
+        assert!(sessions.create("2025-06-18", "").is_none());
     }
 
     #[test]

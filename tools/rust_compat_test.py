@@ -1987,17 +1987,50 @@ async def exercise_sse_resume(server: Server) -> None:
         assert terminal.status_code == 200 and not terminal.content
         assert (await client.delete(url, headers=headers)).status_code == 200
         assert (await client.get(url, headers=resume_headers)).status_code == 404
+        assert (await client.delete(url, headers=other_headers)).status_code == 200
         print("SSE resume PASS: disconnected POST, pending/terminal redelivery, cross-session rejection, exactly one effect")
 
 
 async def exercise_graceful_shutdown(server: Server) -> None:
     assert server.process is not None
-    async with httpx2.AsyncClient(timeout=5) as client:
-        response = await client.post(f"{server.base}/admin/shutdown?idle=1")
+    async with httpx2.AsyncClient(timeout=15) as client:
+        url = f"{server.base}/wjk"
+        stop = f"{server.base}/admin/shutdown?idle=1&pid={server.process.pid}"
+        headers = {"Accept":"application/json, text/event-stream"}
+        r = await client.post(url, headers=headers, json={
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-06-18","capabilities":{},
+                      "clientInfo":{"name":"update-protection-test","version":"1"}}})
+        assert r.status_code == 200
+        headers.update({"Mcp-Session-Id":r.headers["mcp-session-id"],
+                        "Mcp-Protocol-Version":"2025-06-18"})
+        assert (await client.post(stop)).status_code == 409
+        async with client.stream("GET",url,headers=headers) as stream:
+            assert stream.status_code == 200
+            health = (await client.get(f"{server.base}/healthz")).json()
+            assert health["update_shutdown_guard"] == "session_idle_v2"
+            assert health["server_pid"] == server.process.pid
+            assert health["session_pressure"]["active_calls"] == 0
+            assert health["active_mcp_sse_connections"] == 1
+            assert (await client.post(stop)).status_code == 409
+            ping = await client.post(url,headers=headers,json={"jsonrpc":"2.0","id":2,"method":"ping"})
+            assert parse_sse_json(ping)["id"] == 2
+        with anyio.fail_after(5):
+            while (await client.get(f"{server.base}/healthz")).json()["active_mcp_sse_connections"]:
+                await anyio.sleep(.05)
+        assert (await client.post(stop)).status_code == 409
+        async with client.stream("GET",url,headers=headers) as stream:
+            assert stream.status_code == 200
+            ping = await client.post(url,headers=headers,json={"jsonrpc":"2.0","id":3,"method":"ping"})
+            assert parse_sse_json(ping)["id"] == 3
+            assert (await client.delete(url,headers=headers)).status_code == 200
+        assert (await client.post(stop+"0")).status_code == 409
+        response = await client.post(stop)
     assert response.status_code == 200, response.text
     await anyio.to_thread.run_sync(server.process.wait, 8)
     assert server.process.returncode == 0
     assert not (server.data / "wejksv.pid").exists()
+    print("Update protection PASS: open/idle SSE, detached session, same-session reconnect, PID guard, explicit close permits shutdown")
 
 
 async def exercise_transfer_recovery(server: Server) -> None:
