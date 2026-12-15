@@ -864,6 +864,10 @@ pub async fn revoke(
                 state.mcp_sessions.close_owner(&owner);
                 state.replay.remove_owner(&owner);
                 state.paths.revoke_directory_snapshots(&owner);
+                state
+                    .browser_control
+                    .close_owner(&owner, &state.processes)
+                    .await;
                 state.processes.revoke_owner(&owner).await;
             }
             Ok(None) => {}

@@ -592,6 +592,7 @@ pub(super) fn inspect(paths: &Paths, value: &str, options: Options) -> Result<Va
         value["syntax"] = json!({"supported_languages":["Rust","C#","Python","JavaScript","TypeScript"],
             "files_parsed":engine.parsed,"files_with_syntax_errors":engine.recovered,"parse_failures":engine.failed,
             "nodes_visited":engine.nodes,"unsupported_language_files":unsupported_syntax_files,
+            "cache_hits":engine.cache_hits,"files_reparsed":engine.parsed.saturating_sub(engine.cache_hits),
             "truncated":engine.limited,"semantic_resolution":false,"language_server_started":false,
             "coordinates":"1-based lines and UTF-8 byte columns; 0-based end-exclusive file byte offsets"});
         if include_refs {

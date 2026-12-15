@@ -1,9 +1,12 @@
 //! Bounded in-process concrete syntax trees. No language server, compiler,
 //! project script, build step or semantic resolution is invoked.
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     ops::ControlFlow,
     path::Path,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use tree_sitter::{Node, ParseOptions, Parser};
@@ -12,6 +15,62 @@ const FILE_TIME: Duration = Duration::from_millis(350);
 const TOTAL_TIME: Duration = Duration::from_secs(5);
 const FILE_NODES: usize = 150_000;
 const TOTAL_NODES: usize = 600_000;
+const CACHE_BYTES: usize = 4 * 1024 * 1024;
+const CACHE_ENTRIES: usize = 128;
+const CACHE_TTL: Duration = Duration::from_secs(300);
+struct Cached {
+    key: String,
+    payload: Vec<u8>,
+    nodes: usize,
+    recovered: usize,
+    created: Instant,
+}
+#[derive(Default)]
+struct Cache {
+    rows: VecDeque<Cached>,
+    bytes: usize,
+}
+static CACHE: OnceLock<parking_lot::Mutex<Cache>> = OnceLock::new();
+fn cache() -> &'static parking_lot::Mutex<Cache> {
+    CACHE.get_or_init(Default::default)
+}
+impl Cache {
+    fn prune(&mut self) {
+        self.rows.retain(|r| r.created.elapsed() <= CACHE_TTL);
+        self.bytes = self.rows.iter().map(|r| r.payload.len()).sum();
+    }
+    fn get(&mut self, key: &str, remaining: usize) -> Option<(Rows, usize, usize)> {
+        self.prune();
+        let index = self
+            .rows
+            .iter()
+            .position(|r| r.key == key && r.nodes <= remaining)?;
+        let row = self.rows.remove(index)?;
+        let result = serde_json::from_slice(&row.payload)
+            .ok()
+            .map(|payload| (payload, row.nodes, row.recovered));
+        self.rows.push_back(row);
+        result
+    }
+    fn insert(&mut self, row: Cached) {
+        self.prune();
+        if let Some(index) = self.rows.iter().position(|r| r.key == row.key) {
+            if let Some(old) = self.rows.remove(index) {
+                self.bytes = self.bytes.saturating_sub(old.payload.len());
+            }
+        }
+        while self.rows.len() >= CACHE_ENTRIES
+            || self.bytes.saturating_add(row.payload.len()) > CACHE_BYTES
+        {
+            let Some(old) = self.rows.pop_front() else {
+                return;
+            };
+            self.bytes = self.bytes.saturating_sub(old.payload.len());
+        }
+        self.bytes += row.payload.len();
+        self.rows.push_back(row);
+    }
+}
 
 pub(super) struct Engine {
     parser: Parser,
@@ -21,7 +80,9 @@ pub(super) struct Engine {
     pub recovered: usize,
     pub failed: usize,
     pub limited: bool,
+    pub cache_hits: usize,
 }
+#[derive(Serialize, Deserialize)]
 pub(super) struct Rows {
     pub symbols: Vec<Value>,
     pub references: Vec<Value>,
@@ -286,12 +347,75 @@ impl Engine {
             recovered: 0,
             failed: 0,
             limited: false,
+            cache_hits: 0,
         }
     }
     pub(super) fn exhausted(&self) -> bool {
         self.nodes >= TOTAL_NODES || self.started.elapsed() >= TOTAL_TIME
     }
     pub(super) fn scan(
+        &mut self,
+        lang: &str,
+        path: &Path,
+        relative: &str,
+        text: &str,
+        query: &str,
+        max_symbols: usize,
+        max_refs: usize,
+        include_refs: bool,
+    ) -> Rows {
+        // Read and validate the actual source file before consulting this
+        // cache. Never infer unchanged contents from mtime/size.
+        let key = crate::storage::sha256(
+            &serde_json::to_vec(&json!([
+                lang,
+                path.to_string_lossy(),
+                relative,
+                crate::storage::sha256(text.as_bytes()),
+                query,
+                max_symbols,
+                max_refs,
+                include_refs
+            ]))
+            .expect("serializable syntax cache key"),
+        );
+        if !self.exhausted()
+            && let Some((rows, nodes, recovered)) = cache()
+                .lock()
+                .get(&key, TOTAL_NODES.saturating_sub(self.nodes))
+        {
+            self.nodes += nodes;
+            self.parsed += 1;
+            self.recovered += recovered;
+            self.cache_hits += 1;
+            return rows;
+        }
+        let (nodes, parsed, recovered) = (self.nodes, self.parsed, self.recovered);
+        let rows = self.scan_uncached(
+            lang,
+            path,
+            relative,
+            text,
+            query,
+            max_symbols,
+            max_refs,
+            include_refs,
+        );
+        if !self.limited
+            && self.parsed == parsed + 1
+            && let Ok(Some(payload)) = crate::storage::bounded_json(&rows, 128 * 1024)
+        {
+            cache().lock().insert(Cached {
+                key,
+                payload,
+                nodes: self.nodes - nodes,
+                recovered: self.recovered - recovered,
+                created: Instant::now(),
+            });
+        }
+        rows
+    }
+    fn scan_uncached(
         &mut self,
         lang: &str,
         path: &Path,
@@ -439,6 +563,48 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cache_requires_exact_source_and_options() {
+        let path = Path::new("unique-cache-fixture.rs");
+        let mut a = Engine::new();
+        let first = a.scan(
+            "Rust",
+            path,
+            "unique-cache-fixture.rs",
+            "fn before() {}",
+            "",
+            10,
+            0,
+            false,
+        );
+        assert_eq!(first.symbols[0]["name"], "before");
+        let mut b = Engine::new();
+        let repeated = b.scan(
+            "Rust",
+            path,
+            "unique-cache-fixture.rs",
+            "fn before() {}",
+            "",
+            10,
+            0,
+            false,
+        );
+        assert_eq!(b.cache_hits, 1);
+        assert_eq!(repeated.symbols, first.symbols);
+        let mut c = Engine::new();
+        let changed = c.scan(
+            "Rust",
+            path,
+            "unique-cache-fixture.rs",
+            "fn after_() {}",
+            "",
+            10,
+            0,
+            false,
+        );
+        assert_eq!(c.cache_hits, 0);
+        assert_eq!(changed.symbols[0]["name"], "after_");
+    }
     #[test]
     fn syntax_declarations_multiline_scopes_and_references() {
         let fixtures = [

@@ -851,6 +851,11 @@ fn tool_title(name: &str) -> &'static str {
         "git_diff" => "Scoped Git diff",
         "file_info" => "File metadata and SHA256",
         "workspace_doctor" => "Workspace diagnostics",
+        "task_plan" => "Durable task plan and checkpoints",
+        "desktop_control" => "Windows desktop control",
+        "browser_control" => "Isolated Chromium browser control",
+        "inspect_document" => "Read document text",
+        "resumable_copy" => "Resumable verified file copy",
         "translation_batch" => "Translate line batch",
         "translation_review_batch" => "Review translation batch",
         "path_operation" => "Manage path",
@@ -1292,6 +1297,42 @@ fn tool_output_schema(name: &str) -> Value {
                 batch_process_output()
             ]
         }),
+        "task_plan" => output_obj(
+            json!({"plan_id":{"type":"string"},"revision":{"type":"integer"},
+            "steps":{"type":"array","items":{"type":"object"}},"checkpoints":{"type":"array","items":{"type":"object"}},
+            "plans":{"type":"array","items":{"type":"object"}},"deleted":{"type":"boolean"}}),
+            &[],
+        ),
+        "desktop_control" => output_obj(
+            json!({"enabled":{"type":"boolean"},"windows":{"type":"array","items":{"type":"object"}},
+            "window_token":{"type":"string"},"accepted":{"type":"boolean"},"window":{"anyOf":[{"type":"object"},{"type":"null"}]}}),
+            &[],
+        ),
+        "browser_control" => output_obj(
+            json!({"browser_id":{"type":"string"},"tab_id":{"type":"string"},
+            "enabled":{"type":"boolean"},"sessions":{"type":"array","items":{"type":"object"}},
+            "tabs":{"type":"array","items":{"type":"object"}},"text":{"type":"string"},"closed":{"type":"boolean"}}),
+            &[],
+        ),
+        "inspect_document" => output_obj(
+            json!({"path":{"type":"string"},"format":{"type":"string"},"file_sha256":{"type":"string"},
+            "cursor":{"type":"integer"},"next_cursor":output_nullable("integer"),"units":{"type":"array","items":{"type":"object"}},
+            "total_captured_units":{"type":"integer"},"returned_chars":{"type":"integer"},"truncated":{"type":"boolean"}}),
+            &[
+                "path",
+                "format",
+                "file_sha256",
+                "cursor",
+                "units",
+                "truncated",
+            ],
+        ),
+        "resumable_copy" => output_obj(
+            json!({"pending":{"type":"boolean"},"storage_available":{"type":"boolean"},
+            "record":{"type":"object"},"copied":{"type":"boolean"},"resumed":{"type":"boolean"},"reused_prefix_bytes":{"type":"integer"},
+            "sha256":{"type":"string"},"destination":{"type":"string"}}),
+            &[],
+        ),
         _ => output_obj(json!({}), &[]),
     }
 }
@@ -1318,7 +1359,7 @@ fn nullable(ty: &str, default: Value) -> Value {
 }
 
 pub fn tool_count(mode: &str) -> usize {
-    if mode == "compact" { 16 } else { 35 }
+    if mode == "compact" { 21 } else { 40 }
 }
 
 const SPECIALIST_NAMES: [&str; 8] = [
@@ -1495,10 +1536,42 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
         }
     }
     mixed_properties["analysis_include_commands"] = json!({"type":"boolean","default":false});
+    mixed_properties["kind"]["enum"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("document"));
+    mixed_properties["document_cursor"] = json!({"type":"integer","minimum":0,"maximum":10000});
+    mixed_properties["document_max_units"] = json!({"type":"integer","minimum":1,"maximum":500});
+    mixed_properties["expected_document_sha256"] =
+        json!({"type":"string","minLength":64,"maxLength":64});
     add_read_options(&mut mixed_properties);
     add_search_options(&mut mixed_properties);
     add_directory_options(&mut mixed_properties);
-    all.push(descriptor("read_text_files",&format!("Batch up to {} independent read-only operations. Default kind=read; supports search/list/changes/instructions/project, repo_map/repo_symbols/project_profile/detect_test_commands, git_status/git_diff/file_info/workspace_doctor. Shared output budget; results remain in request order. Prefer one mixed batch for independent work.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(mixed_properties,&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
+    all.push(descriptor("read_text_files",&format!("Batch up to {} independent read-only operations. Default kind=read; supports search/list/changes/instructions/project/document, repo_map/repo_symbols/project_profile/detect_test_commands, git_status/git_diff/file_info/workspace_doctor. Shared output budget; results remain in request order. Prefer one mixed batch for independent work.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(mixed_properties,&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
+    all.push(descriptor("task_plan","Create, read, list and update manual durable plans. create requires path/title/steps/request_id; update/checkpoint/delete require exact expected_revision. Step indices are zero-based. No automatic command execution or resume. Delete requires completed plan and confirm=true.",
+        obj(json!({"action":{"type":"string","enum":["create","get","list","update","checkpoint","delete"]},
+            "path":{"type":"string"},"title":{"type":"string","maxLength":160},"steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","maxLength":240}},
+            "request_id":{"type":"string","maxLength":128},"plan_id":{"type":"string","maxLength":32},"expected_revision":{"type":"integer","minimum":1},
+            "step_index":{"type":"integer","minimum":0,"maximum":31},"step_state":{"type":"string","enum":["pending","running","done","blocked","skipped"]},
+            "note":{"type":"string","maxLength":1000},"confirm":{"type":"boolean","default":false}}),&["action"]),write.clone()));
+    all.push(descriptor("desktop_control","Opt-in Windows desktop inventory and targeted control. Requires WEBJK_ENABLE_DESKTOP_CONTROL=1. list/inspect return a live window_token; mutations require confirm=true. Click coordinates are relative to target client area. Input requires the same visible foreground window. No automatic activation for input; do not blindly replay.",
+        obj(json!({"action":{"type":"string","enum":["status","list","inspect","focus","minimize","restore","move_resize","click","type","key"]},
+            "window_token":{"type":"string","maxLength":80},"pid":{"type":"integer","minimum":1},"max_windows":{"type":"integer","minimum":1,"maximum":128},
+            "x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":64,"maximum":16384},"height":{"type":"integer","minimum":64,"maximum":16384},
+            "text":{"type":"string","maxLength":2048},"key":{"type":"string","enum":["Enter","Escape","Tab","Backspace","Left","Right","Up","Down"]},
+            "confirm":{"type":"boolean","default":false}}),&["action"]),execute.clone()));
+    all.push(descriptor("browser_control","Opt-in owned Chrome/Edge automation in a new isolated incognito profile. Requires WEBJK_ENABLE_BROWSER_CONTROL=1. No attach to existing browser, arbitrary JavaScript or file URLs. Launch/new tab/navigation/click/type/close require confirm=true; input uses a visible CSS selector. Snapshot returns rendered text and links, not cookies or input values.",
+        obj(json!({"action":{"type":"string","enum":["status","launch","list_tabs","new_tab","navigate","snapshot","click","type","close_tab","close"]},
+            "engine":{"type":"string","enum":["chrome","edge"]},"headless":{"type":"boolean","default":true},
+            "browser_id":{"type":"string","maxLength":32},"tab_id":{"type":"string","maxLength":128},"url":{"type":"string","maxLength":4096},
+            "selector":{"type":"string","maxLength":1024},"text":{"type":"string","maxLength":8192},
+            "max_chars":{"type":"integer","minimum":1000,"maximum":30000},"confirm":{"type":"boolean","default":false}}),&["action"]),execute.clone()));
+    all.push(descriptor("inspect_document","Read bounded text units from DOCX, XLSX, PPTX, UTF-8/UTF-16 text, Markdown, CSV/TSV, JSON or XML. No archive extraction, macros, formula evaluation or external relationships. PDF/legacy Office unsupported. For continuation use next_cursor and expected_sha256; inspect truncation flags.",
+        obj(json!({"path":{"type":"string"},"cursor":{"type":"integer","minimum":0,"maximum":10000},"expected_sha256":{"type":"string","minLength":64,"maxLength":64},
+            "max_units":{"type":"integer","minimum":1,"maximum":500},"max_chars":{"type":"integer","minimum":1000,"maximum":50000}}),&["path"]),ro.clone()));
+    all.push(descriptor("resumable_copy","Opt-in regular-file copy without overwrite. start requires source path, destination, confirm=true. status returns the durable recovery ID and flushed checkpoint. resume requires owned recovery_id, confirm=true and fresh instructions_digest if applicable. Source hash and existing staged prefix are revalidated before appending. No directory/move/ADS/special-file support; use native copy for those.",
+        obj(json!({"action":{"type":"string","enum":["start","resume","status"]},"path":{"type":"string"},"destination":{"type":"string"},
+            "recovery_id":{"type":"string"},"instructions_digest":nullable("string",Value::Null),"confirm":{"type":"boolean","default":false}}),&["action"]),destructive.clone()));
     all.push(descriptor(
         "workflow_inspect",
         "First pulse: snapshot declared target hashes and instructions. Default legacy detection is unchanged; verification_mode=reviewed maps changed files to nearest projects and returns a plan requiring its approval hash. action=status with workflow_id reads durable progress without waiting for verification; optionally include_plan or include_output. action=list finds owned recent records, optionally by project path; pass expected_listing_sha256 with cursor. No project files are changed.",
@@ -2155,6 +2228,7 @@ async fn inspect_one(
         | "list"
         | "instructions"
         | "project"
+        | "document"
         | "repo_map"
         | "repo_symbols"
         | "project_profile"
@@ -2193,6 +2267,19 @@ async fn inspect_one(
                     "project" => state
                         .paths
                         .inspect_project(path, project_options(&item, cap)?),
+                    "document" => {
+                        let mut args = json!({"path":path,"max_chars":cap});
+                        for (from, to) in [
+                            ("document_cursor", "cursor"),
+                            ("document_max_units", "max_units"),
+                            ("expected_document_sha256", "expected_sha256"),
+                        ] {
+                            if let Some(value) = item.get(from) {
+                                args[to] = value.clone();
+                            }
+                        }
+                        crate::tools::documents::inspect(&state.paths, &args)
+                    }
                     name @ ("repo_map"
                     | "repo_symbols"
                     | "project_profile"
@@ -2255,6 +2342,7 @@ async fn mixed_inspect_batch(
                 "changes" => "changes",
                 "instructions" => "instructions",
                 "project" => "project",
+                "document" => "document",
                 name if SPECIALIST_NAMES.contains(&name) => name,
                 _ => "invalid",
             };
@@ -2634,6 +2722,40 @@ fn transfer_action(
 
 async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext) -> Result<Value> {
     ctx.check(state)?;
+    if name == "browser_control" {
+        let state_for_check = state.clone();
+        let context = ctx.clone();
+        return state
+            .browser_control
+            .call(
+                &state.paths,
+                &state.processes,
+                &ctx.auth.owner,
+                a,
+                Arc::new(move || context.check(&state_for_check)),
+            )
+            .await;
+    }
+    if name == "resumable_copy" {
+        if checked_str(a, "action")? == Some("status") {
+            return Ok(state.paths.transfer_recovery.status(Some(&ctx.auth.owner)));
+        }
+        let _mutation = state.mutation_lane.lock().await;
+        ctx.check(state)?;
+        state.paths.recovery.require_clear(&ctx.auth.owner)?;
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let args = a.clone();
+        return tokio::task::spawn_blocking(move || {
+            state.paths.transfer_recovery.resumable_copy(
+                &state.paths,
+                &ctx.auth.owner,
+                &args,
+                || ctx.check(&state),
+            )
+        })
+        .await?;
+    }
     if name == "workflow_inspect" {
         match checked_str(a, "action")?.unwrap_or("inspect") {
             "status" => {
@@ -3040,6 +3162,9 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
 fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext) -> Result<Value> {
     let p = &state.paths;
     match name {
+        "task_plan" => p.task_plans.call(p, &ctx.auth.owner, a),
+        "desktop_control" => crate::tools::desktop::call(a),
+        "inspect_document" => crate::tools::documents::inspect(p, a),
         "list_roots" => Ok(json!({"roots":p.roots()})),
         "repo_map"
         | "repo_symbols"
@@ -3398,7 +3523,7 @@ mod tests {
 
     #[test]
     fn translation_tools_are_distinct_and_available_in_both_modes() {
-        for (mode, count) in [("compact", 16), ("full", 35)] {
+        for (mode, count) in [("compact", 21), ("full", 40)] {
             let tools = tool_descriptors(mode, WorkProfile::Balanced);
             assert_eq!(tools.len(), count);
             assert_eq!(tools.len(), tool_count(mode));

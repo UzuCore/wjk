@@ -21,6 +21,7 @@ def smoke(args, mode, count):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         env = dict(os.environ, WEBJK_ROOT=str(root), WEBJK_TOOL_MODE=mode)
+        env.update(WEBJK_ENABLE_DESKTOP_CONTROL="0",WEBJK_ENABLE_BROWSER_CONTROL="0")
         # No production credentials or settings; only the isolated root and port.
         child = subprocess.Popen([str(exe), "--headless", "--data-dir", str(root / "data"),
                                   "--port", str(port)], cwd=exe.parent, env=env,
@@ -110,8 +111,23 @@ def smoke(args, mode, count):
             assert syntax["symbols"][0]["name"]=="release_probe" and syntax["symbols"][0]["source"]=="syntax",syntax
             assert not syntax["syntax"]["semantic_resolution"] and tree["tree"]["returned"]==1 and tree["tree"]["listing_sha256"],tree
             assert any(p["name"]=="smoke" and p["ecosystem"]=="cargo" for p in profile["dependency_analysis"]["projects"]),profile
+            assert {"task_plan","desktop_control","browser_control","inspect_document","resumable_copy"} <= names
+            def call(rid,name,arguments):
+                _, result=rpc(rid,"tools/call",{"name":name,"arguments":arguments})
+                assert not result.get("isError"),result
+                return result["structuredContent"]
+            task=call(12,"task_plan",{"action":"create","path":str(root),"title":"Smoke","steps":["Verify"],"request_id":"smoke-plan"})
+            task=call(13,"task_plan",{"action":"update","plan_id":task["plan_id"],"expected_revision":1,"step_index":0,"step_state":"done","note":"Verified"})
+            assert task["complete"] and task["revision"]==2 and not task["execution_automatic"]
+            assert not call(14,"desktop_control",{"action":"status"})["enabled"]
+            assert not call(15,"browser_control",{"action":"status"})["enabled"]
+            assert not call(16,"resumable_copy",{"action":"status"})["pending"]
+            doc=call(17,"inspect_document",{"path":str(root/"한글.txt")})
+            assert doc["units"][0]["text"]=="한글🙂" and doc["read_only"]
+            repeat=call(18,"read_text_files",{"requests":[{"kind":"repo_symbols","path":str(root),"analysis_symbol_mode":"syntax","analysis_symbol_query":"release_probe"}],"max_total_chars":20000})
+            assert repeat["results"][0]["result"]["syntax"]["cache_hits"]>=1
             assert request("DELETE", "/wjk")[0] in (200,204)
-            print(f"Release smoke PASS: version, actual HTTP/SSE, {mode} {count}, Unicode read, specialist batch, reviewed workflow/status/list/approval gate, native syntax/tree/dependencies")
+            print(f"Release smoke PASS: version, HTTP/SSE, {mode} {count}, Unicode, workflow, syntax/cache/tree/dependencies, durable plan, document, disabled GUI/browser, transfer status")
         finally:
             if child.poll() is None:
                 child.terminate()
@@ -124,7 +140,7 @@ def main():
     parser.add_argument("exe", type=Path)
     parser.add_argument("version")
     args = parser.parse_args()
-    smoke(args, "compact", 16)
-    smoke(args, "full", 35)
+    smoke(args, "compact", 21)
+    smoke(args, "full", 40)
 if __name__ == "__main__":
     main()

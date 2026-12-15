@@ -28,11 +28,13 @@ def free_port() -> int:
 
 
 class Server:
-    def __init__(self, executable: Path, root: Path, mode: str = "compact", oauth: bool = False) -> None:
+    def __init__(self, executable: Path, root: Path, mode: str = "compact", oauth: bool = False, *, desktop_control: bool = False, browser_control: bool = False) -> None:
         self.executable = executable
         self.root = root
         self.mode = mode
         self.oauth = oauth
+        self.desktop_control = desktop_control
+        self.browser_control = browser_control
         self.port = free_port()
         self.data = root / "data"
         self.process: subprocess.Popen[bytes] | None = None
@@ -70,6 +72,8 @@ class Server:
         environment["WEBJK_TOOL_MODE"] = self.mode
         environment["OPENAI_API_KEY"] = "must-not-reach-tools"
         environment["WEBJK_COMPAT_SAFE"] = "safe-value"
+        environment["WEBJK_ENABLE_DESKTOP_CONTROL"] = "1" if self.desktop_control else "0"
+        environment["WEBJK_ENABLE_BROWSER_CONTROL"] = "1" if self.browser_control else "0"
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         self.process = subprocess.Popen(
@@ -375,7 +379,7 @@ async def exercise_compact(server: Server, expected_version: str) -> None:
                 assert initialized.server_info.name == "wejksv"
                 assert initialized.server_info.version == expected_version
                 tools = (await session.list_tools()).tools
-                assert len(tools) == 16
+                assert len(tools) == 21
                 assert all(tool.meta is None for tool in tools)
                 assert all(tool.execution is None for tool in tools)
                 assert all(tool.title for tool in tools)
@@ -1610,7 +1614,7 @@ async def exercise_full(server: Server) -> None:
             await session.initialize()
             tools = (await session.list_tools()).tools
             names = {tool.name for tool in tools}
-            assert len(names) == 35
+            assert len(names) == 40
             assert {"repo_map","repo_symbols","project_profile","detect_test_commands","git_status","git_diff","file_info","workspace_doctor"} <= names
             assert "project_instructions" in names
             assert all(tool.meta is None for tool in tools)
@@ -1864,7 +1868,7 @@ async def exercise_oauth(server: Server) -> None:
         ) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
-                assert len((await session.list_tools()).tools) == 16
+                assert len((await session.list_tools()).tools) == 21
 
 
 async def exercise_cancel_and_idle_shutdown(server: Server) -> None:

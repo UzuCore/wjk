@@ -1,6 +1,6 @@
 [package]
 name = "wejksv"
-version = "0.9.39"
+version = "0.9.40"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -32,9 +32,11 @@ tree-sitter-javascript = "=0.25.0"
 tree-sitter-typescript = "=0.23.2"
 toml = { version = "=1.1.6", default-features = false, features = ["std", "parse", "serde"] }
 roxmltree = "=0.21.2"
+tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 url = "2.5"
 uuid = { version = "1.21", features = ["v4"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Console", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi"] }
 
 [profile.release]
 codegen-units = 1

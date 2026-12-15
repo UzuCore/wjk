@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+mod resumable;
 
 const LIMIT: usize = 512 * 1024;
 
@@ -106,6 +107,8 @@ struct Record {
     staged: bool,
     source_cleanup_started: bool,
     backup_cleanup_started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<resumable::ResumeState>,
 }
 impl Record {
     fn stage(&self) -> PathBuf {
@@ -143,6 +146,11 @@ impl Record {
         if self.phase != "preparing" && self.published_id.is_none() {
             bail!("invalid interrupted-transfer publication metadata");
         }
+        if let Some(resume) = &self.resume {
+            if self.operation != "copy" || !resume.valid() {
+                bail!("invalid resumable copy journal metadata");
+            }
+        }
         Ok(())
     }
     fn parents_match(&self) -> Result<()> {
@@ -158,13 +166,18 @@ impl Record {
         Ok(())
     }
     fn row(&self) -> Value {
-        json!({
+        let mut row = json!({
             "recovery_id":self.id, "operation":self.operation, "created_at":self.created_at,
             "phase":self.phase, "source":self.source, "destination":self.destination,
             "stage_path":self.stage(), "backup_path":self.backup(), "quarantine_path":self.quarantine(),
             "source_cleanup_started":self.source_cleanup_started,
             "backup_cleanup_started":self.backup_cleanup_started,
-        })
+        });
+        if let Some(resume) = &self.resume {
+            row["resumable"] = json!(self.phase == "preparing");
+            row["resume"] = resume.row();
+        }
+        row
     }
 }
 
@@ -303,6 +316,7 @@ impl Recovery {
             staged: false,
             source_cleanup_started: false,
             backup_cleanup_started: false,
+            resume: None,
         };
         record.validate()?;
         for artifact in [record.stage(), record.backup(), record.quarantine()] {

@@ -1,9 +1,13 @@
+pub(crate) mod browser_control;
+pub(crate) mod desktop;
+pub(crate) mod documents;
 mod process;
 pub(crate) mod professional;
 pub(crate) mod project_analysis;
 mod search_json;
 mod search_sessions;
 pub(crate) mod security;
+pub(crate) mod task_plan;
 mod text_window;
 pub(crate) mod transfer_recovery;
 pub(crate) mod transfers;
@@ -241,6 +245,7 @@ pub struct Paths {
     edits: Arc<EditHistory>,
     pub(crate) recovery: Arc<crate::recovery::Recovery>,
     pub(crate) transfer_recovery: Arc<transfer_recovery::Recovery>,
+    pub(crate) task_plans: Arc<task_plan::Plans>,
     path_rules: Arc<Vec<PathRule>>,
     directory_snapshots: Arc<DirectorySnapshots>,
     search_sessions: Arc<search_sessions::SearchSessions>,
@@ -438,6 +443,7 @@ impl Paths {
             transfer_recovery: Arc::new(transfer_recovery::Recovery::load(
                 state_dir.join("interrupted-transfer.json"),
             )),
+            task_plans: Arc::new(task_plan::Plans::load(state_dir.join("task-plans.json"))),
             path_rules: Arc::new(path_rules),
             directory_snapshots: Arc::new(DirectorySnapshots::default()),
             search_sessions: Arc::new(search_sessions::SearchSessions::default()),
@@ -564,6 +570,7 @@ impl Paths {
     pub fn require_write(&self, path: &Path) -> Result<()> {
         self.recovery.require_not_reserved(path)?;
         self.transfer_recovery.require_not_reserved(path)?;
+        self.task_plans.require_not_reserved(path, false)?;
         if self.allowed(path, true) {
             return Ok(());
         }
@@ -577,6 +584,7 @@ impl Paths {
         if write {
             self.require_write(root)?;
             self.transfer_recovery.require_subtree_not_reserved(root)?;
+            self.task_plans.require_not_reserved(root, true)?;
         } else {
             self.require_read(root)?;
         }

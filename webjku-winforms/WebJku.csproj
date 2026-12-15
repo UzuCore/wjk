@@ -11,9 +11,9 @@
     <LangVersion>latest</LangVersion>
     <Deterministic>true</Deterministic>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
-    <Version>0.9.39</Version>
-    <FileVersion>0.9.39.0</FileVersion>
-    <AssemblyVersion>0.9.39.0</AssemblyVersion>
+    <Version>0.9.40</Version>
+    <FileVersion>0.9.40.0</FileVersion>
+    <AssemblyVersion>0.9.40.0</AssemblyVersion>
     <Company>webjk project</Company>
     <Product>웹쫀쿠</Product>
     <Description>웹쫀쿠 UI</Description>

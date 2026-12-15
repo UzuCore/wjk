@@ -31,6 +31,7 @@ $secretScanPath = Join-Path $projectRoot 'tools\release_secret_scan.py'
 $safeUpdatePath = Join-Path $projectRoot 'tools\safe_update.ps1'
 $ripgrepLicenseDir = Join-Path $projectRoot 'third_party\ripgrep'
 $projectAnalysisNotices = Join-Path $projectRoot 'third_party\project-analysis\NOTICES.md'
+$extendedToolsNotices = Join-Path $projectRoot 'third_party\extended-tools\NOTICES.md'
 if (-not $Fast -and -not (Test-Path -LiteralPath $venvPython)) {
     python -m venv (Join-Path $projectRoot '.venv')
     if ($LASTEXITCODE -ne 0) { throw 'Python environment creation failed' }
@@ -45,7 +46,7 @@ if (-not (Test-Path -LiteralPath $iconPath)) {
 if (-not (Test-Path -LiteralPath $aiGuidePath)) {
     throw "AI install guide was not found: $aiGuidePath"
 }
-foreach ($requiredPath in @($rustManifest, $uiProject, $uiTestProject, $authorityCompactPath, $authorityFullPath, $rgPath, $ripgrepLicenseDir, $projectAnalysisNotices, $secretScanPath, $safeUpdatePath)) {
+foreach ($requiredPath in @($rustManifest, $uiProject, $uiTestProject, $authorityCompactPath, $authorityFullPath, $rgPath, $ripgrepLicenseDir, $projectAnalysisNotices, $extendedToolsNotices, $secretScanPath, $safeUpdatePath)) {
     if (-not (Test-Path -LiteralPath $requiredPath)) {
         throw "Required build input was not found: $requiredPath"
     }
@@ -154,6 +155,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $serverDist 'wejksv.exe'))) {
 if (-not $Fast) {
     & $venvPython (Join-Path $projectRoot 'tools\rust_compat_test.py') (Join-Path $serverDist 'wejksv.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Rust server compatibility tests failed' }
+    & $venvPython (Join-Path $projectRoot 'tools\extended_compat_test.py') (Join-Path $serverDist 'wejksv.exe') --suite documents
+    if ($LASTEXITCODE -ne 0) { throw 'Extended document/plan compatibility tests failed' }
 } else {
     & $pythonExe (Join-Path $projectRoot 'tools\release_smoke.py') (Join-Path $serverDist 'wejksv.exe') $releaseVersion
     if ($LASTEXITCODE -ne 0) { throw 'Release smoke test failed' }
@@ -169,6 +172,7 @@ Copy-Item -LiteralPath (Join-Path $projectRoot 'README.md') -Destination (Join-P
 # Keep the exact archive file set accepted by older release verifiers.
 # The existing README carries the full notices for newly linked parsers.
 [IO.File]::AppendAllText((Join-Path $serverDist 'README.md'), [Environment]::NewLine + [Environment]::NewLine + '---' + [Environment]::NewLine + [Environment]::NewLine + [IO.File]::ReadAllText($projectAnalysisNotices), [Text.UTF8Encoding]::new($false))
+[IO.File]::AppendAllText((Join-Path $serverDist 'README.md'), [Environment]::NewLine + [Environment]::NewLine + '---' + [Environment]::NewLine + [Environment]::NewLine + [IO.File]::ReadAllText($extendedToolsNotices), [Text.UTF8Encoding]::new($false))
 New-Item -ItemType Directory -Force -Path $releaseRoot | Out-Null
 $packageRoot = Join-Path $releaseRoot 'webjku-package'
 if (Test-Path -LiteralPath $packageRoot) {

@@ -52,6 +52,7 @@ pub(crate) struct AppState {
     pub replay: replay::ReplayStore,
     pub chats: state::ChatSessions,
     pub browser: state::BrowserClients,
+    pub browser_control: tools::browser_control::Sessions,
     pub paths: tools::Paths,
     pub receipts: receipts::MutationReceipts,
     pub workflows: workflow::Workflows,
@@ -121,6 +122,7 @@ async fn run(args: Args) -> Result<()> {
         replay: Default::default(),
         chats: Default::default(),
         browser: Default::default(),
+        browser_control: tools::browser_control::Sessions::new(data_dir.join("browser-sessions")),
         paths,
         receipts: receipts::MutationReceipts::load(
             data_dir.join("state").join("mutation-receipts.json"),
@@ -200,6 +202,10 @@ async fn run(args: Args) -> Result<()> {
     app_state.mcp_sessions.wait_idle().await;
     replay_cleanup.abort();
     process_maintenance.abort();
+    app_state
+        .browser_control
+        .shutdown(&app_state.processes)
+        .await;
     app_state.processes.shutdown().await;
     app_state.paths.cancel_searches();
     while app_state.paths.transfers.count() != 0 {
@@ -251,11 +257,14 @@ impl AppState {
                 "workspaces": true,
                 "undo": true,
                 "diagnostics": true,
+                "task_plans": self.paths.task_plans.available(),
                 "workspace_ttl_seconds": tools::WORKSPACE_TTL_SECONDS,
                 "undo_ttl_seconds": tools::UNDO_TTL_SECONDS
             },
             "process_isolation": tools::process_isolation_mode(),
             "conpty_available": tools::terminal_available(),
+            "desktop_control_enabled": tools::desktop::enabled(),
+            "browser_control_enabled": tools::browser_control::enabled(),
             "child_environment": "sanitized",
             "running_processes": self.processes.count() + self.paths.active_searches() + self.paths.transfers.count(),
             "active_searches": self.paths.active_searches(),

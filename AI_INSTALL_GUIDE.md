@@ -13,7 +13,7 @@
 - 설정 파일: `%LOCALAPPDATA%\webjk\webjk.config.json`
 - OAuth 상태 파일: `%LOCALAPPDATA%\webjk\webjk.oauth.json`
 - 서버 PID 파일: `%LOCALAPPDATA%\webjk\wejksv.pid`
-- 기본 도구 모드: `compact`(16개 도구)
+- 기본 도구 모드: `compact`(21개 도구, full 40개)
 
 웹쫀쿠는 로그인한 Windows 사용자의 권한으로 모든 로컬 드라이브와 PowerShell 명령에 접근할 수 있다. 외부 연결을 승인하는 것은 해당 사용자 권한을 원격 AI에 제공하는 것과 같다.
 
@@ -79,7 +79,7 @@ codex mcp add wejksv --url "http://127.0.0.1:32147/wjk"
 
 ## MCP 도구 구조
 
-기본 compact 모드는 모델의 도구 선택 비용을 줄이기 위해 16개를 노출한다.
+기본 compact 모드는 21개, full 모드는 40개를 노출한다. 기존 이름을 유지하고 0.9.40부터 아래 전용 도구를 추가한다.
 
 도구 descriptor는 항상 plain MCP로 정리된다. Apps UI용 `_meta`, `ui.resourceUri`, `openai/outputTemplate`, `openai/toolInvocation/*`와 `execution`은 전달하지 않는다. `taskSupport`는 생략 시 MCP 기본값이 `forbidden`이다. 모든 도구는 사람이 읽는 `title`과 실제 반환값에 맞춘 `outputSchema`를 가지며, 성공 결과의 기본 `isError=false`는 생략하고 실패에만 `isError=true`를 보낸다. 성공 데이터는 `structuredContent`에 두고 텍스트 `content`에는 짧은 완료 요약만 넣으며, 정적인 도구 목록에 `listChanged` 지원을 광고하지 않는다. 환경 점검의 `일반 MCP 도구` 항목이 이 상태를 실행 중인 서버에서 다시 확인한다. 도구 정의가 변경된 버전으로 교체한 뒤에는 ChatGPT 앱 연결을 새로 고치거나 새 채팅에서 확인한다.
 
@@ -97,6 +97,11 @@ MCP POST 응답은 완성된 문자열에 SSE 헤더만 붙이는 방식이 아�
 - `show_changes`: Git staged·unstaged 변경을 요청 시에만 반환
 - `translation_batch`: 줄 대응 번역 전용. `start` 후 `commit_next`마다 현재 묶음 저장·완료선 기록·다음 묶음 반환을 한 호출로 처리
 - `translation_review_batch`: 기존 줄 대응 번역 검수 전용. 묶음 `pass` 기록 또는 수정 행 적용·완료선 기록·다음 묶음 반환을 한 호출로 처리
+- `task_plan`: 영속 계획·단계·체크포인트. 변경 시 최신 expected_revision을 전달하고 재시작 뒤 get으로 수동 재개한다. 자동 실행은 하지 않는다.
+- `desktop_control`: WEBJK_ENABLE_DESKTOP_CONTROL=1 설정으로 명시적 활성화. 현재 window_token을 확인하고 사용자 요청에 한해 confirm=true로 창을 제어한다. 실제 입력 전 동일 전경 창을 확인한다.
+- `browser_control`: WEBJK_ENABLE_BROWSER_CONTROL=1 설정으로 명시적 활성화. 새 격리 Chrome/Edge 세션만 제어하고 완료 후 close한다. 기존 프로필·임의 JavaScript·암호 입력은 지원하지 않는다.
+- `inspect_document`: DOCX/XLSX/PPTX 및 지원 텍스트의 읽기 전용 추출. next_cursor와 expected_sha256을 함께 전달한다. PDF·구형 Office·문서 편집은 미지원이다.
+- `resumable_copy`: 목적지가 없는 일반 파일 복사를 명시적으로 시작하고 중단 후 status에서 recovery_id를 확인해 resume한다. 소스 및 접두부를 검증하며 기존 파일을 덮어쓰지 않는다. 다른 파일 전송은 기존 path_operation을 사용한다.
 
 파일 변경 도구의 선택적 `request_id`는 8~80자의 고유 ASCII 식별자다. 네트워크 재시도 때 동일 ID와 동일 인수를 보내면 완료 결과가 재생되고 변경은 다시 실행되지 않는다. 같은 ID를 다른 인수에 재사용하지 않는다. `workflow_apply`에서는 `request_id`가 필수다.
 
