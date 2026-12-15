@@ -59,7 +59,7 @@ impl Units {
         self.truncated |= truncated;
     }
 }
-fn open_file(paths: &Paths, path: &Path) -> Result<fs::File> {
+pub(super) fn open_file(paths: &Paths, path: &Path) -> Result<fs::File> {
     paths.require_read(path)?;
     let meta = fs::symlink_metadata(path)?;
     if is_reparse(&meta) || !meta.is_file() {
@@ -467,7 +467,12 @@ fn spreadsheet(package: &mut Package, units: &mut Units) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
 pub fn inspect(paths: &Paths, a: &Value) -> Result<Value> {
+    inspect_checked(paths, a, &|| Ok(()))
+}
+pub fn inspect_checked(paths: &Paths, a: &Value, check: &dyn Fn() -> Result<()>) -> Result<Value> {
+    check()?;
     let raw = a["path"].as_str().context("document path required")?;
     let path = paths.resolve(Some(raw))?;
     let extension = path
@@ -475,6 +480,12 @@ pub fn inspect(paths: &Paths, a: &Value) -> Result<Value> {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if matches!(
+        extension.as_str(),
+        "pdf" | "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp"
+    ) {
+        return super::document_operations::inspect_media(paths, a, &path, &extension, check);
+    }
     let package = matches!(extension.as_str(), "docx" | "pptx" | "xlsx");
     if !package
         && !matches!(

@@ -69,6 +69,7 @@ def smoke(args, mode, count):
             catalog = {x["name"]:x["inputSchema"]["properties"] for x in r["tools"]}
             assert {"active","monitors","uia_tree","capture","wait","scroll","drag","maximize"} <= set(catalog["desktop_control"]["action"]["enum"])
             assert {"ax_tree","wait","fill_fields","capture"} <= set(catalog["browser_control"]["action"]["enum"])
+            assert {"document_operation","system_control","project_review"} <= names
             specialists = {"repo_map","repo_symbols","project_profile","detect_test_commands","git_status","git_diff","file_info","workspace_doctor"}
             assert specialists <= names if mode == "full" else not (specialists & names)
             _, r = rpc(3, "tools/call", {"name":"read_text_file","arguments":{"path":str(root / "한글.txt")}})
@@ -135,6 +136,19 @@ def smoke(args, mode, count):
             image=root/"disabled.png"
             _, denied=rpc(20,"tools/call",{"name":"browser_control","arguments":{"action":"capture","browser_id":"disabled","tab_id":"disabled","output_path":str(image),"confirm":True}})
             assert denied.get("isError") and not image.exists(),denied
+            assert not call(21,"system_control",{"action":"status"})["enabled"]
+            _,denied=rpc(22,"tools/call",{"name":"system_control","arguments":{"action":"processes"}})
+            assert denied.get("isError"),denied
+            pdf=root/"release-fixture.pdf"
+            created=call(23,"document_operation",{"action":"pdf_create","output_path":str(pdf),"text":"WebJK release fixture","confirm":True})
+            assert created["sha256"]==hashlib.sha256(pdf.read_bytes()).hexdigest(),created
+            info=call(24,"inspect_document",{"path":str(pdf)})
+            assert info["page_count"]==1 and "WebJK release fixture" in info["units"][0]["text"],info
+            report=call(25,"project_review",{"action":"diagnostics"})
+            assert report["sensitive_fields_omitted"] and report["metrics"]["tool_count"]==count and not report["external_tunnel_verified"],report
+            export=root/"report.json"
+            assert call(26,"document_operation",{"action":"diagnostic_export","output_path":str(export),"confirm":True})["saved"]
+            assert "owner_token" not in export.read_text(encoding="utf-8")
             assert request("DELETE", "/wjk")[0] in (200,204)
             print(f"Release smoke PASS: version, HTTP/SSE, {mode} {count}, Unicode, workflow, syntax/cache/tree/dependencies, durable plan, document, disabled GUI/browser, transfer status")
         finally:
@@ -156,7 +170,7 @@ def extension_settings_smoke(args):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         env = dict(os.environ, WEBJK_ROOT=str(root))
-        keys = ("WEBJK_TOOL_MODE", "WEBJK_ENABLE_DESKTOP_CONTROL", "WEBJK_ENABLE_BROWSER_CONTROL")
+        keys = ("WEBJK_TOOL_MODE", "WEBJK_ENABLE_DESKTOP_CONTROL", "WEBJK_ENABLE_BROWSER_CONTROL", "WEBJK_ENABLE_SYSTEM_CONTROL")
         for key in keys:
             env.pop(key, None)
         owner = "extension-settings-test-token-123456"
@@ -196,27 +210,28 @@ def extension_settings_smoke(args):
                     time.sleep(.1)
                 else:
                     raise RuntimeError("extension settings server did not start")
-                mode, desktop, browser=expected
+                mode, desktop, browser, system=expected
                 assert health["version"]==args.version and health["extension_settings_supported"],health
-                assert health["extension_settings_source"]==source and health["configured_extensions"]==configured,health
-                assert (health["tool_mode"],health["desktop_control_enabled"],health["browser_control_enabled"])==expected,health
-                assert health["tool_count"]==(40 if mode=="full" else 21),health
+                runtime_config=None if configured is None else dict({"system_control":False},**configured)
+                assert health["extension_settings_source"]==source and health["configured_extensions"]==runtime_config,health
+                assert (health["tool_mode"],health["desktop_control_enabled"],health["browser_control_enabled"],health["system_control_enabled"])==expected,health
+                assert health["tool_count"]==(43 if mode=="full" else 24),health
                 capabilities=health["extension_capabilities"]
-                assert all(capabilities[k] for k in ("task_plan","syntax_cache","inspect_document","resumable_copy")),capabilities
+                assert all(capabilities[k] for k in ("task_plan","syntax_cache","inspect_document","resumable_copy","document_operations","project_review")),capabilities
                 assert capabilities["desktop_uia_capture"] and capabilities["browser_ax_capture"],capabilities
-                assert (capabilities["desktop_control"],capabilities["browser_control"])==(desktop,browser),capabilities
+                assert (capabilities["desktop_control"],capabilities["browser_control"],capabilities["system_control"])==(desktop,browser,system),capabilities
                 response_headers,_=rpc(1,"initialize",{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"settings-smoke","version":"1"}})
                 headers["Mcp-Session-Id"]=response_headers["mcp-session-id"]
                 headers["Mcp-Protocol-Version"]="2025-06-18"
                 assert request("POST","/wjk",{"jsonrpc":"2.0","method":"notifications/initialized"})[0]==202
                 _,catalog=rpc(2,"tools/list",{})
                 assert len(catalog["tools"])==health["tool_count"]
-                for rid,name,enabled in [(3,"desktop_control",desktop),(4,"browser_control",browser)]:
+                for rid,name,enabled in [(3,"desktop_control",desktop),(4,"browser_control",browser),(5,"system_control",system)]:
                     _,result=rpc(rid,"tools/call",{"name":name,"arguments":{"action":"status"}})
                     assert not result.get("isError") and result["structuredContent"]["enabled"]==enabled,result
                 assert request("DELETE","/wjk")[0] in (200,204)
                 persisted=json.loads(config.read_text(encoding="utf-8"))
-                assert persisted.get("extensions")==configured and persisted["oauth"]["owner_token"]==owner and persisted["work_profile"]=="safe",persisted
+                assert persisted.get("extensions")==runtime_config and persisted["oauth"]["owner_token"]==owner and persisted["work_profile"]=="safe",persisted
                 assert request("POST","/admin/shutdown?idle=1")[0]==200
                 process.wait(12)
             finally:
@@ -224,12 +239,12 @@ def extension_settings_smoke(args):
                     process.terminate()
                     try: process.wait(5)
                     except subprocess.TimeoutExpired: process.kill();process.wait()
-        launch_and_check(None,{},("compact",False,False),"legacy_environment")
-        launch_and_check(None,dict(zip(keys,("full","1","1"))),("full",True,True),"legacy_environment")
-        launch_and_check({"tool_mode":"full","desktop_control":True,"browser_control":True},dict(zip(keys,("compact","0","0"))),
-            ("full",True,True),"config")
-        launch_and_check({"tool_mode":"compact","desktop_control":False,"browser_control":False},dict(zip(keys,("full","1","1"))),
-            ("compact",False,False),"config")
+        launch_and_check(None,{},("compact",False,False,False),"legacy_environment")
+        launch_and_check(None,dict(zip(keys,("full","1","1","1"))),("full",True,True,True),"legacy_environment")
+        launch_and_check({"tool_mode":"full","desktop_control":True,"browser_control":True,"system_control":True},dict(zip(keys,("compact","0","0","0"))),
+            ("full",True,True,True),"config")
+        launch_and_check({"tool_mode":"compact","desktop_control":False,"browser_control":False},dict(zip(keys,("full","1","1","1"))),
+            ("compact",False,False,False),"config")
         print("Extension settings PASS: legacy migration/env, persisted full/enable, explicit disable overrides env, actual MCP tool counts/status, graceful restart and configuration preservation")
 
 def main():
@@ -237,8 +252,8 @@ def main():
     parser.add_argument("exe", type=Path)
     parser.add_argument("version")
     args = parser.parse_args()
-    smoke(args, "compact", 21)
-    smoke(args, "full", 40)
+    smoke(args, "compact", 24)
+    smoke(args, "full", 43)
     extension_settings_smoke(args)
 if __name__ == "__main__":
     main()

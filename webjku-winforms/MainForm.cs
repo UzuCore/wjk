@@ -353,6 +353,7 @@ namespace WebJku
                     _lastError = "";
                     SetStatus("running");
                     UpdateDashboard(state);
+                    ShowUserNotices(state);
                     SetAuthority(Json.Text(state, "tool_mode", "compact"));
                 }
                 RenderSelectedTab();
@@ -384,6 +385,30 @@ namespace WebJku
                     _renderedDiagnostics = rows;
                 }
             }
+        }
+
+        private long _lastUserNoticeId = -1;
+        private object[] _lastNoticeRows;
+        private void ShowUserNotices(Dictionary<string, object> state)
+        {
+            // Ignore history at first attachment and after diagnostics reset.
+            // One newest recent notice per UI poll; no external delivery.
+            var rows = Json.Array(state, "diagnostic_events");
+            if (ReferenceEquals(rows, _lastNoticeRows)) return;
+            _lastNoticeRows = rows;
+            var recent = rows.Select(Json.Map)
+                .Where(row => Json.Text(row, "source") == "user_notice")
+                .FirstOrDefault();
+            long id = recent == null ? 0 : Json.Number(recent, "event_id");
+            if (_lastUserNoticeId >= 0 && id > _lastUserNoticeId && recent != null &&
+                UnixNow() - Json.Number(recent, "timestamp") <= 30)
+            {
+                var title = Json.Text(recent, "operation", "웹쫀쿠 알림");
+                var message = Json.Text(recent, "message");
+                SetMessage(title + " · " + message);
+                if (_trayIcon.Visible) _trayIcon.ShowBalloonTip(5000, title, message, ToolTipIcon.Info);
+            }
+            _lastUserNoticeId = id;
         }
 
         private void RenderSessions(object[] rows)

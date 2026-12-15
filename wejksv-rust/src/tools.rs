@@ -1,12 +1,15 @@
 pub(crate) mod browser_control;
 pub(crate) mod desktop;
+pub(crate) mod document_operations;
 pub(crate) mod documents;
 mod process;
 pub(crate) mod professional;
 pub(crate) mod project_analysis;
+pub(crate) mod project_review;
 mod search_json;
 mod search_sessions;
 pub(crate) mod security;
+pub(crate) mod system_control;
 pub(crate) mod task_plan;
 mod text_window;
 pub(crate) mod transfer_recovery;

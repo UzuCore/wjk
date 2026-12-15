@@ -855,6 +855,9 @@ fn tool_title(name: &str) -> &'static str {
         "desktop_control" => "Windows desktop control",
         "browser_control" => "Isolated Chromium browser control",
         "inspect_document" => "Read document text",
+        "document_operation" => "Create derived documents and previews",
+        "system_control" => "Opt-in Windows system tools",
+        "project_review" => "Project snapshot, review and safe diagnostics",
         "resumable_copy" => "Resumable verified file copy",
         "translation_batch" => "Translate line batch",
         "translation_review_batch" => "Review translation batch",
@@ -1331,6 +1334,22 @@ fn tool_output_schema(name: &str) -> Value {
                 "truncated",
             ],
         ),
+        "document_operation" => output_obj(
+            json!({"output_path":{"type":"string"},"format":{"type":"string"},"bytes":{"type":"integer"},
+                "sha256":{"type":"string"},"saved":{"type":"boolean"},"originals_untouched":{"type":"boolean"}}),
+            &["output_path", "sha256", "saved"],
+        ),
+        "system_control" => output_obj(
+            json!({"enabled":{"type":"boolean"},"processes":{"type":"array","items":{"type":"object"}},
+                "sha256":{"anyOf":[{"type":"string"},{"type":"null"}]},"written":{"type":"boolean"},"queued":{"type":"boolean"}}),
+            &[],
+        ),
+        "project_review" => output_obj(
+            json!({"snapshot_sha256":{"type":"string"},"findings":{"type":"array","items":{"type":"object"}},
+                "skills":{"type":"array","items":{"type":"object"}},"metrics":{"type":"object"},
+                "truncated":{"type":"boolean"},"read_only":{"type":"boolean"}}),
+            &["read_only"],
+        ),
         "resumable_copy" => output_obj(
             json!({"pending":{"type":"boolean"},"storage_available":{"type":"boolean"},
             "record":{"type":"object"},"copied":{"type":"boolean"},"resumed":{"type":"boolean"},"reused_prefix_bytes":{"type":"integer"},
@@ -1363,7 +1382,7 @@ fn nullable(ty: &str, default: Value) -> Value {
 }
 
 pub fn tool_count(mode: &str) -> usize {
-    if mode == "compact" { 21 } else { 40 }
+    if mode == "compact" { 24 } else { 43 }
 }
 
 const SPECIALIST_NAMES: [&str; 8] = [
@@ -1548,6 +1567,12 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     mixed_properties["document_max_units"] = json!({"type":"integer","minimum":1,"maximum":500});
     mixed_properties["expected_document_sha256"] =
         json!({"type":"string","minLength":64,"maxLength":64});
+    mixed_properties["kind"]["enum"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("review"));
+    mixed_properties["review_max_files"] = json!({"type":"integer","minimum":1,"maximum":1024});
+    mixed_properties["review_max_findings"] = json!({"type":"integer","minimum":1,"maximum":200});
     add_read_options(&mut mixed_properties);
     add_search_options(&mut mixed_properties);
     add_directory_options(&mut mixed_properties);
@@ -1583,9 +1608,33 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
             "output_path":{"type":"string","description":"New PNG file in existing writable directory; never overwrite"},
             "instructions_digest":nullable("string",Value::Null),
             "max_chars":{"type":"integer","minimum":1000,"maximum":30000},"confirm":{"type":"boolean","default":false}}),&["action"]),execute.clone()));
-    all.push(descriptor("inspect_document","Read bounded text units from DOCX, XLSX, PPTX, UTF-8/UTF-16 text, Markdown, CSV/TSV, JSON or XML. No archive extraction, macros, formula evaluation or external relationships. PDF/legacy Office unsupported. For continuation use next_cursor and expected_sha256; inspect truncation flags.",
+    all.push(descriptor("inspect_document","Read bounded text units from DOCX, XLSX, PPTX, PDF, UTF-8/UTF-16 text, Markdown, CSV/TSV, JSON or XML; image metadata for PNG/JPEG/BMP/GIF/WebP. PDF is text extraction, not OCR; strict parser and bounded resources. No archive extraction, macros, formula evaluation or external relationships. For continuation use next_cursor and expected_sha256; inspect truncation flags.",
         obj(json!({"path":{"type":"string"},"cursor":{"type":"integer","minimum":0,"maximum":10000},"expected_sha256":{"type":"string","minLength":64,"maxLength":64},
             "max_units":{"type":"integer","minimum":1,"maximum":500},"max_chars":{"type":"integer","minimum":1000,"maximum":50000}}),&["path"]),ro.clone()));
+    all.push(descriptor("document_operation","Create a new file, never overwrite. confirm=true and output_path in an existing permitted directory. office_replace changes exactly one existing DOCX/PPTX XML text leaf or XLSX numeric/inline-string cell (part, cell where applicable, old_text/new_text, expected_sha256); unchanged package parts retained. PDF pages selects/merges passive PDF page ranges from up to eight SHA256-guarded sources, page numbers are 1-based, null pages means all. Not redaction, no interactive/signed/encrypted PDF. pdf_create printable ASCII standard-font text (95 chars/line). image_preview PNG from first frame, max_side 32..1024. diagnostic_export writes allowlisted redacted JSON. Source files are untouched.",
+        obj(json!({"action":{"type":"string","enum":["office_replace","pdf_pages","pdf_create","image_preview","diagnostic_export"]},
+            "path":{"type":"string"},"expected_sha256":{"type":"string","minLength":64,"maxLength":64},
+            "output_path":{"type":"string"},"part":{"type":"string","maxLength":160},"cell":{"type":"string","maxLength":20},
+            "old_text":{"type":"string","maxLength":8192},"new_text":{"type":"string","maxLength":8192},"text":{"type":"string","maxLength":65536},
+            "max_side":{"type":"integer","minimum":32,"maximum":1024},
+            "sources":{"type":"array","minItems":1,"maxItems":8,"items":obj(json!({"path":{"type":"string"},
+                "expected_sha256":{"type":"string","minLength":64,"maxLength":64},
+                "pages":{"anyOf":[{"type":"array","minItems":1,"maxItems":512,"items":{"type":"integer","minimum":1}},{"type":"null"}]}}),&["path","expected_sha256"])},
+            "instructions_digest":nullable("string",Value::Null),"confirm":{"type":"boolean","default":false}}),&["action","output_path"]),write.clone()));
+    all.push(descriptor("system_control","Separate opt-in Windows system tools. Read-only processes inventory (PID/name/working set/cumulative CPU time, no command lines or unmanaged stop). Clipboard Unicode text read/write requires confirm=true; write requires exact expected_sha256 or null when empty, rejects non-text formats. Registry read/set confined to HKCU Software WebJK Automation child keys, confirm=true; set requires exact expected_sha256/null and a new JSON backup output_path. Local notification to WebJK UI, confirm=true, no external delivery. No credential stores or arbitrary registry edits.",
+        obj(json!({"action":{"type":"string","enum":["status","processes","clipboard_read","clipboard_write","registry_read","registry_set","notify"]},
+            "pid":{"type":"integer","minimum":1},"name_prefix":{"type":"string","maxLength":128},"max_processes":{"type":"integer","minimum":1,"maximum":256},
+            "text":{"type":"string","maxLength":32767},"title":{"type":"string","maxLength":100},
+            "expected_window_station":{"type":"string","maxLength":256},
+            "registry_key":{"type":"string","maxLength":96},"value_name":{"type":"string","maxLength":64},
+            "value_kind":{"type":"string","enum":["string","dword"]},"value":{"anyOf":[{"type":"string","maxLength":2048},{"type":"integer","minimum":0,"maximum":4294967295u64}]},
+            "expected_sha256":{"anyOf":[{"type":"string","minLength":64,"maxLength":64},{"type":"null"}]},
+            "output_path":{"type":"string"},"instructions_digest":nullable("string",Value::Null),"confirm":{"type":"boolean","default":false}}),&["action"]),execute.clone()));
+    all.push(descriptor("project_review","Read-only bounded project snapshot with content digest, important files, TODO and heuristic credential candidates (locations/rule only, no values), skips generated directories and denied paths. action=skills lists project-local SKILL.md with basic frontmatter checks, never executes scripts. action=diagnostics returns allowlisted runtime counts and local readiness without raw credentials, paths, events or external tunnel probes.",
+        obj(json!({"action":{"type":"string","enum":["scan","skills","diagnostics"],"default":"scan"},
+            "path":{"type":"string"},"max_entries":{"type":"integer","minimum":1,"maximum":20000},
+            "max_files":{"type":"integer","minimum":1,"maximum":1024},"max_findings":{"type":"integer","minimum":1,"maximum":200},
+            "max_depth":{"type":"integer","minimum":1,"maximum":20},"max_chars":{"type":"integer","minimum":2000,"maximum":50000}}),&[]),ro.clone()));
     all.push(descriptor("resumable_copy","Opt-in regular-file copy without overwrite. start requires source path, destination, confirm=true. status returns the durable recovery ID and flushed checkpoint. resume requires owned recovery_id, confirm=true and fresh instructions_digest if applicable. Source hash and existing staged prefix are revalidated before appending. No directory/move/ADS/special-file support; use native copy for those.",
         obj(json!({"action":{"type":"string","enum":["start","resume","status"]},"path":{"type":"string"},"destination":{"type":"string"},
             "recovery_id":{"type":"string"},"instructions_digest":nullable("string",Value::Null),"confirm":{"type":"boolean","default":false}}),&["action"]),destructive.clone()));
@@ -2246,6 +2295,7 @@ async fn inspect_one(
         | "instructions"
         | "project"
         | "document"
+        | "review"
         | "repo_map"
         | "repo_symbols"
         | "project_profile"
@@ -2295,8 +2345,10 @@ async fn inspect_one(
                                 args[to] = value.clone();
                             }
                         }
-                        crate::tools::documents::inspect(&state.paths, &args)
+                        crate::tools::documents::inspect_checked(&state.paths, &args,&||ctx.check(&state))
                     }
+                    "review" => crate::tools::project_review::call(&state,&json!({"action":"scan","path":path,
+                        "max_chars":cap,"max_files":item["review_max_files"],"max_findings":item["review_max_findings"]}),&||ctx.check(&state)),
                     name @ ("repo_map"
                     | "repo_symbols"
                     | "project_profile"
@@ -2360,6 +2412,7 @@ async fn mixed_inspect_batch(
                 "instructions" => "instructions",
                 "project" => "project",
                 "document" => "document",
+                "review" => "review",
                 name if SPECIALIST_NAMES.contains(&name) => name,
                 _ => "invalid",
             };
@@ -2867,7 +2920,9 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
             | "translation_batch"
             | "translation_review_batch"
             | "path_operation"
-    ) || (name == "desktop_control" && opt(a, "action") == Some("capture"))
+    ) || name == "document_operation"
+        || (name == "system_control" && opt(a, "action") == Some("registry_set"))
+        || (name == "desktop_control" && opt(a, "action") == Some("capture"))
     {
         Some(state.mutation_lane.lock().await)
     } else {
@@ -2888,7 +2943,9 @@ async fn execute(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext
             | "copy_path"
             | "delete_path"
             | "path_operation"
-    ) || (name == "desktop_control" && opt(a, "action") == Some("capture"))
+    ) || name == "document_operation"
+        || (name == "system_control" && opt(a, "action") == Some("registry_set"))
+        || (name == "desktop_control" && opt(a, "action") == Some("capture"))
         || (matches!(name, "translation_batch" | "translation_review_batch")
             && opt(a, "action") != Some("status"))
     {
@@ -3194,7 +3251,13 @@ fn execute_sync(state: &Arc<AppState>, name: &str, a: &Value, ctx: &CallContext)
         "desktop_control" => {
             crate::tools::desktop::call(a, state.desktop_control_enabled, p, &|| ctx.check(state))
         }
-        "inspect_document" => crate::tools::documents::inspect(p, a),
+        "inspect_document" => crate::tools::documents::inspect_checked(p, a, &|| ctx.check(state)),
+        "document_operation" if opt(a, "action") == Some("diagnostic_export") => {
+            crate::tools::project_review::export(state, a, &|| ctx.check(state))
+        }
+        "document_operation" => crate::tools::document_operations::call(p, a, &|| ctx.check(state)),
+        "system_control" => crate::tools::system_control::call(state, a, &|| ctx.check(state)),
+        "project_review" => crate::tools::project_review::call(state, a, &|| ctx.check(state)),
         "list_roots" => Ok(json!({"roots":p.roots()})),
         "repo_map"
         | "repo_symbols"
@@ -3553,7 +3616,7 @@ mod tests {
 
     #[test]
     fn translation_tools_are_distinct_and_available_in_both_modes() {
-        for (mode, count) in [("compact", 21), ("full", 40)] {
+        for (mode, count) in [("compact", 24), ("full", 43)] {
             let tools = tool_descriptors(mode, WorkProfile::Balanced);
             assert_eq!(tools.len(), count);
             assert_eq!(tools.len(), tool_count(mode));

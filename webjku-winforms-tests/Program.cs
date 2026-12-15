@@ -61,7 +61,7 @@ namespace WebJku.Tests
                 var merged = new JsonStore(root);
                 Assert(merged.Port == 43211 && merged.WorkProfile == "safe" && merged.GetPathRules().Length == 2,
                     "config writes merge latest disk values without reverting other instance changes");
-                var extensions = new ExtensionSettings { ToolMode = "full", DesktopControl = true, BrowserControl = true };
+                var extensions = new ExtensionSettings { ToolMode = "full", DesktopControl = true, BrowserControl = true, SystemControl = true };
                 store.SetExtensions(extensions);
                 var extended = new JsonStore(root);
                 Assert(extended.HasExtensionSettings && extended.Extensions.Matches(extensions) &&
@@ -333,7 +333,7 @@ namespace WebJku.Tests
             try
             {
                 var fixtureConfig = new JsonStore(data);
-                fixtureConfig.SetExtensions(new ExtensionSettings { ToolMode = "full", BrowserControl = true });
+                fixtureConfig.SetExtensions(new ExtensionSettings { ToolMode = "full", BrowserControl = true, SystemControl = true });
                 using (var form = new MainForm(false))
                 {
                     form.StartPosition = FormStartPosition.Manual;
@@ -354,13 +354,13 @@ namespace WebJku.Tests
                         var state = new Dictionary<string, object> {
                             ["active_chat_sessions"] = 3, ["diagnostic_errors"] = 2, ["diagnostic_warnings"] = 18,
                             ["work_profile"] = "balanced", ["tool_mode"] = "compact",
-                            ["version"] = "0.9.41", ["tool_count"] = 21,
+                            ["version"] = "0.9.43", ["tool_count"] = 24,
                             ["extension_settings_supported"] = true,
-                            ["desktop_control_enabled"] = false, ["browser_control_enabled"] = false,
+                            ["desktop_control_enabled"] = false, ["browser_control_enabled"] = false, ["system_control_enabled"] = false,
                             ["conpty_available"] = true,
                             ["extension_capabilities"] = new Dictionary<string, object> {
                                 ["task_plan"] = true, ["syntax_cache"] = true, ["inspect_document"] = true,
-                                ["resumable_copy"] = true
+                                ["resumable_copy"] = true, ["document_operations"] = true, ["project_review"] = true
                             },
                             ["interrupted_transfer"] = new Dictionary<string, object> { ["pending"] = true, ["active"] = false }
                         };
@@ -368,13 +368,17 @@ namespace WebJku.Tests
                         var mode = DashboardField<ComboBox>(form, "_extensionToolMode");
                         var desktop = DashboardField<CheckBox>(form, "_extensionDesktop");
                         var browser = DashboardField<CheckBox>(form, "_extensionBrowser");
+                        var system = DashboardField<CheckBox>(form, "_extensionSystem");
                         var extensionStatuses = DashboardField<Dictionary<string, Label>>(form, "_extensionStatuses");
                         var extensionNotice = DashboardField<Label>(form, "_extensionNotice");
-                        Assert(mode.SelectedIndex == 1 && !desktop.Checked && browser.Checked,
+                        Assert(mode.SelectedIndex == 1 && !desktop.Checked && browser.Checked && system.Checked,
                             "extension controls display saved settings, not runtime values");
                         Assert(extensionStatuses["browser_control"].Text == "꺼짐" &&
                             extensionStatuses["resumable_copy"].Text == "복구 대기" &&
                             extensionStatuses["inspect_document"].Text == "사용 가능" &&
+                            extensionStatuses["document_operations"].Text == "사용 가능" &&
+                            extensionStatuses["project_review"].Text == "사용 가능" &&
+                            extensionStatuses["system_control"].Text == "꺼짐" &&
                             extensionNotice.Text.Contains("다릅니다"), "runtime status and pending restart are distinct");
                         DashboardCall(form, "UpdateExtensionStatus", new object[] { null });
                         Assert(extensionStatuses.Values.All(v => v.Text == "확인 불가"),
@@ -437,11 +441,17 @@ namespace WebJku.Tests
                                     "exactly one page visible");
                                 if (page == 4)
                                 {
-                                    Assert(mode.Visible && desktop.Visible && browser.Visible && mode.Width > 120 &&
-                                        desktop.Width > 180 && browser.Width > 180,
+                                    Assert(mode.Visible && desktop.Visible && browser.Visible && system.Visible && mode.Width > 120 &&
+                                        desktop.Width > 180 && browser.Width > 180 && system.Width > 180,
                                         "extension input controls visible and usable at " + width);
-                                    Assert(extensionStatuses.Count == 7 && extensionStatuses.Values.All(v => v.Visible &&
-                                        v.Width >= 100 && v.Height >= v.Font.Height), "all seven runtime statuses visible at " + width);
+                                    Assert(extensionStatuses.Count == 10 && extensionStatuses.Values.All(v => v.Visible &&
+                                        v.Width >= 100 && v.Height >= v.Font.Height), "all ten runtime statuses laid out at " + width);
+                                    var extensionScroll = (Panel)extensionStatuses["conpty"].Parent.Parent;
+                                    extensionScroll.ScrollControlIntoView(extensionStatuses["conpty"]);
+                                    Assert(extensionScroll.ClientRectangle.Contains(extensionScroll.RectangleToClient(
+                                        extensionStatuses["conpty"].RectangleToScreen(extensionStatuses["conpty"].ClientRectangle))),
+                                        "last runtime status reachable at " + width);
+                                    extensionScroll.AutoScrollPosition = System.Drawing.Point.Empty;
                                     Assert(DashboardField<Button>(form, "_extensionApply").Visible &&
                                         DashboardField<Button>(form, "_extensionSave").Visible, "extension save and safe restart actions visible");
                                 }
@@ -707,23 +717,27 @@ namespace WebJku.Tests
                         // controller restart used by the new extension page.
                         // Only the disposable server's capability flags change.
                         var originalOwner = store.OwnerToken;
-                        store.SetExtensions(new ExtensionSettings { ToolMode = "full", DesktopControl = true, BrowserControl = true });
+                        store.SetExtensions(new ExtensionSettings { ToolMode = "full", DesktopControl = true, BrowserControl = true, SystemControl = newVersion >= new Version(0, 9, 43) });
                         await controller.StopForUpdateAsync(server).ConfigureAwait(false);
                         await controller.StartForUpdateAsync(server, newVersion).ConfigureAwait(false);
                         var extended = await controller.GetStateAsync().ConfigureAwait(false);
                         Assert(Json.Flag(extended, "extension_settings_supported") &&
                             Json.Text(extended, "extension_settings_source") == "config" &&
-                            Json.Text(extended, "tool_mode") == "full" && Json.Number(extended, "tool_count") == 40 &&
+                            Json.Text(extended, "tool_mode") == "full" && Json.Number(extended, "tool_count") == (newVersion >= new Version(0, 9, 43) ? 43 : 40) &&
                             Json.Flag(extended, "desktop_control_enabled") && Json.Flag(extended, "browser_control_enabled"),
                             "actual UI configuration enables full catalog and control flags after safe restart");
+                        if (newVersion >= new Version(0, 9, 43))
+                            Assert(Json.Flag(extended, "system_control_enabled"), "actual system opt-in enabled");
                         store.SetExtensions(new ExtensionSettings());
                         await controller.StopForUpdateAsync(server).ConfigureAwait(false);
                         await controller.StartForUpdateAsync(server, newVersion).ConfigureAwait(false);
                         var reverted = await controller.GetStateAsync().ConfigureAwait(false);
-                        Assert(Json.Text(reverted, "tool_mode") == "compact" && Json.Number(reverted, "tool_count") == 21 &&
+                        Assert(Json.Text(reverted, "tool_mode") == "compact" && Json.Number(reverted, "tool_count") == (newVersion >= new Version(0, 9, 43) ? 24 : 21) &&
                             !Json.Flag(reverted, "desktop_control_enabled") && !Json.Flag(reverted, "browser_control_enabled") &&
                             new JsonStore(store.DataDirectory).OwnerToken == originalOwner && File.ReadAllText(marker) == "한글🙂",
                             "actual UI configuration explicitly disables both flags and preserves data");
+                        if (newVersion >= new Version(0, 9, 43))
+                            Assert(!Json.Flag(reverted, "system_control_enabled"), "actual system opt-in disabled");
                         Console.WriteLine("ACTUAL EXTENSION SETTINGS PASS: persisted enable/full and disable/compact via safe controller restart");
                     }
                 }

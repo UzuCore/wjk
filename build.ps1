@@ -157,6 +157,8 @@ if (-not $Fast) {
     if ($LASTEXITCODE -ne 0) { throw 'Rust server compatibility tests failed' }
     & $venvPython (Join-Path $projectRoot 'tools\extended_compat_test.py') (Join-Path $serverDist 'wejksv.exe') --suite documents
     if ($LASTEXITCODE -ne 0) { throw 'Extended document/plan compatibility tests failed' }
+    & $venvPython (Join-Path $projectRoot 'tools\phase17_20_test.py') (Join-Path $serverDist 'wejksv.exe') --suite documents
+    if ($LASTEXITCODE -ne 0) { throw 'Phase17-20 derived document/review compatibility tests failed' }
 } else {
     & $pythonExe (Join-Path $projectRoot 'tools\release_smoke.py') (Join-Path $serverDist 'wejksv.exe') $releaseVersion
     if ($LASTEXITCODE -ne 0) { throw 'Release smoke test failed' }

@@ -13,7 +13,7 @@
 - 설정 파일: `%LOCALAPPDATA%\webjk\webjk.config.json`
 - OAuth 상태 파일: `%LOCALAPPDATA%\webjk\webjk.oauth.json`
 - 서버 PID 파일: `%LOCALAPPDATA%\webjk\wejksv.pid`
-- 기본 도구 모드: `compact`(21개 도구, full 40개)
+- 기본 도구 모드: `compact`(24개 도구, full 43개)
 - v0.9.41부터 UI의 **부가 기능**에서 Compact/Full 및 GUI/브라우저 제어를 저장하고 안전하게 재시작할 수 있다. 설정을 명시적으로 저장하면 설정 파일의 extensions 값이 기존 환경 변수보다 우선한다. 설정을 저장하지 않은 기존 CLI 설치는 종전 환경 변수 방식을 유지한다.
 
 웹쫀쿠는 로그인한 Windows 사용자의 권한으로 모든 로컬 드라이브와 PowerShell 명령에 접근할 수 있다. 외부 연결을 승인하는 것은 해당 사용자 권한을 원격 AI에 제공하는 것과 같다.
@@ -101,7 +101,10 @@ MCP POST 응답은 완성된 문자열에 SSE 헤더만 붙이는 방식이 아�
 - `task_plan`: 영속 계획·단계·체크포인트. 변경 시 최신 expected_revision을 전달하고 재시작 뒤 get으로 수동 재개한다. 자동 실행은 하지 않는다.
 - `desktop_control`: 부가 기능 설정에서 명시적 활성화(저장 설정이 없는 기존 설치는 WEBJK_ENABLE_DESKTOP_CONTROL=1). 현재 window_token을 확인하고 사용자 요청에 한해 confirm=true로 창을 제어한다. 실제 입력 전 동일 전경 창을 확인한다. active/monitors/inspect는 창·DPI·모니터 정보를 반환한다. uia_tree는 스냅샷 인덱스만 반환하며 입력 값은 읽지 않는다. wait는 제한 시간 창 상태 대기, capture는 새 BMP 경로에 대상 클라이언트만 저장한다. 캡처 및 입력은 명시적 confirm=true가 필요하다.
 - `browser_control`: 부가 기능 설정에서 명시적 활성화(저장 설정이 없는 기존 설치는 WEBJK_ENABLE_BROWSER_CONTROL=1). 새 격리 Chrome/Edge 세션만 제어하고 완료 후 close한다. 기존 프로필·임의 JavaScript·암호 입력은 지원하지 않는다. ax_tree는 값 제외 접근성 스냅샷, wait는 제한 시간 조건 대기, fill_fields는 exact expected_url 및 confirm=true로 최대 8개 일반 텍스트 입력(자동 제출 요청 없음), capture는 새 PNG 경로에 뷰포트를 저장한다. 부분 실행은 다시 조회해 검증하며 무작정 재시도하지 않는다.
-- `inspect_document`: DOCX/XLSX/PPTX 및 지원 텍스트의 읽기 전용 추출. next_cursor와 expected_sha256을 함께 전달한다. PDF·구형 Office·문서 편집은 미지원이다.
+- `inspect_document`: DOCX/XLSX/PPTX 및 지원 텍스트의 읽기 전용 추출. next_cursor와 expected_sha256을 함께 전달한다. PDF 페이지 텍스트와 지원 이미지 메타데이터를 읽을 수 있다. 구형 Office 및 OCR은 미지원이다.
+- `document_operation`: 원본 SHA-256을 확인하고 새 output_path로 단일 OOXML 노드/셀 편집, 제한된 ASCII PDF 생성, 비활성 PDF 페이지 선택·병합, PNG 미리보기 또는 비밀값 제외 진단 보고서를 저장한다. 항상 confirm=true 및 현재 경로 권한을 확인한다.
+- `system_control`: 별도 시스템 도구 활성화 후 사용자 요청과 확인 범위 안에서 사용한다. 클립보드 쓰기는 현재 해시와 일치해야 하며 레지스트리는 WebJK 전용 HKCU 영역 및 새 백업 경로로 제한한다. 프로세스 조회만 제공하며 알림은 로컬 UI 이벤트다.
+- `project_review`: 제한된 파일 검토, TODO/비밀값 의심 패턴 위치, 정확한 내용 해시 캐시, 로컬 스킬 기본 헤더와 허용 목록 기반 진단. 전체 보안 감사나 스킬 실행·외부 터널 실측이 아니다.
 - `resumable_copy`: 목적지가 없는 일반 파일 복사를 명시적으로 시작하고 중단 후 status에서 recovery_id를 확인해 resume한다. 소스 및 접두부를 검증하며 기존 파일을 덮어쓰지 않는다. 다른 파일 전송은 기존 path_operation을 사용한다.
 
 파일 변경 도구의 선택적 `request_id`는 8~80자의 고유 ASCII 식별자다. 네트워크 재시도 때 동일 ID와 동일 인수를 보내면 완료 결과가 재생되고 변경은 다시 실행되지 않는다. 같은 ID를 다른 인수에 재사용하지 않는다. `workflow_apply`에서는 `request_id`가 필수다.
@@ -127,7 +130,7 @@ MCP POST 응답은 완성된 문자열에 SSE 헤더만 붙이는 방식이 아�
 *** End Patch
 ```
 
-기존 개별 도구 이름이 필요한 경우 부가 기능에서 Full(40개)을 선택하고 저장 및 안전 재시작을 사용한다. 기본 Compact(21개)로 돌아갈 때도 같은 화면에서 변경한다. 저장 설정이 없는 기존 설치는 아래 환경 변수 방식을 유지한다.
+기존 개별 도구 이름이 필요한 경우 부가 기능에서 Full(43개)을 선택하고 저장 및 안전 재시작을 사용한다. 기본 Compact(24개)로 돌아갈 때도 같은 화면에서 변경한다. 저장 설정이 없는 기존 설치는 아래 환경 변수 방식을 유지한다.
 
 `project_instructions`는 기존 클라이언트를 위한 full 모드 호환 도구다. compact에서는 `open_workspace`가 AGENTS.md 본문·digest 반환과 작업공간 등록을 한 호출로 처리한다.
 

@@ -54,6 +54,7 @@ pub(crate) struct AppState {
     pub browser: state::BrowserClients,
     pub browser_control: tools::browser_control::Sessions,
     pub desktop_control_enabled: bool,
+    pub system_control_enabled: bool,
     pub paths: tools::Paths,
     pub receipts: receipts::MutationReceipts,
     pub workflows: workflow::Workflows,
@@ -68,6 +69,9 @@ pub(crate) struct AppState {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     if tools::desktop::maybe_run_helper() {
+        return;
+    }
+    if tools::document_operations::maybe_run_helper() {
         return;
     }
     let args = Args::parse();
@@ -127,6 +131,7 @@ async fn run(args: Args) -> Result<()> {
             extensions.browser_control,
         ),
         desktop_control_enabled: extensions.desktop_control,
+        system_control_enabled: extensions.system_control,
         paths,
         receipts: receipts::MutationReceipts::load(
             data_dir.join("state").join("mutation-receipts.json"),
@@ -269,6 +274,7 @@ impl AppState {
             "conpty_available": tools::terminal_available(),
             "desktop_control_enabled": self.desktop_control_enabled,
             "browser_control_enabled": self.browser_control.enabled(),
+            "system_control_enabled": self.system_control_enabled,
             "extension_settings_supported": true,
             "extension_settings_source": if self.config.extensions.is_some() { "config" } else { "legacy_environment" },
             "configured_extensions": self.config.extensions,
@@ -281,6 +287,7 @@ impl AppState {
                 "browser_control": self.browser_control.enabled(),
                 "desktop_uia_capture": cfg!(windows),
                 "browser_ax_capture": cfg!(windows)
+                ,"document_operations":true,"project_review":true,"system_control":self.system_control_enabled
             },
             "child_environment": "sanitized",
             "running_processes": self.processes.count() + self.paths.active_searches() + self.paths.transfers.count(),

@@ -91,6 +91,7 @@ pub struct ExtensionSettings {
     pub tool_mode: String,
     pub desktop_control: bool,
     pub browser_control: bool,
+    pub system_control: bool,
 }
 
 impl Default for ExtensionSettings {
@@ -99,6 +100,7 @@ impl Default for ExtensionSettings {
             tool_mode: "compact".into(),
             desktop_control: false,
             browser_control: false,
+            system_control: false,
         }
     }
 }
@@ -116,6 +118,7 @@ impl ExtensionSettings {
             tool_mode,
             desktop_control: cfg!(windows) && flag("WEBJK_ENABLE_DESKTOP_CONTROL"),
             browser_control: cfg!(windows) && flag("WEBJK_ENABLE_BROWSER_CONTROL"),
+            system_control: cfg!(windows) && flag("WEBJK_ENABLE_SYSTEM_CONTROL"),
         })
     }
 }
@@ -262,6 +265,7 @@ impl Config {
             let mut settings = settings.clone();
             settings.desktop_control &= cfg!(windows);
             settings.browser_control &= cfg!(windows);
+            settings.system_control &= cfg!(windows);
             Ok(settings)
         } else {
             ExtensionSettings::from_legacy_environment()
@@ -374,6 +378,7 @@ mod tests {
             tool_mode: "full".into(),
             desktop_control: true,
             browser_control: true,
+            system_control: true,
         });
         loaded.save()?;
         let mut saved = Config::load(root.clone(), root.clone(), None)?;
@@ -382,11 +387,12 @@ mod tests {
         assert_eq!(active.tool_mode, "full");
         assert_eq!(active.desktop_control, cfg!(windows));
         assert_eq!(active.browser_control, cfg!(windows));
+        assert_eq!(active.system_control, cfg!(windows));
         saved.extensions = Some(ExtensionSettings::default());
         saved.save()?;
         let active = Config::load(root.clone(), root.clone(), None)?.effective_extensions()?;
         assert_eq!(active.tool_mode, "compact");
-        assert!(!active.desktop_control && !active.browser_control);
+        assert!(!active.desktop_control && !active.browser_control && !active.system_control);
         fs::remove_dir_all(root)?;
         Ok(())
     }

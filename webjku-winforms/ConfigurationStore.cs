@@ -22,11 +22,12 @@ namespace WebJku
         internal string ToolMode { get; set; } = "compact";
         internal bool DesktopControl { get; set; }
         internal bool BrowserControl { get; set; }
+        internal bool SystemControl { get; set; }
 
         internal bool Matches(ExtensionSettings other)
         {
             return other != null && ToolMode == other.ToolMode &&
-                DesktopControl == other.DesktopControl && BrowserControl == other.BrowserControl;
+                DesktopControl == other.DesktopControl && BrowserControl == other.BrowserControl && SystemControl == other.SystemControl;
         }
     }
 
@@ -96,6 +97,7 @@ namespace WebJku
                 extensions["tool_mode"] = settings.ToolMode;
                 extensions["desktop_control"] = settings.DesktopControl;
                 extensions["browser_control"] = settings.BrowserControl;
+                extensions["system_control"] = settings.SystemControl;
             });
         }
 
@@ -115,7 +117,7 @@ namespace WebJku
                 if (!(enabled is bool)) throw new InvalidDataException("부가 기능 설정 값이 올바르지 않습니다: " + key);
                 return (bool)enabled;
             };
-            return new ExtensionSettings { ToolMode = mode, DesktopControl = flag("desktop_control"), BrowserControl = flag("browser_control") };
+            return new ExtensionSettings { ToolMode = mode, DesktopControl = flag("desktop_control"), BrowserControl = flag("browser_control"), SystemControl = flag("system_control") };
         }
 
         public PathAccessRule[] GetPathRules()

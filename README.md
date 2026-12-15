@@ -1,18 +1,21 @@
 # 웹쫀쿠 (webjku / wejksv)
 
-### 현재 버전: 0.9.42
+### 현재 버전: 0.9.43
 
-- 왼쪽 **부가 기능** 메뉴에서 Compact(21개)/Full(40개) 도구 모드와 Windows GUI·브라우저 제어를 설정합니다. 기타 작업 계획·구문 분석 캐시·문서 읽기·파일 복사 재개·ConPTY는 별도 활성화 없이 사용 가능 상태를 표시합니다. 저장된 선택과 현재 서버 실행 상태는 구분하여 표시하며 파일 복사 복구 대기도 확인할 수 있습니다.
+- 왼쪽 **부가 기능** 메뉴에서 Compact(24개)/Full(43개) 도구 모드와 Windows GUI·브라우저·시스템 도구를 설정합니다. 기타 작업 계획·구문 분석 캐시·문서 읽기·파일 복사 재개·ConPTY는 별도 활성화 없이 사용 가능 상태를 표시합니다. 저장된 선택과 현재 서버 실행 상태는 구분하여 표시하며 파일 복사 복구 대기도 확인할 수 있습니다.
 - 설정 저장은 기존 설정 파일의 extensions 객체에 영속화합니다. "저장 및 안전 재시작"은 진행 중인 서버 작업이 없을 때 정상 종료·재시작하고 강제 종료하지 않습니다. 도구 모드를 변경하면 MCP 클라이언트 연결을 새로 고치십시오.
-- 최초 기본값은 Compact, GUI/브라우저 꺼짐입니다. extensions 객체를 저장하지 않은 기존 설치는 WEBJK_TOOL_MODE 및 WEBJK_ENABLE_DESKTOP_CONTROL/WEBJK_ENABLE_BROWSER_CONTROL 환경 변수를 계속 지원합니다. UI에서 명시적으로 설정을 저장한 경우 저장값이 우선합니다(꺼짐도 명시적으로 저장). 기존 로그인 프로필을 사용하지 않는 브라우저 제어 및 실제 입력 확인 조건은 유지합니다.
+- 최초 기본값은 Compact, GUI/브라우저/시스템 꺼짐입니다. extensions 객체를 저장하지 않은 기존 설치는 WEBJK_TOOL_MODE 및 WEBJK_ENABLE_DESKTOP_CONTROL/WEBJK_ENABLE_BROWSER_CONTROL/WEBJK_ENABLE_SYSTEM_CONTROL 환경 변수를 계속 지원합니다. UI에서 명시적으로 설정을 저장한 경우 저장값이 우선합니다(꺼짐도 명시적으로 저장). 기존 로그인 프로필을 사용하지 않는 브라우저 제어 및 실제 입력 확인 조건은 유지합니다.
 
-- 도구 5개 추가: `task_plan`, `desktop_control`, `browser_control`, `inspect_document`, `resumable_copy`. Compact 21 / Full 40이며 이전 도구와 UI를 유지합니다. 연결을 새로 고쳐 최신 스키마를 받으십시오.
+- 확장 도구 8개: `task_plan`, `desktop_control`, `browser_control`, `inspect_document`, `resumable_copy`, `document_operation`, `system_control`, `project_review`. Compact 24 / Full 43이며 이전 도구와 UI를 유지합니다. 연결을 새로 고쳐 최신 스키마를 받으십시오.
 - 작업 계획: create/get/list/update/checkpoint/delete. 프로젝트별 계획과 단계 상태·체크포인트를 서버 데이터에 영속 저장합니다. 생성은 request_id로 중복을 거부/재생하고 변경은 expected_revision으로 충돌을 방지합니다. 단계 번호는 0부터 시작합니다. 실행이나 재시작은 자동으로 하지 않습니다. 완료 계획만 confirm=true로 삭제합니다. 최대 32단계, 최근 12개 체크포인트, 소유자별 24개/전체 128개 계획, 저장소 4MiB 제한입니다.
 - 구문 분석 캐시: 동일한 실제 파일 내용 SHA-256·경로·언어·검색 옵션의 결과를 최대 128개/4MiB/5분 동안 재사용합니다. 읽기 권한과 파일 내용은 매번 확인합니다. syntax.cache_hits 및 syntax.files_reparsed로 적중 여부를 확인할 수 있습니다. 서버를 재시작하면 캐시는 초기화됩니다.
 - Windows GUI: 부가 기능에서 활성화 후 서버 재시작이 필요합니다(기존 환경 변수 방식도 유지). list/active/inspect는 현재 window_token·DPI·클라이언트 원점을, monitors는 모니터 및 작업 영역을 반환합니다. uia_tree는 실제 UI Automation ControlView의 최대 128개 노드·10단계 스냅샷으로, 값 및 암호/편집 컨트롤의 이름·하위 노드를 생략합니다. wait는 창 상태/제목/종료를 최대 10초 기다립니다. maximize, 좌/우/중간 클릭, 더블클릭, mouse_move, scroll, drag를 지원하며 기존 전경·히트 테스트·confirm=true 조건을 유지합니다. capture는 정확한 창의 클라이언트만 PrintWindow로 요청하여 새 BMP 파일에 저장합니다. UIA/캡처는 별도 제한 시간 프로세스에서 실행하며 실패 시 전체 화면으로 대체하지 않습니다. 전체 모니터 캡처, UIA 요소 직접 호출, 백그라운드 입력은 미지원입니다.
 - 브라우저: 활성화 후 별도 일회용 Chrome/Edge 프로필만 사용합니다. 기존 탐색·탭·클릭·입력과 함께 ax_tree(최대 128개 노드, editable 값/하위 노드 생략), wait(준비/선택자 표시·숨김/텍스트/URL, 최대 10초), fill_fields(최대 8개, 정확한 expected_url, 고유 선택자·전체 사전 검증, 선택적 텍스트 교체, 자동 제출 요청 없음), capture(현재 뷰포트 PNG)를 지원합니다. 고정 DOM 조회 스크립트는 격리 JS 컨텍스트를 사용합니다. 변경과 캡처는 confirm=true가 필요하며 암호·OTP·결제 autocomplete 입력은 거부합니다. 기존 프로필 연결, 임의 JS, 직접 file URL, 쿠키/입력 값 조회는 지원하지 않습니다. 페이지 코드에 의한 동시 변경/자동 제출 가능성은 남으므로 부분 입력 결과는 다시 읽고 무작정 재시도하지 마십시오. close로 프로필 정리를 요청합니다. OS/네트워크 샌드박스는 아닙니다.
 - 공통 캡처: 기존 디렉터리 안의 새로운 output_path(.bmp 또는 .png)를 명시하고 필요한 instructions_digest를 전달하십시오. 최대 400만 픽셀·16MiB, 경로 권한·부모 식별자·AGENTS.md 및 중단 복구 상태 검증, 무덮어쓰기 원자적 게시 및 SHA-256 메타데이터 반환. 이미지 본문은 MCP 텍스트 응답으로 전송하지 않습니다.
-- 문서 읽기: DOCX 문단, XLSX 셀의 저장된 값(수식 미실행), PPTX 슬라이드 파트 번호 순서, UTF-8/UTF-16 BOM 텍스트·Markdown·CSV/TSV·JSON/XML 텍스트를 읽습니다. read_text_files(kind=document)로 일괄 조회할 수 있습니다. 페이지는 next_cursor와 expected_sha256으로 이어가며 잘림 표시를 확인하십시오. 매크로·DTD·외부 관계·파일 추출·문서 편집·PDF 및 구형 Office 형식은 지원하지 않습니다. OOXML 64MiB, 일반 텍스트 8MiB, 파트 2MiB/전체 압축 해제 16MiB 제한입니다.
+- 문서 읽기: DOCX 문단, XLSX 셀의 저장된 값(수식 미실행), PPTX 슬라이드 파트 번호 순서, UTF-8/UTF-16 BOM 텍스트·Markdown·CSV/TSV·JSON/XML 텍스트를 읽습니다. read_text_files(kind=document)로 일괄 조회할 수 있습니다. 페이지는 next_cursor와 expected_sha256으로 이어가며 잘림 표시를 확인하십시오. PDF 페이지 텍스트 및 PNG/JPEG/BMP/GIF/WebP 이미지 메타데이터도 읽습니다. 매크로·DTD·외부 관계·구형 Office 형식 및 OCR은 지원하지 않습니다. OOXML 64MiB, 일반 텍스트 8MiB, 파트 2MiB/전체 압축 해제 16MiB 제한입니다.
+- 문서 처리: document_operation은 기존 원본을 덮어쓰지 않고 새 경로에 게시합니다. office_replace는 SHA-256을 확인한 단일 XML 텍스트 노드 또는 XLSX 숫자/인라인 문자열 셀만 교체합니다. PDF 생성은 ASCII 표준 글꼴 텍스트에 한하며, pdf_pages는 암호화/서명/주석/활성 콘텐츠가 없는 PDF의 페이지 선택·분할·병합을 지원합니다. 완전한 Office 렌더링 검증이나 PDF 비식별화 도구는 아닙니다. image_preview는 첫 프레임의 PNG 미리보기입니다. PDF/이미지 처리는 제한된 로컬 자식 프로세스에서 실행합니다.
+- 시스템 도구: 별도 선택 활성화. 프로세스 조회, 확인 및 현재 값 SHA-256을 사용하는 유니코드 클립보드 텍스트 쓰기, HKCU\Software\WebJK\Automation 하위 영역의 문자열/DWORD 조회·백업·설정, 로컬 UI 알림을 지원합니다. 임의 레지스트리 변경, 프로세스 강제 종료, 외부 알림 전송은 제공하지 않습니다.
+- 프로젝트 검토: project_review는 제한된 파일 범위에서 TODO 및 비밀값 의심 패턴을 위치만 반환하며 원문 비밀값은 출력하지 않습니다. 정확한 내용 해시로 검토 결과를 캐시합니다. 로컬 SKILL.md 기본 헤더 검증과 허용 목록 기반 진단·새 JSON 보고서 저장을 지원합니다. 전체 보안 감사, LSP, 스킬 자동 실행, 외부 터널 실측을 대신하지 않습니다.
 - 복사 재개: resumable_copy(action=start, path, destination, confirm=true)는 목적지가 없는 일반 파일만 지원합니다. 16MiB마다 플러시된 체크포인트를 기록하며 중단 후 status 및 recovery_id로 resume(confirm=true, 필요한 경우 instructions_digest)를 호출합니다. 원본 해시·파일 식별자와 기존 복사분 전체를 검증하고 남은 부분만 기록한 후 완성 해시를 확인합니다. 원본 삭제/기존 파일 덮어쓰기는 하지 않습니다. 디렉터리·이동·ADS·특수 속성·ACL 보존은 기존 복사 도구를 사용하십시오. 물리 전원 장애에서의 완전한 복구나 자동 재실행을 보장하지 않습니다.
 - 신규 내장 의존성의 라이선스는 [third_party/extended-tools/NOTICES.md](third_party/extended-tools/NOTICES.md) 및 배포 README에 포함합니다. GUI/브라우저는 기본 비활성화 상태이며 기존 설정을 변경하지 않습니다.
 
@@ -204,7 +207,7 @@ UI(`webjku`)는 C# .NET Framework 4.8, 서버(`wejksv`)는 Rust로 만든 독립
 - 배포 ZIP의 `tools\safe_update.ps1`은 새 패키지 SHA-256 검증 → 서버 정상 종료 → 바이너리 교체 → `/healthz` 버전 확인 순으로 업데이트하고, 실패하면 이전 바이너리를 복구해 다시 실행합니다. `-VerifyOnly`를 주면 파일을 바꾸지 않고 ZIP 무결성만 확인합니다.
 - 모든 도구는 MCP Apps 위젯이 아닌 일반 MCP 도구로 등록됩니다. Apps `_meta`, `ui.resourceUri`, `openai/outputTemplate`, 도구 상태 문구와 `execution`을 descriptor에 넣지 않습니다. `taskSupport`는 생략 시에도 MCP 기본값이 `forbidden`이므로 장기 Task 실행은 허용되지 않습니다. 각 도구에는 사람이 읽는 `title`과 실제 구조를 표현하는 `outputSchema`를 제공합니다. 성공 결과는 모델이 사용하는 `structuredContent`에만 실제 데이터를 두고 사용자에게 노출될 수 있는 텍스트 `content`는 빈 배열로 반환합니다. 실패만 `isError=true`와 짧은 오류 텍스트를 반환합니다. ChatGPT 자체가 표시하는 도구 사용 표시 여부는 클라이언트 UI 영역이므로 서버가 강제로 숨기지는 않습니다.
 
-기존 개별 도구 이름이 필요한 클라이언트는 부가 기능에서 Full을 저장하거나, 저장 설정이 없는 경우 `WEBJK_TOOL_MODE=full`을 설정하고 서버를 시작할 수 있습니다. Full 모드는 기존 27개 호환 도구와 8개 전문 조회 도구 및 5개 확장 도구(총 40개)를 제공하며, 기본값은 더 가벼운 Compact 21개입니다. 두 모드 모두 2단계 작업 흐름과 전문 조회의 혼합 일괄 실행을 제공합니다.
+기존 개별 도구 이름이 필요한 클라이언트는 부가 기능에서 Full을 저장하거나, 저장 설정이 없는 경우 `WEBJK_TOOL_MODE=full`을 설정하고 서버를 시작할 수 있습니다. Full 모드는 기존 27개 호환 도구와 8개 전문 조회 도구 및 8개 확장 도구(총 43개)를 제공하며, 기본값은 더 가벼운 Compact 24개입니다. 두 모드 모두 2단계 작업 흐름과 전문 조회의 혼합 일괄 실행을 제공합니다.
 
 ### 애드온 0.4.5 연결 끊김 이어가기
 

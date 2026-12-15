@@ -106,14 +106,29 @@ impl Target {
         {
             bail!("capture exceeds image limits");
         }
+        let mut row = self.publish_bytes(paths, bytes, format, MAX_IMAGE_BYTES, check)?;
+        row["width"] = json!(width);
+        row["height"] = json!(height);
+        Ok(row)
+    }
+
+    pub(super) fn publish_bytes(
+        self,
+        paths: &Paths,
+        bytes: &[u8],
+        format: &str,
+        limit: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Value> {
+        if bytes.is_empty() || bytes.len() > limit {
+            bail!("output exceeds byte limit");
+        }
         atomic_write_new_checked(&self.path, bytes, || {
             check()?;
             self.validate(paths)
         })?;
-        Ok(
-            json!({"output_path":self.path,"format":format,"width":width,"height":height,
-            "bytes":bytes.len(),"sha256":sha256(bytes),"saved":true,"overwrite":false}),
-        )
+        Ok(json!({"output_path":self.path,"format":format,
+            "bytes":bytes.len(),"sha256":sha256(bytes),"saved":true,"overwrite":false}))
     }
 }
 

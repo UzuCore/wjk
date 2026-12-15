@@ -11,6 +11,7 @@ namespace WebJku
         private readonly ComboBox _extensionToolMode = new FluentComboBox();
         private readonly CheckBox _extensionDesktop = new FluentCheckBox();
         private readonly CheckBox _extensionBrowser = new FluentCheckBox();
+        private readonly CheckBox _extensionSystem = new FluentCheckBox();
         private readonly Label _extensionServer = new Label();
         private readonly Label _extensionNotice = new Label();
         private readonly Label _extensionModeStatus = new Label();
@@ -88,7 +89,7 @@ namespace WebJku
             _extensionToolMode.FlatStyle = FlatStyle.Flat;
             _extensionToolMode.BackColor = DashboardTheme.Field;
             _extensionToolMode.ForeColor = TextColor;
-            _extensionToolMode.Items.AddRange(new object[] { "Compact · 21개", "Full · 40개" });
+            _extensionToolMode.Items.AddRange(new object[] { "Compact · 24개", "Full · 43개" });
             _extensionToolMode.Dock = DockStyle.Fill;
             _extensionToolMode.Margin = new Padding(0);
             var modeRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1,
@@ -106,22 +107,27 @@ namespace WebJku
 
             ConfigureExtensionCheckBox(_extensionDesktop, "extensionDesktop", "Windows GUI 제어 사용");
             ConfigureExtensionCheckBox(_extensionBrowser, "extensionBrowser", "브라우저 제어 사용");
-            ExtensionRow(table, 58, ExtensionDescription("", "창·모니터·접근성 트리·창 캡처·전경 입력", _extensionDesktop),
+            ConfigureExtensionCheckBox(_extensionSystem, "extensionSystem", "Windows 시스템 도구 사용");
+            ExtensionRow(table, 50, ExtensionDescription("", "창·모니터·접근성 트리·창 캡처·전경 입력", _extensionDesktop),
                 NewExtensionStatus("desktop_control"));
-            ExtensionRow(table, 58, ExtensionDescription("", "격리 Chrome / Edge · 접근성 트리·대기·다중 입력·캡처", _extensionBrowser),
+            ExtensionRow(table, 50, ExtensionDescription("", "격리 Chrome / Edge · 접근성 트리·대기·다중 입력·캡처", _extensionBrowser),
                 NewExtensionStatus("browser_control"));
-            ExtensionRow(table, 40, ExtensionLabel("제어 기능은 기본적으로 꺼져 있습니다. 신뢰하는 MCP 클라이언트에서만 사용하세요. 기존 로그인 프로필에는 연결하지 않습니다.", true));
+            ExtensionRow(table, 50, ExtensionDescription("", "클립보드·제한된 레지스트리·프로세스 조회·로컬 알림", _extensionSystem),
+                NewExtensionStatus("system_control"));
+            ExtensionRow(table, 32, ExtensionLabel("제어 기능은 기본적으로 꺼져 있습니다. 신뢰하는 MCP 클라이언트에서만 사용하세요. 기존 로그인 프로필에는 연결하지 않습니다.", true));
 
             ExtensionRow(table, 32, CardTitle("기타 부가 기능 · 실행 상태"));
             foreach (var item in new[]
             {
                 new[] { "task_plan", "작업 계획 및 체크포인트", "단계 기록·저장·재시작 후 조회 (자동 실행 없음)" },
                 new[] { "syntax_cache", "구문 분석 및 캐시", "5개 언어 구문 분석·반복 검색 캐시" },
-                new[] { "inspect_document", "문서 읽기", "Word · Excel · PowerPoint · 텍스트 (편집/PDF 미지원)" },
+                new[] { "inspect_document", "문서 읽기", "Word · Excel · PowerPoint · PDF · 이미지 정보" },
+                new[] { "document_operations", "문서 편집 및 미리보기", "원본 보존 Office 편집·PDF 페이지 처리·PNG 미리보기" },
+                new[] { "project_review", "프로젝트 검토 및 진단", "코드 점검·스킬 목록·민감정보 제외 진단 보고서" },
                 new[] { "resumable_copy", "파일 복사 재개", "일반 파일·SHA-256 검증·중단 복구 (덮어쓰기 없음)" },
                 new[] { "conpty", "대화형 터미널", "ConPTY 기반 터미널 입력·출력·크기 조절" }
             })
-                ExtensionRow(table, 50, ExtensionDescription(item[1], item[2]), NewExtensionStatus(item[0]));
+                ExtensionRow(table, 44, ExtensionDescription(item[1], item[2]), NewExtensionStatus(item[0]));
             scroll.Controls.Add(table);
             layout.Controls.Add(scroll, 0, 0);
             _extensionNotice.Name = "extensionNotice";
@@ -142,6 +148,7 @@ namespace WebJku
             _extensionToolMode.SelectedIndexChanged += (sender, args) => ExtensionSelectionChanged();
             _extensionDesktop.CheckedChanged += (sender, args) => ExtensionSelectionChanged();
             _extensionBrowser.CheckedChanged += (sender, args) => ExtensionSelectionChanged();
+            _extensionSystem.CheckedChanged += (sender, args) => ExtensionSelectionChanged();
         }
 
         private void ConfigureExtensionCheckBox(CheckBox box, string name, string text)
@@ -179,7 +186,8 @@ namespace WebJku
             {
                 ToolMode = _extensionToolMode.SelectedIndex == 1 ? "full" : "compact",
                 DesktopControl = _extensionDesktop.Checked,
-                BrowserControl = _extensionBrowser.Checked
+                BrowserControl = _extensionBrowser.Checked,
+                SystemControl = _extensionSystem.Checked
             };
         }
 
@@ -192,6 +200,7 @@ namespace WebJku
                 _extensionToolMode.SelectedIndex = settings.ToolMode == "full" ? 1 : 0;
                 _extensionDesktop.Checked = settings.DesktopControl;
                 _extensionBrowser.Checked = settings.BrowserControl;
+                _extensionSystem.Checked = settings.SystemControl;
             }
             finally { _extensionLoading = false; }
             UpdateExtensionStatus(_state);
@@ -231,7 +240,8 @@ namespace WebJku
             {
                 ToolMode = Json.Text(state, "tool_mode", "compact"),
                 DesktopControl = Json.Flag(state, "desktop_control_enabled"),
-                BrowserControl = Json.Flag(state, "browser_control_enabled")
+                BrowserControl = Json.Flag(state, "browser_control_enabled"),
+                SystemControl = Json.Flag(state, "system_control_enabled")
             };
             _extensionServer.Text = "실행 서버 v" + Json.Text(state, "version", "?") + " · " +
                 (supported ? "설정 연동 지원" : "설정 연동은 v0.9.41부터 지원");
@@ -241,7 +251,9 @@ namespace WebJku
                 runtime.DesktopControl ? DashboardTheme.Green : DashboardTheme.Muted);
             SetExtensionStatus(_extensionStatuses["browser_control"], runtime.BrowserControl ? "켜짐" : "꺼짐",
                 runtime.BrowserControl ? DashboardTheme.Green : DashboardTheme.Muted);
-            foreach (var key in new[] { "task_plan", "syntax_cache", "inspect_document", "resumable_copy", "conpty" })
+            SetExtensionStatus(_extensionStatuses["system_control"], !state.ContainsKey("system_control_enabled") ? "업데이트 필요" : runtime.SystemControl ? "켜짐" : "꺼짐",
+                runtime.SystemControl ? DashboardTheme.Green : DashboardTheme.Muted);
+            foreach (var key in new[] { "task_plan", "syntax_cache", "inspect_document", "document_operations", "project_review", "resumable_copy", "conpty" })
             {
                 bool known = key == "conpty" ? state.ContainsKey("conpty_available") : capabilities.ContainsKey(key);
                 bool available = key == "conpty" ? Json.Flag(state, "conpty_available") : Json.Flag(capabilities, key);
@@ -271,10 +283,10 @@ namespace WebJku
             if (_serverControlBusy || _updateApplying) return;
             var previous = _config.Extensions;
             var selected = SelectedExtensions();
-            if ((!previous.DesktopControl && selected.DesktopControl) || (!previous.BrowserControl && selected.BrowserControl))
+            if ((!previous.DesktopControl && selected.DesktopControl) || (!previous.BrowserControl && selected.BrowserControl) || (!previous.SystemControl && selected.SystemControl))
             {
                 if (MessageBox.Show(this,
-                    "제어 기능을 켜면 신뢰하는 MCP 클라이언트가 Windows 창 또는 별도 브라우저를 조작할 수 있습니다.\n\n설정을 저장하시겠습니까?",
+                    "제어 기능을 켜면 신뢰하는 MCP 클라이언트가 Windows 창, 별도 브라우저 또는 허용된 시스템 도구를 사용할 수 있습니다. 시스템 도구의 클립보드 및 레지스트리 작업은 명시적인 요청과 확인이 필요합니다.\n\n설정을 저장하시겠습니까?",
                     "부가 기능 활성화", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
                     return;
             }
@@ -286,6 +298,8 @@ namespace WebJku
                 var version = ReleaseUpdater.DiskVersion(serverPath);
                 if (version < new Version(0, 9, 41))
                     throw new InvalidOperationException("부가 기능 설정을 지원하는 서버 v0.9.41 이상이 필요합니다.");
+                if (selected.SystemControl && version < new Version(0, 9, 43))
+                    throw new InvalidOperationException("시스템 도구를 지원하는 서버 v0.9.43 이상이 필요합니다.");
                 if (!selected.Matches(previous) || !_config.HasExtensionSettings) _config.SetExtensions(selected);
                 if (_state == null) SetAuthority(selected.ToolMode);
                 if (!restart)
