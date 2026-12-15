@@ -61,12 +61,29 @@ def smoke(args, mode, count):
             h, r = rpc(1, "initialize", {"protocolVersion":"2025-06-18","capabilities":{},
                 "clientInfo":{"name":"wjk-release-smoke","version":"1"}})
             assert r["protocolVersion"] == "2025-06-18"
+            # The actual initialize response and the UI embed the same
+            # mode-specific text, not just a decorative documentation page.
+            assets = Path(__file__).resolve().parents[1] / "assets"
+            authority = (assets / f"authority-{mode}.txt").read_text(encoding="utf-8").rstrip()
+            actual_authority = r["instructions"].replace("\r\n", "\n")
+            assert actual_authority == authority or actual_authority.startswith(
+                authority + "\n\nAGENTS.md for the default path (digest ")
+            assert len(authority) <= 4000
+            assert all(word in authority for word in (
+                "open_workspace", "instructions_digest", "request_id",
+                "workflow_inspect", "task_plan", "next_output_cursor",
+                "translation_batch", "translation_review_batch",
+            ))
             headers.update({"Mcp-Session-Id":h["mcp-session-id"],"Mcp-Protocol-Version":"2025-06-18"})
             assert request("POST", "/wjk", {"jsonrpc":"2.0","method":"notifications/initialized"})[0] == 202
             _, r = rpc(2, "tools/list", {})
             names = {x["name"] for x in r["tools"]}
             assert len(r["tools"]) == count and len(names) == count
             catalog = {x["name"]:x["inputSchema"]["properties"] for x in r["tools"]}
+            descriptions = {x["name"]:x["description"] for x in r["tools"]}
+            assert "document_cursor" in descriptions["read_text_files"]
+            assert "review" in catalog["read_text_files"]["requests"]["items"]["properties"]["kind"]["enum"]
+            assert "never overwrites/deletes" in descriptions["path_operation" if mode == "compact" else "copy_path"]
             assert {"active","monitors","uia_tree","capture","wait","scroll","drag","maximize"} <= set(catalog["desktop_control"]["action"]["enum"])
             assert {"ax_tree","wait","fill_fields","capture"} <= set(catalog["browser_control"]["action"]["enum"])
             assert {"document_operation","system_control","project_review"} <= names
@@ -149,6 +166,40 @@ def smoke(args, mode, count):
             export=root/"report.json"
             assert call(26,"document_operation",{"action":"diagnostic_export","output_path":str(export),"confirm":True})["saved"]
             assert "owner_token" not in export.read_text(encoding="utf-8")
+            # A smaller instruction prompt must not weaken existing gates.
+            project = root / "authority-fixture"
+            project.mkdir()
+            rules = project / "AGENTS.md"
+            rules.write_bytes(b"Keep fixture changes scoped.\n")
+            target = project / "guarded.txt"
+            patch = f"*** Begin Patch\n*** Add File: {target}\n+fixture\n*** End Patch"
+            _, denied = rpc(27, "tools/call", {"name":"apply_patch", "arguments":{"patch":patch}})
+            assert denied.get("isError") and not target.exists(), denied
+            workspace = call(28, "open_workspace", {"path":str(project)})
+            context = workspace["instructions"]
+            assert any("Keep fixture changes scoped." in f["content"] for f in context["files"]), context
+            mutation = {"patch":patch,"instructions_digest":context["digest"],"request_id":"authority-smoke-edit"}
+            assert call(29,"apply_patch",mutation)["status"] == "applied"
+            assert call(30,"apply_patch",mutation)["mutation_receipt"]["replayed"]
+            assert target.read_bytes() == b"fixture\n"
+            rules.write_bytes(b"Keep fixture changes scoped.\nUpdated.\n")
+            second = project / "second.txt"
+            _, denied = rpc(31,"tools/call",{"name":"apply_patch","arguments":{
+                "patch":f"*** Begin Patch\n*** Add File: {second}\n+fixture\n*** End Patch",
+                "instructions_digest":context["digest"]}})
+            assert denied.get("isError") and not second.exists(), denied
+            fresh = call(32,"open_workspace",{"path":str(project)})["instructions"]
+            assert fresh["digest"] != context["digest"]
+            delete_args = {"path":str(target),"confirm_path":str(second),"instructions_digest":fresh["digest"]}
+            if mode == "compact":
+                delete_args["operation"] = "delete"
+            _, denied = rpc(33,"tools/call",{"name":"path_operation" if mode=="compact" else "delete_path",
+                "arguments":delete_args})
+            assert denied.get("isError") and target.read_bytes()==b"fixture\n",denied
+            _, denied = rpc(34,"tools/call",{"name":"document_operation","arguments":{
+                "action":"pdf_create","output_path":str(pdf),"text":"Must not overwrite","confirm":True}})
+            assert denied.get("isError") and hashlib.sha256(pdf.read_bytes()).hexdigest()==created["sha256"],denied
+            print(f"Authority contract PASS: {mode}, {len(authority)} chars; actual initialization text, digest drift, receipt replay, delete confirmation, no overwrite")
             assert request("DELETE", "/wjk")[0] in (200,204)
             print(f"Release smoke PASS: version, HTTP/SSE, {mode} {count}, Unicode, workflow, syntax/cache/tree/dependencies, durable plan, document, disabled GUI/browser, transfer status")
         finally:

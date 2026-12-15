@@ -1368,10 +1368,17 @@ fn batch_process_output() -> Value {
 }
 
 fn descriptor(name: &str, description: &str, input: Value, annotations: Value) -> Value {
+    // Shared lifecycle guidance belongs to each transfer entry, not the
+    // global initialization instructions.
+    let transfer_guidance = if matches!(name, "path_operation" | "copy_path" | "move_path") {
+        " Poll to terminal status; cancellation only before publication. Progress is in-memory, ordinary data bytes only. Inspect security_verified/warnings. Durable receipts govern replay. On interruption inspect recovery_status, then recover or acknowledge with recovery_id; recovery restores only missing identity-checked paths, never overwrites/deletes. Acknowledge clears the record, not artifacts. Pending records block internal mutations; supply current instructions_digest when required. No automatic resume or power-loss guarantee."
+    } else {
+        ""
+    };
     json!({
         "name":name,
         "title":tool_title(name),
-        "description":description,
+        "description":format!("{description}{transfer_guidance}"),
         "inputSchema":input,
         "outputSchema":tool_output_schema(name),
         "annotations":annotations
@@ -1463,7 +1470,7 @@ fn add_tree_options(props: &mut Value) {
 fn specialist_description(name: &str) -> &'static str {
     match name {
         "repo_map" => {
-            "Bounded repository overview, manifest paths and file samples. Optional analysis_include_tree returns digest-checked metadata pages; continue with analysis_tree_cursor and expected_tree_sha256. Skips generated folders and reparse points."
+            "Bounded repository overview, manifest paths and file samples. Optional analysis_include_tree returns digest-checked metadata pages; continue with analysis_tree_cursor and expected_tree_sha256; digest covers metadata listing, not file contents. Skips generated folders and reparse points."
         }
         "repo_symbols" => {
             "Find declarations by name/language. Default lexical; analysis_symbol_mode=syntax uses in-process concrete syntax trees for Rust, C#, Python, JS and TS/TSX, with spans and scope; optionally include unresolved reference candidates. No semantic resolution or LSP."
@@ -1475,7 +1482,7 @@ fn specialist_description(name: &str) -> &'static str {
             "Return reviewable test/build/check/lint command candidates and relative working directories, optionally filtered by kind. Does not execute scripts."
         }
         "git_status" => {
-            "Return structured staged/unstaged/untracked/conflicted Git entries with rename sources and counts, limited to a literal path. For subsequent pages pass status_cursor and expected_status_sha256."
+            "Return structured staged/unstaged/untracked/conflicted Git entries with rename sources and counts, limited to a literal path. For subsequent pages pass status_cursor and expected_status_sha256; digest covers status rows, not file contents."
         }
         "git_diff" => {
             "Read bounded staged, unstaged or both diffs for a literal repository path. Does not include untracked file contents; no external diff/textconv."
@@ -1484,7 +1491,7 @@ fn specialist_description(name: &str) -> &'static str {
             "Inspect file or directory metadata, with optional streaming SHA256 of a regular file up to 128 MiB. No file content returned."
         }
         "workspace_doctor" => {
-            "Check workspace path policy, applicable instruction digest, Git availability and ConPTY support without writing files or executing verification commands."
+            "Check workspace path policy (not actual OS ACL access), instruction digest, Git availability and ConPTY without writes or verification commands."
         }
         _ => unreachable!(),
     }
@@ -1531,19 +1538,19 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     add_tree_options(&mut workspace_props);
     all.push(descriptor(
         "open_workspace",
-        "Register one project root for 24 hours and read its instructions. Optional first_page_entries and analyze_project return a bounded directory page and project language/manifest/declaration overview. Reuse the returned @workspace_id/ prefix with relative paths.",
+        "Register one project root for 24 hours while the server runs; return full applicable AGENTS.md and digest. Reuse @workspace_id/ paths until expiry or reported instruction drift. first_page_entries and analyze_project are bounded read-only options; analysis_include_commands adds reviewable command candidates, not execution.",
         obj(workspace_props, &["path"]),
         ro.clone(),
     ));
     if full {
-        all.push(descriptor("project_instructions","Compatibility fallback for reading applicable AGENTS.md without registering a reusable workspace.",obj(json!({"paths":nullable("array",Value::Null),"known_digest":nullable("string",Value::Null)}),&[]),ro.clone()));
+        all.push(descriptor("project_instructions","Read applicable AGENTS.md without a workspace. Reuse instructions_digest until drift; known_digest returns a compact unchanged notice.",obj(json!({"paths":nullable("array",Value::Null),"known_digest":nullable("string",Value::Null)}),&[]),ro.clone()));
     }
     let mut directory_properties = json!({"path":nullable("string",Value::Null),"max_entries":{"type":"integer","default":100,"minimum":1,"maximum":1000},"cursor":nullable("string",Value::Null),"details":{"type":"boolean","default":false}});
     add_directory_options(&mut directory_properties);
-    all.push(descriptor("list_directory","List one directory in pages with optional name/type filters, ordering and listing hash to detect changed membership. Returns names only by default; set details=true for metadata.",obj(directory_properties,&[]),ro.clone()));
+    all.push(descriptor("list_directory","List one directory with filters, ordering and membership hash. For stable paging start with snapshot=true, then use snapshot_id and next_cursor without changing captured filters. Names by default; details=true adds live metadata.",obj(directory_properties,&[]),ro.clone()));
     let mut read_properties = json!({"path":{"type":"string"},"start_line":{"type":"integer","default":1},"max_lines":{"type":"integer","default":2000},"max_chars":{"type":"integer","default":20000},"start_char":{"type":"integer","default":0}});
     add_read_options(&mut read_properties);
-    all.push(descriptor("read_text_file","Read bounded text; default UTF-8 behavior is unchanged. Optional strict encoding, tail_lines and file hash for safe pagination. Continue with next_start_line and next_start_char.",obj(read_properties,&["path"]),ro.clone()));
+    all.push(descriptor("read_text_file","Read bounded text. Optional strict encoding, tail_lines and file_hash; on truncated=true continue with next_start_line/next_start_char and expected_file_sha256 to guard content drift.",obj(read_properties,&["path"]),ro.clone()));
     let mut mixed_properties = json!({"kind":{"type":"string","enum":["read","search","list","changes","instructions","project"],"default":"read"},"path":{"type":"string","minLength":1},"start_line":{"type":"integer","default":1,"minimum":1},"max_lines":{"type":"integer","default":500,"minimum":1,"maximum":10000},"max_chars":{"type":"integer","default":10000,"minimum":1000,"maximum":50000},"start_char":{"type":"integer","default":0,"minimum":0},"query":{"type":"string"},"glob":nullable("string",Value::Null),"regex":{"type":"boolean","default":false},"max_results":{"type":"integer","default":100},"max_entries":{"type":"integer","default":50,"minimum":1,"maximum":1000},"cursor":nullable("string",Value::Null),"details":{"type":"boolean","default":false},"known_digest":nullable("string",Value::Null),"analysis_max_entries":{"type":"integer","minimum":1,"maximum":50000},"analysis_max_depth":{"type":"integer","minimum":1,"maximum":16},"analysis_max_symbols":{"type":"integer","minimum":0,"maximum":500},"analysis_include_generated":{"type":"boolean","default":false}});
     for name in SPECIALIST_NAMES {
         mixed_properties["kind"]["enum"]
@@ -1576,14 +1583,14 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     add_read_options(&mut mixed_properties);
     add_search_options(&mut mixed_properties);
     add_directory_options(&mut mixed_properties);
-    all.push(descriptor("read_text_files",&format!("Batch up to {} independent read-only operations. Default kind=read; supports search/list/changes/instructions/project/document, repo_map/repo_symbols/project_profile/detect_test_commands, git_status/git_diff/file_info/workspace_doctor. Shared output budget; results remain in request order. Prefer one mixed batch for independent work.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(mixed_properties,&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
+    all.push(descriptor("read_text_files",&format!("Batch up to {} independent read-only operations, ordered results and shared output budget. Kinds: read/search/list/changes/instructions/project/document/review, repo_map/repo_symbols/project_profile/detect_test_commands, git_status/git_diff/file_info/workspace_doctor. document: document_cursor, document_max_units, expected_document_sha256; no OCR. project: analysis_include_commands yields command candidates, not execution. Syntax declarations/references are not semantic or LSP results. Continue tree pages with analysis_tree_cursor and expected_tree_sha256, Git status with status_cursor and expected_status_sha256; restart on drift. Check truncation and per-item errors.",work_limits.batch_max_items),obj(json!({"requests":{"type":"array","maxItems":work_limits.batch_max_items,"items":obj(mixed_properties,&["path"])},"max_total_chars":{"type":"integer","default":work_limits.batch_default_chars,"minimum":1000,"maximum":work_limits.batch_max_chars}}),&["requests"]),ro.clone()));
     all.push(descriptor("task_plan","Create, read, list and update manual durable plans. create requires path/title/steps/request_id; update/checkpoint/delete require exact expected_revision. Step indices are zero-based. No automatic command execution or resume. Delete requires completed plan and confirm=true.",
         obj(json!({"action":{"type":"string","enum":["create","get","list","update","checkpoint","delete"]},
             "path":{"type":"string"},"title":{"type":"string","maxLength":160},"steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","maxLength":240}},
             "request_id":{"type":"string","maxLength":128},"plan_id":{"type":"string","maxLength":32},"expected_revision":{"type":"integer","minimum":1},
             "step_index":{"type":"integer","minimum":0,"maximum":31},"step_state":{"type":"string","enum":["pending","running","done","blocked","skipped"]},
             "note":{"type":"string","maxLength":1000},"confirm":{"type":"boolean","default":false}}),&["action"]),write.clone()));
-    all.push(descriptor("desktop_control","Opt-in Windows inventory, UI Automation ControlView snapshot, client-only BMP capture, monitor/DPI inventory, condition wait and targeted foreground input. Enable in WebJK extension settings. Use current window_token. UIA node indices are snapshot-only and values are omitted. Capture requires confirm=true and a new .bmp output_path; no whole-screen fallback. All mutations require confirm=true. Pointer coordinates are relative to client area; scroll uses signed notches; drag uses end_x/end_y. No automatic activation for input; verify state and never blindly replay.",
+    all.push(descriptor("desktop_control","Opt-in Windows inventory, UI Automation ControlView snapshot, client-only BMP capture, monitor/DPI inventory, condition wait and targeted foreground input. Enable in WebJK extension settings and apply at server startup. Use current window_token. UIA node indices are snapshot-only and values are omitted. Capture requires confirm=true and a new .bmp output_path; no whole-screen fallback. Max 4M pixels/16 MiB; current instruction digest when applicable; metadata, not inline image bytes. All mutations require confirm=true. Pointer coordinates are relative to client area; scroll uses signed notches; drag uses end_x/end_y. Input requires the same foreground window and hit-tested client points; no automatic activation. Verify state and never blindly replay.",
         obj(json!({"action":{"type":"string","enum":["status","list","active","inspect","monitors","uia_tree","capture","wait","focus","minimize","restore","maximize","move_resize","click","mouse_move","scroll","drag","type","key"]},
             "window_token":{"type":"string","maxLength":80},"pid":{"type":"integer","minimum":1},"max_windows":{"type":"integer","minimum":1,"maximum":128},
             "x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":64,"maximum":16384},"height":{"type":"integer","minimum":64,"maximum":16384},
@@ -1596,7 +1603,7 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
             "instructions_digest":nullable("string",Value::Null),
             "text":{"type":"string","maxLength":2048},"key":{"type":"string","enum":["Enter","Escape","Tab","Backspace","Left","Right","Up","Down"]},
             "confirm":{"type":"boolean","default":false}}),&["action"]),execute.clone()));
-    all.push(descriptor("browser_control","Opt-in owned isolated Chrome/Edge automation. Enable in WebJK extension settings. No attach to existing browser, arbitrary JavaScript or file URLs. Snapshot/ax_tree/wait are bounded read-only actions; editable values are omitted from AX summaries. fill_fields requires confirm=true, exact expected_url and up to eight ordinary text inputs; replace selects text only, no submit request; partial work is not replay-safe. capture requires confirm=true and new PNG output_path; viewport only. All changes require confirm=true. Input requires a unique visible CSS selector; no password/OTP/payment fields.",
+    all.push(descriptor("browser_control","Opt-in owned isolated Chrome/Edge automation. Enable in WebJK extension settings and apply at server startup. No attach to existing browser, arbitrary JavaScript or file URLs. Snapshot/ax_tree/wait are bounded read-only actions; editable values are omitted from AX summaries. fill_fields requires confirm=true, exact expected_url and up to eight ordinary text inputs; replace selects text only, no submit request; partial work is not replay-safe. capture requires confirm=true and new PNG output_path; viewport only, current instruction digest when applicable; metadata, not inline image bytes. All changes require confirm=true. Input requires a unique visible CSS selector; no password/OTP/payment fields.",
         obj(json!({"action":{"type":"string","enum":["status","launch","list_tabs","new_tab","navigate","snapshot","ax_tree","wait","click","type","fill_fields","capture","close_tab","close"]},
             "engine":{"type":"string","enum":["chrome","edge"]},"headless":{"type":"boolean","default":true},
             "browser_id":{"type":"string","maxLength":32},"tab_id":{"type":"string","maxLength":128},"url":{"type":"string","maxLength":4096},
@@ -1611,7 +1618,7 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     all.push(descriptor("inspect_document","Read bounded text units from DOCX, XLSX, PPTX, PDF, UTF-8/UTF-16 text, Markdown, CSV/TSV, JSON or XML; image metadata for PNG/JPEG/BMP/GIF/WebP. PDF is text extraction, not OCR; strict parser and bounded resources. No archive extraction, macros, formula evaluation or external relationships. For continuation use next_cursor and expected_sha256; inspect truncation flags.",
         obj(json!({"path":{"type":"string"},"cursor":{"type":"integer","minimum":0,"maximum":10000},"expected_sha256":{"type":"string","minLength":64,"maxLength":64},
             "max_units":{"type":"integer","minimum":1,"maximum":500},"max_chars":{"type":"integer","minimum":1000,"maximum":50000}}),&["path"]),ro.clone()));
-    all.push(descriptor("document_operation","Create a new file, never overwrite. confirm=true and output_path in an existing permitted directory. office_replace changes exactly one existing DOCX/PPTX XML text leaf or XLSX numeric/inline-string cell (part, cell where applicable, old_text/new_text, expected_sha256); unchanged package parts retained. PDF pages selects/merges passive PDF page ranges from up to eight SHA256-guarded sources, page numbers are 1-based, null pages means all. Not redaction, no interactive/signed/encrypted PDF. pdf_create printable ASCII standard-font text (95 chars/line). image_preview PNG from first frame, max_side 32..1024. diagnostic_export writes allowlisted redacted JSON. Source files are untouched.",
+    all.push(descriptor("document_operation","Create a new file, never overwrite. confirm=true and output_path in an existing permitted directory. office_replace changes exactly one existing DOCX/PPTX XML text leaf or XLSX numeric/inline-string cell (part, cell where applicable, old_text/new_text, expected_sha256); unchanged package parts retained. PDF pages selects/merges passive PDF page ranges from up to eight SHA256-guarded sources, page numbers are 1-based, null pages means all. Not redaction, no interactive/signed/encrypted PDF. pdf_create printable ASCII standard-font text (95 chars/line). image_preview PNG from first frame, max_side 32..1024. diagnostic_export writes allowlisted redacted JSON. Source files are untouched; current instructions_digest required where applicable.",
         obj(json!({"action":{"type":"string","enum":["office_replace","pdf_pages","pdf_create","image_preview","diagnostic_export"]},
             "path":{"type":"string"},"expected_sha256":{"type":"string","minLength":64,"maxLength":64},
             "output_path":{"type":"string"},"part":{"type":"string","maxLength":160},"cell":{"type":"string","maxLength":20},
@@ -1621,7 +1628,7 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
                 "expected_sha256":{"type":"string","minLength":64,"maxLength":64},
                 "pages":{"anyOf":[{"type":"array","minItems":1,"maxItems":512,"items":{"type":"integer","minimum":1}},{"type":"null"}]}}),&["path","expected_sha256"])},
             "instructions_digest":nullable("string",Value::Null),"confirm":{"type":"boolean","default":false}}),&["action","output_path"]),write.clone()));
-    all.push(descriptor("system_control","Separate opt-in Windows system tools. Read-only processes inventory (PID/name/working set/cumulative CPU time, no command lines or unmanaged stop). Clipboard Unicode text read/write requires confirm=true; write requires exact expected_sha256 or null when empty, rejects non-text formats. Registry read/set confined to HKCU Software WebJK Automation child keys, confirm=true; set requires exact expected_sha256/null and a new JSON backup output_path. Local notification to WebJK UI, confirm=true, no external delivery. No credential stores or arbitrary registry edits.",
+    all.push(descriptor("system_control","Separate opt-in Windows system tools. Read-only processes inventory (PID/name/working set/cumulative CPU time, no command lines or unmanaged stop). Clipboard Unicode text read/write requires confirm=true; write requires exact expected_sha256 or null when empty, rejects non-text formats. Registry read/set confined to HKCU Software WebJK Automation child keys, confirm=true; set requires exact expected_sha256/null and a new JSON backup output_path. Local notification to WebJK UI, confirm=true, no external delivery. No credential stores or arbitrary registry edits. Enable system tools in extension settings and apply at server startup; do not expose clipboard or registry secrets.",
         obj(json!({"action":{"type":"string","enum":["status","processes","clipboard_read","clipboard_write","registry_read","registry_set","notify"]},
             "pid":{"type":"integer","minimum":1},"name_prefix":{"type":"string","maxLength":128},"max_processes":{"type":"integer","minimum":1,"maximum":256},
             "text":{"type":"string","maxLength":32767},"title":{"type":"string","maxLength":100},
@@ -1630,17 +1637,17 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
             "value_kind":{"type":"string","enum":["string","dword"]},"value":{"anyOf":[{"type":"string","maxLength":2048},{"type":"integer","minimum":0,"maximum":4294967295u64}]},
             "expected_sha256":{"anyOf":[{"type":"string","minLength":64,"maxLength":64},{"type":"null"}]},
             "output_path":{"type":"string"},"instructions_digest":nullable("string",Value::Null),"confirm":{"type":"boolean","default":false}}),&["action"]),execute.clone()));
-    all.push(descriptor("project_review","Read-only bounded project snapshot with content digest, important files, TODO and heuristic credential candidates (locations/rule only, no values), skips generated directories and denied paths. action=skills lists project-local SKILL.md with basic frontmatter checks, never executes scripts. action=diagnostics returns allowlisted runtime counts and local readiness without raw credentials, paths, events or external tunnel probes.",
+    all.push(descriptor("project_review","Read-only bounded project snapshot with content digest, important files, TODO and heuristic credential candidates (locations/rule only, no values), skips generated directories and denied paths. action=skills lists project-local SKILL.md with basic frontmatter checks, never executes scripts. action=diagnostics returns allowlisted runtime counts and local readiness without raw credentials, paths, events or external tunnel probes. Heuristics are not a complete security audit.",
         obj(json!({"action":{"type":"string","enum":["scan","skills","diagnostics"],"default":"scan"},
             "path":{"type":"string"},"max_entries":{"type":"integer","minimum":1,"maximum":20000},
             "max_files":{"type":"integer","minimum":1,"maximum":1024},"max_findings":{"type":"integer","minimum":1,"maximum":200},
             "max_depth":{"type":"integer","minimum":1,"maximum":20},"max_chars":{"type":"integer","minimum":2000,"maximum":50000}}),&[]),ro.clone()));
-    all.push(descriptor("resumable_copy","Opt-in regular-file copy without overwrite. start requires source path, destination, confirm=true. status returns the durable recovery ID and flushed checkpoint. resume requires owned recovery_id, confirm=true and fresh instructions_digest if applicable. Source hash and existing staged prefix are revalidated before appending. No directory/move/ADS/special-file support; use native copy for those.",
+    all.push(descriptor("resumable_copy","Opt-in regular-file copy without overwrite. start requires source path, destination, confirm=true. status returns the durable recovery ID and flushed checkpoint. resume requires owned recovery_id, confirm=true and fresh instructions_digest if applicable. Source hash and existing staged prefix are revalidated before appending. No directory/move/ADS/ACL-preservation/special-file support; use native copy where applicable. No physical-power-loss durability guarantee.",
         obj(json!({"action":{"type":"string","enum":["start","resume","status"]},"path":{"type":"string"},"destination":{"type":"string"},
             "recovery_id":{"type":"string"},"instructions_digest":nullable("string",Value::Null),"confirm":{"type":"boolean","default":false}}),&["action"]),destructive.clone()));
     all.push(descriptor(
         "workflow_inspect",
-        "First pulse: snapshot declared target hashes and instructions. Default legacy detection is unchanged; verification_mode=reviewed maps changed files to nearest projects and returns a plan requiring its approval hash. action=status with workflow_id reads durable progress without waiting for verification; optionally include_plan or include_output. action=list finds owned recent records, optionally by project path; pass expected_listing_sha256 with cursor. No project files are changed.",
+        "First pulse: snapshot declared target hashes and instructions. Default legacy detection is unchanged; verification_mode=reviewed maps changed files to nearest projects and returns a plan requiring its approval hash. Review commands, cwd, target mapping and unmapped targets before approval. action=status with workflow_id reads durable progress without waiting for verification; optionally include_plan or include_output. action=list finds owned recent records, optionally by project path; pass expected_listing_sha256 with cursor. No project files are changed.",
         obj(json!({
             "action":{"type":"string","enum":["inspect","status","list"],"default":"inspect"},
             "workflow_id":{"type":"string","minLength":8,"maxLength":80},
@@ -1661,7 +1668,7 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     ));
     all.push(descriptor(
         "workflow_apply",
-        "Second pulse: reject instruction or file drift, apply only inspected targets once, run verification and attempt guarded rollback on failure. Reviewed mode requires approved_plan_sha256 from the reviewed plan when verify=true. Do not retry an interrupted pending effect; inspect status.",
+        "Second pulse: reject instruction or file drift, apply only inspected targets once, run verification and attempt guarded rollback on failure. Reviewed mode requires approved_plan_sha256 from the reviewed plan when verify=true. Do not retry an interrupted pending effect; inspect status, files and undo_id. Verification executes project code, is not sandboxed; rollback covers tracked edits, not arbitrary effects. Use verify=false for separate changes to verification inputs and review the new commands afterward.",
         obj(json!({
             "workflow_id":{"type":"string","minLength":8,"maxLength":80},
             "request_id":{"type":"string","minLength":8,"maxLength":80},
@@ -1673,7 +1680,7 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     ));
     all.push(descriptor(
         "apply_patch",
-        "Apply one validated multi-file patch for add, update, delete, and move operations. dry_run validates without writes; strict_context rejects multiple matching hunk locations.",
+        "Apply one validated multi-file patch for add/update/delete/move; UTF-8 BOM and mixed line endings preserved. dry_run validates without writes; strict_context rejects ambiguous anchors. Reuse current instructions_digest when applicable; stable request_id enables receipt replay; undo_id supports guarded undo.",
         obj(
             json!({"patch":{"type":"string"},"dry_run":{"type":"boolean","default":false},"strict_context":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),
             &["patch"],
@@ -1693,7 +1700,7 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
         json!({"type":"integer","minimum":1,"maximum":5000,"default":5000});
     session_search_properties["session_max_chars"] =
         json!({"type":"integer","minimum":1000,"maximum":1000000,"default":1000000});
-    all.push(descriptor("search_files","Search text files or opt into a live bounded search session. start returns search_id and next_cursor; status continues captured matches; cancel stops the search; list shows owned sessions.",obj(session_search_properties,&[]),annotation(false,false,false)));
+    all.push(descriptor("search_files","Search text or start a bounded owner-scoped live search. Continue status using search_id/next_cursor until running=false and has_more=false; search_truncated marks bounds. cancel keeps captured results; close releases them. In-memory only; not retained across restart. structured=true returns byte coordinates.",obj(session_search_properties,&[]),annotation(false,false,false)));
     search_properties["query"]["minLength"] = json!(1);
     search_properties["max_results"]["default"] = json!(100);
     search_properties["max_chars"]["default"] = json!(10000);
@@ -1701,7 +1708,7 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     all.push(descriptor("show_changes","Show bounded staged and unstaged Git changes on demand.",obj(json!({"path":nullable("string",Value::Null),"max_output_chars":{"type":"integer","default":100000}}),&[]),ro.clone()));
     all.push(descriptor(
         "translation_batch",
-        "Use only for creating or continuing a line-aligned translation. start resumes or returns compact [line, source, target] rows; commit_next atomically saves every translated line in the pending batch, advances the checkpoint, and returns the next batch in the same call. Never use this for review-only work.",
+        "Use only for creating or continuing a line-aligned translation. start resumes or returns compact [line, source, target] rows; commit_next atomically saves every translated line in the pending batch, advances the checkpoint, and returns the next batch in the same call. Never use this for review-only work. Call start once and commit_next repeatedly; after interruption start with the same paths. Do not separately write source, target or ledger.",
         obj(
             json!({
                 "action":{"type":"string","enum":["start","commit_next","status"]},
@@ -1723,7 +1730,7 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
     ));
     all.push(descriptor(
         "translation_review_batch",
-        "Use only for checking an existing line-aligned translation against its source. start resumes or returns compact [line, source, target] rows; commit_next records pass or applies listed corrections, advances the verified checkpoint, and returns the next batch in the same call. Never use this to create an untranslated target.",
+        "Use only for checking an existing line-aligned translation against its source. start resumes or returns compact [line, source, target] rows; commit_next records pass or applies listed corrections, advances the verified checkpoint, and returns the next batch in the same call. Never use this to create an untranslated target. Call start once and commit_next repeatedly; after interruption start with the same paths. Do not separately write source, target or ledger.",
         obj(
             json!({
                 "action":{"type":"string","enum":["start","commit_next","status"]},
@@ -1755,21 +1762,21 @@ pub fn tool_descriptors(mode: &str, work_profile: crate::config::WorkProfile) ->
         }
     }
     if !full {
-        all.push(descriptor("path_operation","Create, copy, move or delete a path. For copy/move, transfer_action=start requires request_id; status/cancel/list inspect managed transfers. Optional security_mode=access preserves owner/group/DACL; audit also requests SACL without elevation.",obj(json!({"operation":{"type":"string","enum":["mkdir","copy","move","delete"]},"path":{"type":"string"},"destination":nullable("string",Value::Null),"overwrite":{"type":"boolean","default":false},"recursive":{"type":"boolean","default":false},"parents":{"type":"boolean","default":true},"confirm_path":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list","recovery_status","recover","acknowledge"]},"transfer_id":{"type":"string"},"recovery_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),destructive));
-        all.push(descriptor("exec_command","Run PowerShell using command, or launch a .exe directly with program and literal arguments. For long work use background or background_after_seconds. Managed jobs support enable_stdin and max_runtime_seconds.",command_input(true,true),execute));
+        all.push(descriptor("path_operation","Create directories, copy/move/delete paths. Delete requires confirm_path equal to normalized target. For long copy/move use transfer_action=start with request_id, then status/cancel/list and transfer_id. security_mode=access preserves owner/group/DACL; audit also requests SACL without elevation.",obj(json!({"operation":{"type":"string","enum":["mkdir","copy","move","delete"]},"path":{"type":"string"},"destination":nullable("string",Value::Null),"overwrite":{"type":"boolean","default":false},"recursive":{"type":"boolean","default":false},"parents":{"type":"boolean","default":true},"confirm_path":nullable("string",Value::Null),"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list","recovery_status","recover","acknowledge"]},"transfer_id":{"type":"string"},"recovery_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),destructive));
+        all.push(descriptor("exec_command","Run PowerShell command or direct .exe with literal program/arguments. For long work use background or background_after_seconds. Managed jobs support enable_stdin, max_runtime_seconds, and terminal=true for direct ConPTY (raw VT, not a screen model).",command_input(true,true),execute));
         let mut control = process_status_properties();
         control["action"] = json!({"type":"string","enum":["list","status","stop","input","status_batch","resize"]});
-        all.push(descriptor("process_control","Manage background jobs. status uses next_output_cursor; status_batch reads multiple jobs. input writes exact UTF-8 bytes to an enabled stdin pipe; close_stdin closes it. Do not retry uncertain writes.",obj(control,&["action"]),annotation(false,true,false)));
+        all.push(descriptor("process_control","Manage owned jobs. status/status_batch continue with next_output_cursor as output_cursor. Output may compact repeated lines; use returned artifact path for complete retained output. input writes exact UTF-8 to enabled stdin, include newline explicitly; close_stdin closes pipe; resize for ConPTY. Do not retry uncertain input.",obj(control,&["action"]),annotation(false,true,false)));
     } else {
         all.push(descriptor("write_text_file","Write one UTF-8 text file atomically.",obj(json!({"path":{"type":"string"},"content":{"type":"string"},"create_parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","content"]),write.clone()));
         all.push(descriptor("replace_text","Replace exact text atomically. Optional expected_occurrences rejects a different total match count before any write.",obj(json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"count":{"type":"integer","default":0},"expected_occurrences":{"type":"integer","minimum":0},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","old","new"]),write.clone()));
         all.push(descriptor("make_directory","Create a directory.",obj(json!({"path":{"type":"string"},"parents":{"type":"boolean","default":true},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path"]),write.clone()));
-        all.push(descriptor("move_path","Move a file or directory. Optional transfer_action=start/status/cancel/list manages long transfers; start requires request_id. Optional security_mode=access or audit preserves security on staged cross-volume moves.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list","recovery_status","recover","acknowledge"]},"transfer_id":{"type":"string"},"recovery_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),destructive.clone()));
-        all.push(descriptor("copy_path","Copy a file or directory. Optional transfer_action=start/status/cancel/list manages long transfers; start requires request_id. Optional security_mode=access preserves owner/group/DACL; audit also requests SACL without elevation.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list","recovery_status","recover","acknowledge"]},"transfer_id":{"type":"string"},"recovery_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),write.clone()));
-        all.push(descriptor("delete_path","Delete a confirmed path.",obj(json!({"path":{"type":"string"},"recursive":{"type":"boolean","default":false},"confirm_path":{"type":"string"},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","confirm_path"]),destructive.clone()));
-        all.push(descriptor("run_command","Run a bounded PowerShell command or a direct .exe with literal arguments. Optional background_after_seconds returns the managed process; enable_stdin and max_runtime_seconds apply to managed jobs.",command_input(false,true),execute.clone()));
-        all.push(descriptor("start_process","Start a background PowerShell command or direct .exe. Optional UTF-8 stdin and max_runtime_seconds.",command_input(false,false),execute));
-        all.push(descriptor("process_status","Inspect a background process, or opt in to input/status_batch actions. Input requires an enabled stdin pipe; no implicit newline.",obj(process_status_properties(),&[]),annotation(false,true,false)));
+        all.push(descriptor("move_path","Move a file or directory. Same-volume move is native rename. For long moves use transfer_action=start with request_id, then status/cancel/list with transfer_id. security_mode=access or audit verifies staged cross-volume security.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list","recovery_status","recover","acknowledge"]},"transfer_id":{"type":"string"},"recovery_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),destructive.clone()));
+        all.push(descriptor("copy_path","Copy a file or directory. For long copies use transfer_action=start with request_id, then status/cancel/list with transfer_id. security_mode=access verifies owner/group/DACL; audit also requests SACL without elevation.",obj(json!({"source":{"type":"string"},"destination":{"type":"string"},"overwrite":{"type":"boolean","default":false},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null),"transfer_action":{"type":"string","enum":["start","status","cancel","list","recovery_status","recover","acknowledge"]},"transfer_id":{"type":"string"},"recovery_id":{"type":"string"},"security_mode":{"type":"string","enum":["inherit","access","audit"]}}),&[]),write.clone()));
+        all.push(descriptor("delete_path","Delete a confirmed path; confirm_path must exactly match the normalized target.",obj(json!({"path":{"type":"string"},"recursive":{"type":"boolean","default":false},"confirm_path":{"type":"string"},"request_id":nullable("string",Value::Null),"instructions_digest":nullable("string",Value::Null)}),&["path","confirm_path"]),destructive.clone()));
+        all.push(descriptor("run_command","Run bounded PowerShell or direct .exe with literal arguments. background_after_seconds returns a managed process; enable_stdin, max_runtime_seconds and direct terminal=true (ConPTY, raw VT) apply to managed jobs.",command_input(false,true),execute.clone()));
+        all.push(descriptor("start_process","Start a managed PowerShell or direct .exe job with literal arguments. Optional UTF-8 stdin, max_runtime_seconds, terminal=true for direct ConPTY (raw VT, not a screen model).",command_input(false,false),execute));
+        all.push(descriptor("process_status","Inspect owned jobs; status_batch reads several. Pass next_output_cursor as output_cursor; use artifact path for retained raw output if truncated. input requires enabled stdin, explicit newline; close_stdin closes pipe; resize for ConPTY. Do not retry uncertain input.",obj(process_status_properties(),&[]),annotation(false,true,false)));
         all.push(descriptor(
             "list_processes",
             "List background processes.",

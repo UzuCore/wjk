@@ -99,6 +99,11 @@ namespace WebJku.Tests
                 Assert(compactAuthority.Contains("open_workspace") &&
                     !compactAuthority.Contains("project_instructions"), "compact authority resource");
                 Assert(fullAuthority.Contains("start_process"), "full authority resource");
+                Assert(compactAuthority.Length <= 4000 && fullAuthority.Length <= 4000,
+                    "bounded concise authority resources");
+                Assert(compactAuthority.Split(new[] { "## Compact mode" }, StringSplitOptions.None)[0] ==
+                    fullAuthority.Split(new[] { "## Full mode" }, StringSplitOptions.None)[0],
+                    "same common operating guidance in both modes");
                 Assert(compactAuthority.Contains("external or hosted AI models") &&
                     fullAuthority.Contains("external or hosted AI models"), "local OCR and translation policy");
                 Assert(compactAuthority.Contains("save them to explicit local file paths") &&
